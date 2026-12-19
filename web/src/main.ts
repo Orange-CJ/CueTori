@@ -22,7 +22,7 @@ const pageMode: 'subtitle' | 'obs' | 'sandbox' | 'operator' | 'stage' =
     : mode === 'operator' || location.pathname === '/operator' ? 'operator'
     : 'stage'
 document.title = 'CueTori · ' + {
-  subtitle: '字幕', obs: 'OBS 舞台', sandbox: '沙盒', operator: '控制台', stage: 'Live2D 舞台',
+  subtitle: '字幕', obs: 'OBS 舞台', sandbox: '沙盒', operator: '控制台', stage: '角色舞台',
 }[pageMode]
 const subtitleOnly = pageMode === 'subtitle'
 const obs = pageMode === 'obs'
@@ -175,10 +175,10 @@ if (subtitleOnly) {
     if (controlOnly) {
       startExpressionClock()
     } else {
-      const { createLive2DStageHost } = await import('./stageEntry')
+      const { createStageHost } = await import('./stageEntry')
       if (disposed) return
       try {
-        host = createLive2DStageHost(
+        host = createStageHost(
           stage,
           bus,
           frames,
@@ -191,12 +191,12 @@ if (subtitleOnly) {
       } catch (error) {
         // Rendering is optional. Still reject model trials so a headless
         // operator cannot commit a model that never rendered.
-        console.warn('Live2D renderer unavailable', error)
+        console.warn('Stage renderer unavailable', error)
         startExpressionClock()
         host = {
           currentModelUrl: '',
           async load() {
-            bus.emit('resource_error', { code: 'model_load', message: '舞台初始化失败，请检查 WebGL 支持' })
+            bus.emit('resource_error', { code: 'model_load', message: '舞台初始化失败，请检查浏览器绘图支持' })
             return false
           },
           unload() {},

@@ -1,7 +1,10 @@
-import { lstat, readFile, realpath, stat } from 'node:fs/promises'
-import { dirname, posix, resolve, sep } from 'node:path'
+import { lstat, open, readFile, realpath, stat } from 'node:fs/promises'
+import { dirname, posix, relative, resolve, sep } from 'node:path'
 import { parseEmotionConfig } from '../contracts/index'
-import { decodeModelPath, MAX_MODEL_JSON_BYTES, parseModelReferences } from '../contracts/modelAssets.mjs'
+import {
+  BIRD_MODEL, decodeStageModelPath, isPngModel, MAX_MODEL_JSON_BYTES, MAX_PNG_PIXELS,
+  parseModelReferences, parsePngModel, readPngSize,
+} from '../contracts/modelAssets.mjs'
 import { portableDataDir } from './config-source.mjs'
 
 export type ModelAssetValidation = { ok: true } | { ok: false; reason: string }
@@ -54,10 +57,18 @@ function modelPathError(error: unknown): ModelAssetValidation {
   throw error
 }
 
-/**
- * Verify that a `/models/.../*.model3.json` path exists inside one of the static roots
- * and that all required referenced assets (Moc, Textures, optional JSONs, Expressions) exist on disk.
- */
+async function pngSize(path: string, size: number) {
+  const file = await open(path, 'r')
+  try {
+    const header = Buffer.alloc(33)
+    const { bytesRead } = await file.read(header)
+    return readPngSize(header.subarray(0, bytesRead), size)
+  } finally {
+    await file.close()
+  }
+}
+
+/** Check the selected stage and its required files against the same tree used by HTTP. */
 export async function validateModelAssets(
   modelUrl: string,
   roots: readonly string[] = modelAssetRoots(false)
@@ -65,31 +76,40 @@ export async function validateModelAssets(
   if (typeof modelUrl !== 'string' || modelUrl.length === 0 || modelUrl.length > 512) {
     return { ok: false, reason: '模型路径无效' }
   }
-  const pathname = decodeModelPath(modelUrl)
+  const pathname = decodeStageModelPath(modelUrl)
+  if (pathname === BIRD_MODEL) return { ok: true }
   if (pathname === null) {
-    return { ok: false, reason: '模型必须位于 /models/ 下并以 .model3.json 结尾' }
+    return { ok: false, reason: '模型必须位于 /models/ 下并以 .model3.json 或 .pngtuber.json 结尾' }
   }
 
   try {
     const file = await resolveModelFile(posix.normalize(pathname), roots)
     if (!file) return { ok: false, reason: '模型路径越界' }
     const modelActual = file.actual
+    const png = isPngModel(pathname)
+    if (png && relative(resolve(file.root, '.' + pathname), modelActual) !== '')
+      return { ok: false, reason: 'PNGTuber 清单路径不能是链接' }
     const modelInfo = await stat(modelActual)
     if (!modelInfo.isFile()) {
       return { ok: false, reason: '模型路径不是有效文件' }
     }
     if (modelInfo.size > MAX_MODEL_JSON_BYTES) {
-      return { ok: false, reason: 'model3.json 文件过大' }
+      return { ok: false, reason: png ? 'PNGTuber 清单文件过大' : 'model3.json 文件过大' }
     }
 
     let references
     try {
-      references = parseModelReferences(JSON.parse(await readFile(modelActual, 'utf8')))
+      const text = png
+        ? new TextDecoder('utf-8', { fatal: true }).decode(await readFile(modelActual))
+        : await readFile(modelActual, 'utf8')
+      const data = JSON.parse(text)
+      references = png ? parsePngModel(data) : parseModelReferences(data)
     } catch (error) {
       return { ok: false, reason: String(error) }
     }
 
     const modelDir = dirname(modelActual)
+    let canvas: ReturnType<typeof readPngSize> | undefined
     for (const asset of references.required) {
       const resolved = resolve(modelDir, asset)
       try {
@@ -97,13 +117,26 @@ export async function validateModelAssets(
         if (!actualAsset.startsWith(modelDir + sep)) {
           return { ok: false, reason: '模型资产符号链接越界' }
         }
-        if (!(await stat(actualAsset)).isFile()) {
+        const info = await stat(actualAsset)
+        if (!info.isFile()) {
           return { ok: false, reason: `缺少模型资产：${String(asset)}` }
         }
-      } catch {
+        if (png) {
+          const size = await pngSize(actualAsset, info.size)
+          canvas ??= size
+          if (canvas.width !== size.width || canvas.height !== size.height)
+            return { ok: false, reason: 'PNGTuber 图片尺寸不一致：' + asset }
+          if (size.width * size.height * references.required.length > MAX_PNG_PIXELS)
+            return { ok: false, reason: 'PNGTuber 图片总像素超过限制' }
+        }
+      } catch (error) {
+        if (png && error instanceof Error && !('code' in error))
+          return { ok: false, reason: asset + ' ' + error.message }
         return { ok: false, reason: `缺少模型资产：${String(asset)}` }
       }
     }
+
+    if (!('emotionMap' in references)) return { ok: true }
 
     if (references.emotionMap !== null) {
       const resolvedEmotion = resolve(modelDir, references.emotionMap)

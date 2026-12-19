@@ -1,7 +1,7 @@
 import * as PIXI from 'pixi.js'
 import { decodeModelPath, parseModelReferences } from '../../contracts/modelAssets.mjs'
 import { initial, parseEmotionConfig, timing, type EmotionTemplateMap } from '../../contracts/index'
-import type { Bus, LocalEvents } from './bus'
+import type { Bus } from './bus'
 import type { Calibration } from './calibration'
 import type { FrameState, FrameStore } from './FrameState'
 import { ParameterMixer, type CoreModel } from './ParameterMixer'
@@ -11,8 +11,7 @@ import { Emotion } from './layers/Emotion'
 import { GazeSpring } from './layers/GazeSpring'
 import { Mouth } from './layers/Mouth'
 import { Beat } from './layers/Beat'
-
-const STAGE_REF_HEIGHT = 1080
+import { StageViewport, STAGE_REF_HEIGHT } from './StageViewport'
 
 interface PhysicsBinding { type: number; weight: number; reflect: boolean }
 interface PhysicsRig {
@@ -287,10 +286,9 @@ export function startLive2DModelLoad(
 }
 
 /** pixi-live2d 的运行时资源边界。内部 mixer 只接一次绑定完成的 Core。 */
-export class Live2DHost {
+export class Live2DHost extends StageViewport {
   private app: PIXI.Application
   private model: any = null
-  private activeUrl = ''
   private loadingUrl = ''
   private loadingAbort: AbortController | null = null
   private loadingPromise: Promise<boolean> | null = null
@@ -300,16 +298,10 @@ export class Live2DHost {
   private placeholder: PIXI.Text
   private resize: ResizeObserver
   private resizeStage: () => void
-  private pan = { panX: 0, panY: 0, zoom: 1 }
-  private unbindPointer: (() => void) | null = null
-  private readonly unbindModel: () => void
   private readonly unbindViewport: () => void
   private readonly unbindPreview: () => void
   private previewActive = false
   private schedulePreview: (() => void) | null = null
-  private dragging = false
-  private deferredViewport: LocalEvents['viewport'] | null = null
-  private selfUpdatingViewport = false
   private contextGeneration = 0
   private pendingContextRestore = false
   private readonly onContextLost = (event: Event): void => {
@@ -330,14 +322,16 @@ export class Live2DHost {
   }
   constructor(
     private readonly element: HTMLElement,
-    private readonly bus: Bus,
+    bus: Bus,
     private readonly frames: FrameStore,
     private readonly cfg: Calibration,
     private readonly diagnostics = false,
     private readonly desktop = false,
     private readonly onRendered = () => {},
-    private readonly interactive = false
+    private readonly interactive = false,
+    private readonly currentHost?: () => Live2DHost | undefined,
   ) {
+    super(bus)
     this.app = new PIXI.Application({
       resizeTo: element,
       backgroundAlpha: 0,
@@ -376,33 +370,13 @@ export class Live2DHost {
       if (this.model === null) this.frames.advancePlayback(performance.now())
       this.placeholder.position.set(this.app.screen.width / 2, this.app.screen.height / 2)
     })
-    this.unbindModel = bus.on('load_model', e => {
-      if (e.url === this.activeUrl && this.model !== null) {
-        this.cancelPendingLoadIfNot(e.url)
-        return
-      }
-      void this.load(e.url)
-    })
     this.unbindViewport = bus.on('viewport', e => this.receiveViewport(e))
     // Copy an occasional framing reference before WebGL clears the back buffer.
     // Never create another Cubism instance or read pixels on every frame.
     let armed = false
     const capture = () => {
       armed = false
-      if (!this.model || !canvas.height || !canvas.width) return
-      const preview = document.createElement('canvas')
-      const scale = Math.min(1, 768 / Math.max(canvas.width, canvas.height))
-      preview.width = Math.max(1, Math.round(canvas.width * scale))
-      preview.height = Math.max(1, Math.round(canvas.height * scale))
-      const ctx = preview.getContext('2d')
-      if (!ctx) return
-      ctx.drawImage(canvas, 0, 0, preview.width, preview.height)
-      this.bus.emit('stage_preview', {
-        width: canvas.width, height: canvas.height,
-        modelId: this.activeUrl,
-        viewport: { ...this.pan },
-        image: preview.toDataURL('image/webp', 0.92),
-      })
+      this.capturePreview(canvas)
     }
     const armCapture = () => {
       if (armed || !this.model) return
@@ -432,105 +406,9 @@ export class Live2DHost {
     }
     if (this.interactive) this.enablePointerControls(canvas)
   }
-  private receiveViewport(e: LocalEvents['viewport']): void {
-    if (this.selfUpdatingViewport || (e.modelId !== undefined && this.activeUrl !== '' && e.modelId !== this.activeUrl)) return
-    if (this.dragging) {
-      // A failed save may roll back while the pointer is still captured.
-      this.deferredViewport = e
-      return
-    }
-    this.pan = { panX: e.panX, panY: e.panY, zoom: e.zoom }
-    this.place()
-  }
-  private enablePointerControls(canvas: HTMLCanvasElement): void {
-    canvas.style.cursor = 'grab'
-    canvas.style.touchAction = 'none'
-    let pointerId = -1
-    let startX = 0
-    let startY = 0
-    let originPanX = 0
-    let originPanY = 0
-    const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value))
-    const commit = (panX: number, panY: number, zoom: number) => {
-      this.deferredViewport = null
-      this.pan = {
-        panX: Math.round(clamp(panX, -2000, 2000)),
-        panY: Math.round(clamp(panY, -2000, 2000)),
-        zoom: Math.round(clamp(zoom, 0.1, 5) * 100) / 100,
-      }
-      this.place()
-      this.selfUpdatingViewport = true
-      try {
-        this.bus.emit('viewport', { ...this.pan, ...(this.activeUrl ? { modelId: this.activeUrl } : {}) })
-      } finally {
-        this.selfUpdatingViewport = false
-      }
-    }
-    const onDown = (event: PointerEvent) => {
-      if (event.button !== 0 || this.model === null) return
-      this.dragging = true
-      this.deferredViewport = null
-      pointerId = event.pointerId
-      startX = event.clientX
-      startY = event.clientY
-      originPanX = this.pan.panX
-      originPanY = this.pan.panY
-      canvas.setPointerCapture(pointerId)
-      canvas.style.cursor = 'grabbing'
-    }
-    const onMove = (event: PointerEvent) => {
-      if (!this.dragging || event.pointerId !== pointerId) return
-      const factor = STAGE_REF_HEIGHT / Math.max(this.app.screen.height, 1)
-      commit(
-        originPanX + (event.clientX - startX) * factor,
-        originPanY + (event.clientY - startY) * factor,
-        this.pan.zoom
-      )
-    }
-    const onUp = (event: PointerEvent) => {
-      if (!this.dragging || event.pointerId !== pointerId) return
-      this.dragging = false
-      if (this.deferredViewport) {
-        this.receiveViewport(this.deferredViewport)
-        this.deferredViewport = null
-      }
-      if (canvas.hasPointerCapture(pointerId)) canvas.releasePointerCapture(pointerId)
-      canvas.style.cursor = 'grab'
-    }
-    const onWheel = (event: WheelEvent) => {
-      if (this.model === null) return
-      event.preventDefault()
-      const rect = canvas.getBoundingClientRect()
-      const factor = STAGE_REF_HEIGHT / Math.max(rect.height, 1)
-      const mx = (event.clientX - rect.left - rect.width / 2) * factor
-      const my = (event.clientY - rect.top - rect.height / 2) * factor
-      const prevZoom = this.pan.zoom
-      const nextZoom = clamp(prevZoom * Math.exp(-event.deltaY * 0.0012), 0.1, 5)
-      const ratio = nextZoom / prevZoom
-      commit(mx - (mx - this.pan.panX) * ratio, my - (my - this.pan.panY) * ratio, nextZoom)
-    }
-    const onDoubleClick = () => {
-      if (this.model === null) return
-      commit(0, 0, 1)
-    }
-    canvas.addEventListener('pointerdown', onDown)
-    canvas.addEventListener('pointermove', onMove)
-    canvas.addEventListener('pointerup', onUp)
-    canvas.addEventListener('pointercancel', onUp)
-    canvas.addEventListener('lostpointercapture', onUp)
-    canvas.addEventListener('wheel', onWheel, { passive: false })
-    canvas.addEventListener('dblclick', onDoubleClick)
-    this.unbindPointer = () => {
-      canvas.removeEventListener('pointerdown', onDown)
-      canvas.removeEventListener('pointermove', onMove)
-      canvas.removeEventListener('pointerup', onUp)
-      canvas.removeEventListener('pointercancel', onUp)
-      canvas.removeEventListener('lostpointercapture', onUp)
-      canvas.removeEventListener('wheel', onWheel)
-      canvas.removeEventListener('dblclick', onDoubleClick)
-    }
-  }
-  private place(model = this.model): void {
+  protected get hasModel() { return this.model !== null }
+  protected get logicalHeight() { return this.app.screen.height }
+  protected place(model = this.model): void {
     if (model === null) return
     const scale =
       Math.min(
@@ -585,8 +463,13 @@ export class Live2DHost {
     let loaded: any = null
     let textureUrls: Set<string> | null = null
     let loadSession: Live2DLoadSession | null = null
-    const getProtectedTextureUrls = (): ReadonlySet<string> | undefined =>
-      this.generation === generation ? undefined : this.inFlightTextureUrls?.get(this.generation)
+    // Pixi caches are global. A cancelled SDK callback can outlive the WebGL
+    // host after switching to PNG and back, even for the very same URL.
+    const owner = () => this.currentHost?.() ?? this
+    const getProtectedTextureUrls = (): ReadonlySet<string> | undefined => {
+      const host = owner()
+      return host === this && this.generation === generation ? undefined : host.inFlightTextureUrls?.get(host.generation)
+    }
     try {
       if (decodeModelPath(path) === null) throw new Error('模型必须由 /models/ 中完整本地目录加载')
       const url = new URL(path, location.origin)
@@ -621,7 +504,7 @@ export class Live2DHost {
         data,
         abort.signal,
         textureUrls,
-        () => this.model,
+        () => owner().model,
         getProtectedTextureUrls,
         () => generation !== this.generation
       )
@@ -646,9 +529,9 @@ export class Live2DHost {
       if (loadSession !== null) {
         loadSession.dispose()
       } else if (loaded !== null) {
-        destroyLive2DModel(loaded, this.model, getProtectedTextureUrls())
+        destroyLive2DModel(loaded, owner().model, getProtectedTextureUrls())
       } else if (textureUrls !== null) {
-        releaseOrphanedTextures(textureUrls, this.model, getProtectedTextureUrls())
+        releaseOrphanedTextures(textureUrls, owner().model, getProtectedTextureUrls())
       }
       if (generation !== this.generation && timedOutGeneration !== this.generation) return false
       const missing = error instanceof Live2DNotInstalled
@@ -853,7 +736,6 @@ export class Live2DHost {
     this.placeholder.visible = true
   }
   destroy(): void {
-    this.unbindModel()
     this.unbindViewport()
     this.unbindPreview()
     const canvas = this.app.view as HTMLCanvasElement

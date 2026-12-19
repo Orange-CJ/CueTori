@@ -1,6 +1,6 @@
 import { astraLoginStates, astraStates, llmStates, paidOutcomes, replyLimits, timingStages, type OperatorDiagnostics, type OperatorStatus } from '../../../contracts/diagnostics'
 import { astraModelPattern } from '../../../contracts/wire'
-import { decodeModelPath } from '../../../contracts/modelAssets.mjs'
+import { decodeStageModelPath } from '../../../contracts/modelAssets.mjs'
 import { watchOperatorResource, type OperatorContext, type ReadStatus } from './operatorPolling'
 
 type Input = OperatorDiagnostics['input']
@@ -77,7 +77,7 @@ export function isOperatorDiagnostics(value: unknown): value is OperatorDiagnost
     Object.entries(input.drops).every(([key, n]) => key.length > 0 && key.length <= 100 && count(n)) &&
     record(memory) && typeof memory.pending === 'boolean' && count(memory.failures) &&
     (memory.lastSavedAt === null || (count(memory.lastSavedAt) && Number.isFinite(new Date(memory.lastSavedAt).getTime()))) &&
-    count(obsConnections) && typeof modelUrl === 'string' && (!modelUrl || decodeModelPath(modelUrl) !== null)
+    count(obsConnections) && typeof modelUrl === 'string' && (!modelUrl || decodeStageModelPath(modelUrl) !== null)
 }
 
 export type DiagnosticsState = OperatorDiagnostics | ReadStatus

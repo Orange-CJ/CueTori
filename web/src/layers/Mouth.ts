@@ -2,6 +2,22 @@ import type { Calibration } from '../calibration'
 import type { FrameState } from '../FrameState'
 import type { Layer, Offsets } from '../ParameterMixer'
 import type { Emotion } from './Emotion'
+const pose = {
+  a: { open: 1, form: 0 },
+  i: { open: 0.65, form: 0.8 },
+  u: { open: 0.5, form: -0.65 },
+  mbp: { open: 0, form: 0 },
+  closed: { open: 0, form: 0 },
+}
+
+export function mouthDrive(st: FrameState, noiseFloor: number) {
+  const above = Math.max(0, st.audio.rms - noiseFloor)
+  const level = above > 0 ? above / (above + 0.018) : 0
+  const viseme = st.audio.viseme
+  const scale = viseme === 'a' || viseme === 'i' || viseme === 'u' ? 0.65 + 0.35 * pose[viseme].open : 1
+  return { level, open: st.speech && viseme !== 'mbp' ? Math.min(1, level * scale) : 0 }
+}
+
 export class Mouth implements Layer {
   readonly name = 'mouth'
   readonly priority = 30
@@ -13,18 +29,8 @@ export class Mouth implements Layer {
     private readonly defaults: { open: number; form: number }
   ) {}
   update(st: FrameState): Offsets {
-    const above = Math.max(0, st.audio.rms - this.cfg.noiseFloor)
-    const level = above > 0 ? above / (above + 0.018) : 0
-    const pose = {
-      a: { open: 1, form: 0 },
-      i: { open: 0.65, form: 0.8 },
-      u: { open: 0.5, form: -0.65 },
-      mbp: { open: 0, form: 0 },
-      closed: { open: 0, form: 0 },
-    }
-    const viseme = st.audio.viseme,
-      scale = viseme === 'a' || viseme === 'i' || viseme === 'u' ? 0.65 + 0.35 * pose[viseme].open : 1
-    const open = st.speech && viseme !== 'mbp' ? Math.min(1, level * scale) : 0
+    const { level, open } = mouthDrive(st, this.cfg.noiseFloor)
+    const viseme = st.audio.viseme
     if (!st.speech) {
       return { ParamMouthOpenY: -this.defaults.open }
     }

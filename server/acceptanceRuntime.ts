@@ -7,6 +7,7 @@ import { BlockList, isIP } from 'node:net'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
+import { isPngModel } from '../contracts/modelAssets.mjs'
 import { AuditSession } from './AuditSession'
 import { ContextManager } from './ContextManager'
 import { CosyEngine, sha256File } from './CosyEngine'
@@ -183,9 +184,11 @@ async function checkAssets(config: Config, voice: string, loopback: boolean, doc
   }
   if (doctor?.stage) {
     await requireFile('web/dist/index.html', '运行 npm run build')
-    const components = await live2dStatus()
-    if (!components.core) issues.push('请在控制台「皮套」导入 Cubism SDK for Web ZIP')
-    if (!components.adapter) issues.push('请在控制台「皮套」安装 Framework 和适配器')
+    if (config.modelUrl && !isPngModel(config.modelUrl)) {
+      const components = await live2dStatus()
+      if (!components.core) issues.push('请在控制台「皮套」导入 Cubism SDK for Web ZIP')
+      if (!components.adapter) issues.push('请在控制台「皮套」安装 Framework 和适配器')
+    }
     const result = await validateModelAssets(config.modelUrl)
     if (!result.ok) issues.push('modelUrl ' + result.reason + (portableWeb ? '，请重新导入模型' : '，请部署模型并重新构建'))
   }

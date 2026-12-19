@@ -1,5 +1,5 @@
 import { emotionTags, initial, timing } from '../../contracts/index'
-import { decodeModelPath } from '../../contracts/modelAssets.mjs'
+import { decodeStageModelPath } from '../../contracts/modelAssets.mjs'
 import type { ClientFrame, ServerFrame, ServerPayloads, VisemeId } from '../../contracts/index'
 import type { Bus } from './bus'
 import { isInputState, isOperatorStatus } from './state/diagnostics'
@@ -149,7 +149,7 @@ function decodePayload(value: Envelope): ServerFrame | null {
       if (calibration === null) throw new Error('invalid stage calibration')
       value.calibration = calibration
     }
-    if (value.modelUrl !== undefined && value.modelUrl !== '' && (typeof value.modelUrl !== 'string' || decodeModelPath(value.modelUrl) === null))
+    if (value.modelUrl !== undefined && value.modelUrl !== '' && (typeof value.modelUrl !== 'string' || decodeStageModelPath(value.modelUrl) === null))
       throw new Error('invalid stage modelUrl')
   }
   if (

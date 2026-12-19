@@ -1,5 +1,5 @@
 import { isViewportRequestId, timing, type StageCalibration, type StageSync, type ViewportState } from '../../contracts/index'
-import { decodeModelPath } from '../../contracts/modelAssets.mjs'
+import { decodeStageModelPath } from '../../contracts/modelAssets.mjs'
 import { finishModel, loadOutcome, requestModel, transitionEdits, type LoadOutcome, type StageEdits, type StageModels } from './stageState'
 import type { Bus, StageModel } from './bus'
 import type { BypassClient } from './BypassClient'
@@ -362,8 +362,8 @@ export function createStageController(deps: StageControllerDeps): StageControlle
   }
 
   ctx.switchModel = async url => {
-    if (decodeModelPath(url) === null) {
-      return { ok: false, message: '模型路径必须为 /models/.../*.model3.json' }
+    if (decodeStageModelPath(url) === null) {
+      return { ok: false, message: '请选择应声雀，或输入 /models/ 下的 .pngtuber.json 或 .model3.json 路径' }
     }
     if (operator && !sandbox && !ctx.connected) {
       return { ok: false, message: '未连接内核，无法切换皮套' }
@@ -524,7 +524,7 @@ export function createStageController(deps: StageControllerDeps): StageControlle
       on('preview_stop', () => channel.postMessage({ type: 'preview_stop' }))
       const pendingLoads = new Map<string, (rendered: string | null, ok: boolean, message: string, superseded?: boolean) => void>()
       const isReportedUrl = (value: unknown): value is string =>
-        typeof value === 'string' && (value === '' || decodeModelPath(value) !== null)
+        typeof value === 'string' && (value === '' || decodeStageModelPath(value) !== null)
       desktopLoad = (url, requestId = crypto.randomUUID(), rollbackOf) => new Promise(resolve => {
         if (requestId !== rollbackRequestId) desktopTrialId = requestId
         let timer = globalThis.setTimeout(() => {
@@ -594,7 +594,7 @@ export function createStageController(deps: StageControllerDeps): StageControlle
           if (msg.value === null) return reportStageModel(null)
           const { renderedUrl, failedUrl } = msg.value ?? {}
           if (!isReportedUrl(renderedUrl)) return
-          if (failedUrl !== undefined && (typeof failedUrl !== 'string' || decodeModelPath(failedUrl) === null)) return
+          if (failedUrl !== undefined && (typeof failedUrl !== 'string' || decodeStageModelPath(failedUrl) === null)) return
           reportStageModel(failedUrl === undefined ? { renderedUrl } : { renderedUrl, failedUrl })
         } else if (msg.type === 'load_model_result') {
           if (isReportedUrl(msg.renderedUrl)) {

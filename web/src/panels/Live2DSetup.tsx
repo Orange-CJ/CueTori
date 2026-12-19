@@ -77,7 +77,7 @@ export function Live2DSetup({ client, onReady }: {
       <StudioButton variant="ghost" size="xs" disabled={!!busy}
         aria-label="刷新安装状态" onClick={() => void request('status')}><RefreshCw size={14} /></StudioButton>
     </div>}
-    hint={ready ? undefined : '仅在舞台显示角色时需要。跳过安装也能使用弹幕、语音和字幕。'}>
+    hint={ready ? undefined : '仅加载 Live2D 模型时需要。应声雀和 PNG 角色可直接使用。'}>
     {components && !components.adapter && <div className="flex flex-col items-start gap-2">
       <p className="plugin-help">通过 jsDelivr 下载 pixi-live2d-display 0.5.0-beta，内含 Cubism Web Framework。</p>
       <div className="flex flex-wrap items-center text-[12px]">

@@ -22,7 +22,16 @@ html, body, #app {
   background: transparent;
 }
 
-/* Live2D Canvas Stage */
+/* Transparent stage shared by the Canvas 2D and WebGL renderers. */
+.stage-empty:not([hidden]) {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: #c5d8e8;
+  font-size: 18px;
+  pointer-events: none;
+}
 .stage {
   position: absolute;
   inset: 0;
