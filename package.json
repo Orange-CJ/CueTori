@@ -17,6 +17,8 @@
     "test:quick": "tsx --test tests/context.test.ts tests/sentence.test.ts tests/tts.test.ts tests/stage.test.ts tests/stage-transitions.test.ts tests/hud.test.ts tests/studio.test.ts",
     "test": "tsx --test --test-timeout=60000 tests/*.test.ts",
     "desktop": "node desktop/launch.mjs",
+    "build:rehearsal": "node web/rehearsalPage.mjs",
+    "rehearsal": "npm run build:rehearsal && node desktop/launch.mjs --rehearsal",
     "prepare:assets": "node tools/prepare-assets.mjs",
     "prepare:fillers": "tsx tools/generate-fillers.ts"
   },

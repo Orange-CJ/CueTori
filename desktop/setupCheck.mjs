@@ -1,0 +1,124 @@
+// @ts-check
+import { lstat } from 'node:fs/promises'
+import { dirname, join, parse, resolve, sep } from 'node:path'
+import { defaultConfigPath, portableDataDir, readConfigSource } from '../server/config-source.mjs'
+
+const ids = /** @type {const} */ (['config', 'python', 'worker', 'cuda', 'model', 'voice', 'device'])
+/** @typedef {typeof ids[number]} Id */
+/** @typedef {'found' | 'missing' | 'attention'} State */
+/** @typedef {{id: Id, state: State, detail: string}} Item */
+
+/** @param {Id} id @param {State} state @param {string} detail @returns {Item} */
+function item(id, state, detail) {
+  return { id, state, detail }
+}
+
+// Do not follow junctions to shares, search PATH or execute a configured program.
+/** @param {unknown} path @param {boolean} [directory] @returns {Promise<State>} */
+async function probe(path, directory = false) {
+  if (typeof path !== 'string' || !path.trim() || /^[\\/]{2}|[\x00-\x1f]/u.test(path)) return 'attention'
+  const target = resolve(path)
+  const { root } = parse(target)
+  if (/^[\\/]{2}/u.test(root) || target.slice(root.length).includes(':')) return 'attention'
+  let current = root
+  try {
+    for (const segment of target.slice(root.length).split(sep)) {
+      current = join(current, segment)
+      const info = await lstat(current)
+      if (info.isSymbolicLink()) return 'attention'
+      if (current === target) return (directory ? info.isDirectory() : info.isFile()) ? 'found' : 'attention'
+    }
+  } catch (error) {
+    if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') return 'missing'
+  }
+  return 'attention'
+}
+
+/** @param {Id} id @param {string} dir @param {string[]} names @param {string} hint */
+async function libraries(id, dir, names, hint) {
+  for (const name of names) {
+    const state = await probe(join(dir, name))
+    if (state !== 'found') return item(id, state, (state === 'missing' ? '缺少 ' : '无法检查 ') + name + '。' + hint)
+  }
+  return item(id, 'found', id === 'cuda' ? '已找到 CUDA 12 运行库，未验证显卡。' : '已找到 Cosy 程序和配套 DLL。')
+}
+
+/** @param {unknown} cudaBin */
+async function checkCuda(cudaBin) {
+  if (cudaBin !== undefined && typeof cudaBin !== 'string') return item('cuda', 'attention', '请核对 cudaBin 类型。')
+  // Match ttsWorkerPath's first existing CUDA directory, even if a DLL is missing there.
+  for (const dir of [process.env.LIVE2D_CUDA_BIN, cudaBin, 'dependencies/cuda-12.8/bin']) {
+    if (!dir) continue
+    const state = await probe(dir, true)
+    if (state === 'attention') return item('cuda', state, '无法检查，请核对 LIVE2D_CUDA_BIN 和 cudaBin。')
+    if (state === 'found') return libraries('cuda', dir, ['cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll'], '请核对 CUDA 12.8 安装目录。')
+  }
+  return item('cuda', 'missing', '检查范围内未找到 CUDA 12.8，请单独安装并指定 cudaBin。')
+}
+
+/** @param {'python'|'worker'|'model'|'voice'} id @param {unknown} path @param {string} field @param {string} hint */
+async function checkFile(id, path, field, hint) {
+  if (typeof path !== 'string' || ((id === 'worker' || id === 'python') && !/[\\/]/u.test(path)))
+    return item(id, 'attention', '请在 ' + field + ' 中指定本地文件路径。')
+  const state = await probe(path)
+  if (state === 'attention') return item(id, state, '无法检查，请核对 ' + field + ' 的本地路径和权限。')
+  if (state === 'missing') return item(id, state, hint)
+  if (id === 'worker') return libraries(id, dirname(path),
+    ['cosyvoice.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll', 'ggml-cuda.dll'], '请检查 Cosy 组件。')
+  return item(id, state, '已找到 ' + field + ' 指向的文件。')
+}
+
+/** @param {State} state @param {string} detail */
+function skipped(state, detail) {
+  return ids.map(id => id === 'config' ? item(id, state, detail) : item(id, 'attention', '请先核对配置，再重新检查。'))
+}
+
+/**
+ * Only the desktop CLI may supply a path. Never send config values or errors to the renderer.
+ * @param {string} [configPath]
+ * @returns {Promise<Item[]>}
+ */
+export async function checkSetup(configPath) {
+  const path = configPath ?? defaultConfigPath
+  if (!/\.json$/iu.test(path)) return skipped('attention', '向导仅检查本地 JSON 配置文件。')
+  const state = await probe(path)
+  if (state === 'attention') return skipped(state, '无法读取配置，请检查本地路径和权限。')
+  if (state === 'missing' && configPath !== undefined) return skipped(state, '找不到指定配置，请核对 --config。')
+
+  /** @type {Record<string, unknown>} */
+  let config
+  try {
+    config = state === 'found' ? await readConfigSource(path) : {}
+  } catch {
+    return skipped('attention', '配置无法读取或解析，请核对 JSON 格式与端口。')
+  }
+
+  // A model import can create a partial config. Only fill omitted fields, never override explicit values.
+  const defaults = ['python', 'ttsExecutable', 'ttsModel', 'cosyPrompt']
+  if (defaults.some(key => !(key in config))) {
+    const example = join(portableDataDir ?? '', 'config.example.json')
+    try {
+      if (await probe(example) !== 'found') return skipped('attention', '无法检查默认路径，请核对 config.example.json。')
+      const fallback = await readConfigSource(example)
+      for (const key of defaults) if (!(key in config)) config[key] = fallback[key]
+    } catch {
+      return skipped('attention', '示例配置无法读取或解析，请核对 config.example.json。')
+    }
+  }
+
+  const { ttsSha256, device } = config
+  return [
+    item('config', state, state === 'found' ? '已读取本地配置。' : '按示例路径检查。请复制示例为 config.local.json。'),
+    await checkFile('python', config.python, 'python', '请安装 Python 组件或核对 python。'),
+    await checkFile('worker', config.ttsExecutable, 'ttsExecutable', '请安装 Cosy 组件或核对 ttsExecutable。'),
+    await checkCuda(config.cudaBin),
+    ttsSha256 !== undefined && (typeof ttsSha256 !== 'string' || !/^[a-f0-9]{64}$/iu.test(ttsSha256.trim()))
+      ? item('model', 'attention', '请在 ttsSha256 中填写 64 位十六进制摘要。')
+      : await checkFile('model', config.ttsModel, 'ttsModel', '请准备语音权重并核对 ttsModel 与 ttsSha256。'),
+    await checkFile('voice', config.cosyPrompt, 'cosyPrompt', '请准备获授权的参考音色并核对 cosyPrompt。'),
+    device == null ? item('device', 'attention', '未指定 device，将使用系统默认输出。直播前请核对。')
+      : typeof device === 'number' && Number.isSafeInteger(device) && device >= 0
+        ? item('device', 'found', '已指定输出设备编号，未验证设备是否可用。')
+        : item('device', 'attention', 'device 应为非负整数或 null。'),
+  ]
+}

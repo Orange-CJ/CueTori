@@ -62,5 +62,5 @@ export async function checkedFile(root, key) {
 /** @param {string} root */
 export async function* runtimeSources(root) {
   for (const name of sourceDirectories)
-    yield* runtimeFiles(join(root, name), name, /\.(ts|mjs)$/u)
+    yield* runtimeFiles(join(root, name), name, name === 'desktop' ? /\.(ts|mjs|cjs)$/u : /\.(ts|mjs)$/u)
 }

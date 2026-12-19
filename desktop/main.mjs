@@ -5,15 +5,18 @@ import { mkdir, readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { shutdownMs } from '../contracts/shutdown.mjs'
-import { readConfigSource, resolveBlivechatPort } from '../server/config-source.mjs'
+import { defaultConfigPath, portableDataDir, readConfigSource, resolveBlivechatPort } from '../server/config-source.mjs'
 import { controlExternalUrl, createOperatorHeaderFilter, exchangeVerifiedSession, probeKernelHealth } from './auth.mjs'
 import { buildManagedKernelArgs, desktopAppArgs, parseDesktopArgs } from './cli.mjs'
 import { desktopExitCode, stopManagedKernel } from './shutdown.mjs'
 
 process.chdir(fileURLToPath(new URL('..', import.meta.url)))
-const cli = parseDesktopArgs(desktopAppArgs(process.argv, app.isPackaged))
+const args = desktopAppArgs(process.argv, app.isPackaged)
+const cli = parseDesktopArgs(args)
+const firstVisit = Boolean(portableDataDir && !args.length && !existsSync(defaultConfigPath) && !existsSync(cli.userDataDir))
+const rehearsal = cli.rehearsal || firstVisit
 app.setName('CueTori')
-app.setPath('userData', cli.userDataDir)
+app.setPath('userData', rehearsal ? resolve(cli.runtimeDir, 'rehearsal-profile') : cli.userDataDir)
 
 const {
   configPath,
@@ -27,11 +30,7 @@ const {
   desktopTokenFile,
 } = cli
 
-const configSource = await readConfigSource(configPath)
-const port = explicitPort === null ? configSource.port : Number(explicitPort)
-const blivechatPort = resolveBlivechatPort(configSource.blivechatPort, port)
-const origin = new URL(`http://127.0.0.1:${port}`).origin
-const blivechatOrigin = new URL(`http://127.0.0.1:${blivechatPort}`).origin
+const configSource = rehearsal ? null : await readConfigSource(configPath)
 
 let managedKernel = null
 let kernelLogClosed = Promise.resolve()
@@ -92,7 +91,7 @@ async function exitApp(code = 0, failure = null) {
   app.exit(exitCode)
 }
 
-async function startManagedKernel() {
+async function startManagedKernel(port) {
   await mkdir(runtimeDir, { recursive: true })
   const logPath = resolve(runtimeDir, 'desktop-kernel.log')
   const logStream = createWriteStream(logPath, { flags: 'a' })
@@ -164,6 +163,14 @@ app.on('before-quit', event => {
 })
 
 app.whenReady().then(async () => {
+  if (configSource === null) {
+    const { openRehearsal } = await import('./rehearsal.mjs')
+    return openRehearsal(cli, firstVisit)
+  }
+  const port = explicitPort === null ? configSource.port : Number(explicitPort)
+  const blivechatPort = resolveBlivechatPort(configSource.blivechatPort, port)
+  const origin = new URL(`http://127.0.0.1:${port}`).origin
+  const blivechatOrigin = new URL(`http://127.0.0.1:${blivechatPort}`).origin
   const localSession = session.fromPartition(`persist:live2d-${port}`)
   localSession.setPermissionRequestHandler((_wc, _permission, callback) => callback(false))
   const probeHealth = async () => {
@@ -203,7 +210,7 @@ app.whenReady().then(async () => {
       if (!existsSync(resolve('web/dist/index.html'))) {
         throw new Error('缺少前端构建产物 web/dist，请先执行 npm run build。')
       }
-      const launched = await startManagedKernel()
+      const launched = await startManagedKernel(port)
       const deadline = Date.now() + 20000
       while (Date.now() < deadline) {
         if (launched.getSpawnError() !== null) {
