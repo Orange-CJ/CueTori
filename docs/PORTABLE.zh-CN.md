@@ -1,8 +1,17 @@
 # CueTori Windows x64 便携版
 
-解压到当前用户可写的目录，运行 `CueTori.exe`。默认使用本机端口 8787。主包自带 Electron 和 Node，首次打开时没有角色、声音或直播输入。先打开控制台检查状态，再按需安装组件。不要在运行时从压缩包内直接打开程序。
+解压到当前用户可写的目录，运行 `CueTori.exe`。主包自带 Electron 和 Node。不要在压缩包内直接运行。
 
-## 首次启动的状态
+## 先离线试播
+
+全新目录下没有 `data/config.local.json` 和默认桌面用户档案时，无参数双击先打开应声雀试播页。点「开始试播」或选一条虚构弹幕。默认静音，电子鸟鸣和本机中文朗读使用系统默认输出，与正式直播配置的声卡无关。没有可用的 Windows 普通话声音时会退回电子鸟鸣。
+
+- 试播使用预设回复，不启动内核，不访问直播间或远端模型。点击「使用向导 → 检查本机」才读取配置做文件检查，不改设置，也不验证实际硬件。
+- 选择「进入控制台」并确认后，程序会重新启动并按配置拉起真实内核。已有配置或桌面档案时，双击直接进入正常流程。默认端口为 8787。
+- 随时可运行 `.\CueTori.exe --rehearsal` 单独试播，可用 `--runtime-dir` 指定独立档案目录。手动试播不会自动转入直播。不要与会启动内核的 `--demo` 混用。
+- 只要浏览器试播，可单独打开 `resources/app/web/dist/rehearsal.html`。它提供鸟鸣与静音，不包含本机朗读或文件检查。
+
+## 启动真实内核后的状态
 
 只解压 Desktop 主包时，控制台可能显示“声卡 异常”和“TTS 预热/离线”。打开 `http://127.0.0.1:8787/health`（端口按实际配置替换），`status` 为 `degraded` 表示内核已响应，部分功能暂不可用。可根据 `faults` 按需补齐组件。
 
@@ -35,7 +44,17 @@
 1. 若没有 `data/config.local.json`，从同目录的 `config.example.json` 复制一份再编辑。已有配置请勿覆盖。未指定 `--config` 时允许首次启动缺少此文件。显式指定的配置缺失会报错。命令行建议用绝对路径，配置中的相对文件路径以 `resources/app` 为基准。
 2. 在本地 `data/.env` 配置模型接口所需的密钥。默认使用 `DEEPSEEK_API_KEY`。先核对服务地址，再填写对应凭据。将 `room` 留空可关闭直连弹幕。数据不会随安装包附送。
 3. 需要声音时，将语音权重和参考音色放入 `data/assets/tts/cosy/`，核对示例中的 `ttsModel`、`ttsSha256` 和 `cosyPrompt`。更换权重后填写对应的 64 位十六进制 SHA-256。直播前选好 `device`，留为 null 会使用系统默认输出设备。
-4. 不显示角色可跳过 Live2D。字幕、弹幕、自动回复和语音各自按需配置。
+4. 启动后，可在「皮套 → 舞台角色」选「使用应声雀」，无需 Live2D。
+
+## 用自己的 PNG 角色
+
+在 `data/web/public/models/star/` 放两张同尺寸透明图片 `idle.png` 和 `talk.png`，分别为闭嘴和张嘴状态。同目录新建 UTF-8 清单 `star.pngtuber.json`。
+
+```json
+{ "version": 1, "neutral": { "idle": "idle.png", "talk": "talk.png" } }
+```
+
+在「皮套 → 舞台角色」输入 `/models/star/star.pngtuber.json` 并点「加载模型」。可再加 `happy`、`sad`、`angry`、`surprised`、`pout` 表情，以及 `blink`、`talkBlink` 闭眼图。单张 PNG 最多 16 MiB、每边最多 4096 像素，全套最多 33,554,432 像素。PNG 无需使用下方的 Live2D 导入命令。
 
 ## 可选的 Live2D 舞台
 

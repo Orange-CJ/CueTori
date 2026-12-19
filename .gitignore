@@ -87,6 +87,7 @@ operator-token
 live2dcubismcore*.js
 *.png
 *.webp
+!/docs/brand/rehearsal.webp
 *.jpg
 *.jpeg
 *.mp3

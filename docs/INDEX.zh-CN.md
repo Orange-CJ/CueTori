@@ -4,6 +4,7 @@
 | --- | --- |
 | 看项目能做什么、需要什么硬件 | [项目首页](../README.md) · [运行环境与硬件要求](../README.md#运行环境与硬件要求) |
 | 了解桌宠插件如何演变成独立直播 Agent | [CueTori 开发历程](HISTORY.zh-CN.md) |
+| 先看角色动起来，或导入自己的两张 PNG | [离线试播与 PNG 角色](REHEARSAL.zh-CN.md) |
 | 从零开始，听到第一句话 | [快速入门](QUICKSTART.zh-CN.md) · [预检与试听](QUICKSTART.zh-CN.md#预检与试听) |
 | 启动本地构建的 Windows 便携版 | [解压、选装组件、配置和导入模型](PORTABLE.zh-CN.md) · [组装说明](PORTABLE-BUILD.zh-CN.md) |
 | 不装语音模型，先检查代码和前端 | [只验证源码](QUICKSTART.zh-CN.md#只验证源码) |
@@ -13,6 +14,7 @@
 | 找到弹幕、回复队列、音频与舞台代码 | [系统架构](../ARCHITECTURE.zh-CN.md) |
 | 接入本地插件，维护梗百科 | [插件协议与示例](PLUGIN-HOOKS.zh-CN.md) |
 | 排查断流、音频、延迟与回归测试 | [诊断与回归](DIAGNOSTICS.zh-CN.md) |
+| 查看后续计划和验收条件 | [公开版路线图](ROADMAP.zh-CN.md) |
 | 了解已支持的能力和环境限制 | [实现范围](../IMPLEMENTATION.zh-CN.md) |
 | 了解免费使用、素材授权和权益反馈方式 | [创作者权益声明](CREATOR-RIGHTS.zh-CN.md) · [MIT 许可](../LICENSE) |
 | 查找上游版本和资产边界 | [第三方说明](../THIRD_PARTY.md) |

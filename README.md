@@ -13,17 +13,27 @@
 </p>
 
 <p align="center">
-  <a href="docs/QUICKSTART.zh-CN.md"><strong>第一次开口</strong></a> ·
+  <a href="docs/REHEARSAL.zh-CN.md"><strong>离线试播</strong></a> ·
+  <a href="docs/QUICKSTART.zh-CN.md">第一次开口</a> ·
   <a href="docs/USAGE.zh-CN.md">安装与运行</a> ·
   <a href="docs/DIAGNOSTICS.zh-CN.md">故障排查</a> ·
   <a href="docs/INDEX.zh-CN.md">全部文档</a>
 </p>
 
-**CueTori 是一款让 Live2D 角色在 B 站跟观众聊天的 AI 虚拟主播软件。** 观众问「今天打算玩什么？」时，你可以把这条弹幕置顶。角色会看向弹幕区，再转回来开口回答。
+**CueTori 让虚拟主播在 B 站跟观众聊天。** 可以直接用内置的应声雀，也可以换成自己的 PNG 或 Live2D 角色。 观众问「今天打算玩什么？」时，你可以把这条弹幕置顶。角色会看向弹幕区，再转回来开口回答。
 
-CueTori 免费开源，目前处于早期开发阶段，提供 Windows 源码版。语音由本机的 CosyVoice3 合成，回复由你选择的语言模型生成。首次使用需要编译语音程序，自备模型权重和有权使用的音色。
+<p align="center">
+  <a href="docs/REHEARSAL.zh-CN.md"><img src="docs/brand/rehearsal.webp" width="800" alt="应声雀读到饼干跑了的弹幕，露出惊讶的表情，随后跟着预设回复开口"></a>
+</p>
 
-<!-- 实机演示插入位置 -->
+上图节选自[离线试播](docs/REHEARSAL.zh-CN.md)，使用虚构弹幕和预设回复。首次检出后在项目根目录运行以下命令，双击生成的 `web/dist/rehearsal.html` 即可体验。无需密钥、独显、模型权重或 Live2D SDK。
+
+```powershell
+npm ci --ignore-scripts --no-audit --no-fund
+npm run build:rehearsal
+```
+
+CueTori 免费开源，目前处于早期开发阶段，提供 Windows 源码版。真实直播时，回复由你选择的语言模型生成，语音由本机的 CosyVoice3 合成。使用本机合成需要准备语音程序、模型权重和有权使用的音色。
 
 ## 为什么选择 CueTori？
 
@@ -40,7 +50,7 @@ CueTori 免费开源，目前处于早期开发阶段，提供 Windows 源码版
 flowchart LR
     A[B 站弹幕] --> B[筛选与排队] --> C[流式生成回复] --> D[本机语音合成]
     D --> E[声卡播放]
-    E -->|播放回执| F[Live2D 舞台]
+    E -->|播放回执| F[PNG 或 Live2D 舞台]
     F -->|透明画面与字幕| G[OBS]
     E -->|单独采集声音| G
 ```
@@ -71,8 +81,9 @@ AMD 和 Intel 显卡暂未适配 GPU 语音推理。其他 NVIDIA 显卡可查�
 
 | 我想…… | 从这里开始 |
 | --- | --- |
+| 先试试表情和字幕 | [离线试播与自定义 PNG](docs/REHEARSAL.zh-CN.md)，支持虚构弹幕、打断和重播。 |
 | 先听听角色的声音 | [从零到第一次开口](docs/QUICKSTART.zh-CN.md)，无需直播间、API 密钥、Live2D 模型或 OBS。 |
-| 把角色放到桌面上 | [准备 Electron](docs/USAGE.zh-CN.md#环境准备)，用 `启动桌面.cmd` 启动，在控制台「皮套」[安装可选 Live2D 组件并导入角色](docs/USAGE.zh-CN.md#模型导入)。 |
+| 把角色放到桌面上 | [准备 Electron](docs/USAGE.zh-CN.md#环境准备)，用 `启动桌面.cmd` 启动，在控制台「皮套」选择应声雀、载入 PNG 或[导入 Live2D 角色](docs/USAGE.zh-CN.md#模型导入)。 |
 | 让角色回复弹幕 | [配置房间和模型服务](docs/USAGE.zh-CN.md#配置与启动)，熟悉[队列、打断与暖场](docs/USAGE.zh-CN.md#舞台与控制台特性)。 |
 | 把角色放进 OBS | 默认浏览器源为 `http://127.0.0.1:8787/?mode=obs`，详见[运行模式](docs/USAGE.zh-CN.md#常用运行模式)。 |
 | 只验证源码 | [安装依赖、运行快速测试并构建前端](docs/QUICKSTART.zh-CN.md#只验证源码)。 |
@@ -100,6 +111,6 @@ AMD 和 Intel 显卡暂未适配 GPU 语音推理。其他 NVIDIA 显卡可查�
 
 我希望每个人都能免费使用和改进 CueTori。**我不会收取源码下载费、激活费或使用费。** 你选择的模型服务或委托创作可能另行收费。
 
-项目原创代码采用 [MIT 许可](LICENSE)。仓库不附带角色、声音样本、模型权重、Cubism Core、Framework 或 Live2D 适配器。跳过 Live2D 仍能使用弹幕、语音和字幕。请尊重画师、建模师和配音老师的意愿，先确认素材授权涵盖你的用途。如果创作者不希望作品用于 AI 项目，请尊重这个决定。
+项目原创代码、应声雀和试播台词采用 [MIT 许可](LICENSE)。仓库不附带第三方角色、声音样本、模型权重、Cubism Core、Framework 或 Live2D 适配器。请尊重画师、建模师和配音老师的意愿，先确认素材授权涵盖你的用途。如果创作者不希望作品用于 AI 项目，请尊重这个决定。
 
 [完整声明与权益反馈](docs/CREATOR-RIGHTS.zh-CN.md) · [第三方声明](NOTICE) · [依赖与素材说明](THIRD_PARTY.md)

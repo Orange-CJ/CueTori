@@ -44,7 +44,7 @@ Windows 下省略 `python` 时使用项目根目录的 `.venv/Scripts/python.exe
 
 开发模式（内核 `--dev` 配合 Vite）优先使用 `web/public/models/<id>`，整个模型目录不存在时才回退到 `web/dist/models/<id>`。同名目录的贴图和表情映射不会跨目录混用。源码正式模式从 `web/dist` 读取角色模型，导入角色后需重新构建。运行时组件独立安装，无需重新构建。
 
-不使用角色可以跳过 Live2D，其他功能独立运行。先按常规方式构建前端并启动程序，在控制台「皮套 → Live2D 组件」完成以下操作。
+内置应声雀和自备 PNG 角色都可以[跳过 Live2D 组件](REHEARSAL.zh-CN.md#在真实舞台上使用应声雀)。使用 Live2D 模型时，先按常规方式构建前端并启动程序，再到控制台「皮套 → Live2D 组件」完成以下操作。
 
 1. 阅读并确认授权协议，点击「安装 Framework 和适配器」。内核通过 jsDelivr 下载 pixi-live2d-display 0.5.0-beta 内含 Framework 的 Cubism 4 构建，核对固定 SHA-256 后安装。
 2. 从 [Live2D 官网](https://www.live2d.com/zh-CHS/sdk/download/web/)阅读条款并下载 Cubism SDK for Web。拖入原始 ZIP 或点击选择，确认来源后程序仅提取 Core。ZIP 上限 128 MiB，Core 上限 8 MiB。脚本会在舞台页面执行，浏览器版舞台与操作员控制台可能共用同一页面。文件结构、API 特征和 CRC 检查无法证明来源。勿导入第三方 ZIP。

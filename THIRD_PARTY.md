@@ -25,5 +25,5 @@
 ## 本地资产
 
 - 源码和便携包均不附带上述可选组件。请自行从 [Live2D 官网](https://www.live2d.com/zh-CHS/sdk/download/web/)获取 Web SDK。使用和发布前请按具体用途确认适用的第三方许可。
-- 仓库不含模型权重、参考音频、Cubism Core、角色模型、纹理和动作文件。[导入工具](tools/prepare-assets.mjs)可用 `--core` 直接指定本机 SDK 中的 Core，配合 `--license` 复制许可文件。`--ref` 仅用于兼容已有的 `live2d-pet/packages/plugin/vendor` 目录布局。SDK 和角色模型需自行获取。
+- 应声雀和试播鸟鸣由项目代码绘制及合成。仓库不含模型权重、参考音频、Cubism Core、第三方角色模型、纹理和动作文件。[导入工具](tools/prepare-assets.mjs)可用 `--core` 直接指定本机 SDK 中的 Core，配合 `--license` 复制许可文件。`--ref` 仅用于兼容已有的 `live2d-pet/packages/plugin/vendor` 目录布局。SDK 和角色模型需自行获取。
 - 使用角色或声音前，请向权利人确认授权范围和署名要求。示例表情映射只演示参数配置，导入前请按自己的角色调整。详见[模型导入](docs/USAGE.zh-CN.md#模型导入)。
