@@ -277,6 +277,51 @@ async function setupAstra(t: TestContext, rotationMs = 0) {
     get resumeUnsubscribe() { return resumeUnsubscribe } }
 }
 
+test('without an HTTP key, paid replies wait for the provider and resume exactly once', async t => {
+  let ready = false, declines = 0
+  const recover = t.mock.fn(() => Infinity)
+  const { coordinator, window, context, metrics, start } = await setupTurn(t, () => assert.fail('unexpected HTTP'), {
+    replyProvider: {
+      firstClauseChars: 7, get ready() { return ready }, recover, invalidate() {},
+      async *stream(prompt, selected, _signal, _trace, fallback, tail) {
+        assert.ok(ready)
+        // Bound the mock so a regression cannot starve the test runner's timers.
+        if (selected === '仅备用' && ++declines <= 2) return yield* fallback.stream(prompt, tail)
+        yield { type: 'text', delta: firstSentence }
+        yield { type: 'done', finishReason: 'stop' }
+      },
+    },
+  })
+  delete process.env.DEEPSEEK_API_KEY
+  window.accept(makeEvent({ id: 'first', tags: ['sc'] }))
+  window.flush()
+  assert.equal(coordinator.pendingCount, 1)
+  assert.equal(coordinator.operatorStatus.busy, false)
+  assert.equal(coordinator.operatorStatus.cooldownMs, 0)
+  assert.equal(coordinator.llmState, 'no_key')
+  assert.equal(recover.mock.callCount(), 1)
+
+  ready = true
+  coordinator.providerChanged()
+  await coordinator.waitForActiveTurn()
+  assert.equal(coordinator.llmState, 'idle')
+  assert.equal(coordinator.pendingCount, 0)
+  assert.equal(metrics.faults.has('llm_http'), false)
+  await start(makeEvent({ id: 'declined', uid: '2003', text: '仅备用', tags: ['sc'] }))
+  await coordinator.waitForActiveTurn()
+  assert.equal(declines, 1)
+  assert.equal(metrics.counters.get('llm.error.fallback_unavailable'), 1)
+  assert.equal(coordinator.pendingCount, 0)
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', requestId: 'pause', op: 'pause' })
+  window.accept(makeEvent({ id: 'second', uid: '2002', text: '另一条留言', tags: ['sc'] }))
+  window.flush()
+  const id = coordinator.operatorStatus.waiting[0].id
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', requestId: 'reply', op: 'reply', id })
+  await coordinator.waitForActiveTurn()
+  assert.deepEqual(context.getMemorySnapshot().pairs.map(p => p.eventId), ['first', 'second'])
+  assert.deepEqual(coordinator.operatorStatus.recentPaid.map(row => row.outcome), ['replied', 'failed', 'replied'])
+})
+
 for (const status of [401, 403, 429]) test('Astra resumes paid replies after fallback HTTP ' + status, async t => {
   const fixture = await setupAstra(t)
   fixture.state.warmup = 'interleave'
