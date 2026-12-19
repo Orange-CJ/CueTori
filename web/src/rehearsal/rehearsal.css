@@ -1,0 +1,219 @@
+:root {
+  color-scheme: light;
+  font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+  color: #262441;
+  background: #f6f6fb;
+  font-synthesis: none;
+  -webkit-font-smoothing: antialiased;
+  --muted: #75738d;
+  --brand: #654fdb;
+  --line: #e8e7f1;
+}
+* { box-sizing: border-box }
+body, h1, h2, ol, p { margin: 0 }
+button, select { font: inherit; cursor: pointer; color: inherit; background: none; border: none; padding: 0 }
+button { display: inline-flex; align-items: center; justify-content: center; gap: 9px; transition: background .15s, color .15s, transform .15s }
+button:active { transform: translateY(1px) }
+button:disabled { cursor: wait; opacity: .6 }
+:focus-visible { outline: 3px solid #a696ff; outline-offset: 3px }
+button svg, label svg, h2 svg, span svg { width: 18px; height: 18px; stroke-width: 2 }
+ol { padding: 0; list-style: none }
+::selection { background: #dad3ff }
+.wrap {
+  width: min(1200px, 93vw);
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  margin: auto;
+  justify-content: center;
+  padding: 18px 0 14px;
+}
+.top, .actions, .brand, .scene-top, .name, .status, .transport, .audio, .chat header, .chat h2,
+.foot, .foot > span, .guide header, .guide footer { display: flex; align-items: center }
+.top { margin-bottom: clamp(16px, 3vh, 32px) }
+.brand { font-size: 25px; line-height: 1; font-weight: 750; letter-spacing: -.9px; gap: 8px }
+.brand img { width: 42px; height: 42px }
+h1 { border-left: 1px solid #d9d8e8; color: #686681; font-size: 16px; letter-spacing: 1px; font-weight: 500; padding-left: 19px; margin-left: 21px }
+.actions { margin-left: auto; gap: 14px }
+.secondary, .studio, .primary { height: 42px; padding: 0 16px; border-radius: 12px; font-size: 14px; font-weight: 600; white-space: nowrap }
+.secondary { background: #fff; border: 1px solid #deddec; color: #53516d }
+.secondary:hover { background: #f3f1ff; color: var(--brand); border-color: #d5cef9 }
+.studio { background: #e8e4fa; color: var(--brand) }
+.studio:hover { background: #ded8ff }
+main { display: grid; grid-template-columns: minmax(0, 1.9fr) minmax(304px, 1fr); gap: 22px; height: clamp(538px, 78dvh, 736px) }
+.stage-panel, .chat {
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 26px;
+  box-shadow: 0 4px 12px #35325c06, 0 14px 36px #38306306;
+  overflow: hidden;
+}
+.stage-panel { display: grid; grid-template-rows: 1fr auto }
+.scene {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  min-height: 0;
+  background:
+    radial-gradient(ellipse 72% 120% at 93% 92%, #ffe5ed 5%, transparent 78%),
+    radial-gradient(ellipse 88% 80% at 2% 95%, #e1eeff, transparent 84%), #e4e0ff;
+}
+.scene::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(circle, #8276bf40 .8px, transparent 1px) 0 0 / 19px 19px;
+  mask-image: linear-gradient(120deg,#0007,transparent 45%,#0008);
+}
+.sky { width: min(94%, 76vh); aspect-ratio: 1; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); pointer-events: none }
+.disc, .orbit, .sky i, .note, .character, .thought, .caption { position: absolute }
+.disc {
+  inset: 9%;
+  border-radius: 50%;
+  background: linear-gradient(#ffffff78, #ffffff31);
+  border: 1px solid #ffffff79;
+}
+.orbit { inset: 31% -13%; border: 1.5px solid #ffffffdc; border-radius: 50%; transform: rotate(-18deg) }
+.orbit::after { content: ''; position: absolute; width: 11px; height: 11px; border-radius: 50%; background: #fff; top: 10%; right: 18% }
+.reverse { transform: rotate(24deg); opacity: .58; border-style: dashed; inset: 34% -8% }
+.sky i { width: 6.5%; aspect-ratio: 1; background: white; clip-path: polygon(50% 0,62% 37%,100% 50%,62% 63%,50% 100%,38% 63%,0 50%,38% 37%) }
+.sky i:nth-of-type(1) { top: 19%; left: 13% }
+.sky i:nth-of-type(2) { top: 26%; left: 11%; width: 3.4%; background: #a99af9 }
+.sky i:nth-of-type(3) { right: 7%; bottom: 24%; background: #fff; width: 6.2% }
+.sky i:nth-of-type(4) { right: 5%; bottom: 30%; width: 3%; background: #f9a3c2 }
+.note { top: 26%; right: 9%; width: 6%; height: 6%; color: #aa9cec; transform: rotate(17deg); stroke-width: 2.5px }
+.scene-top { justify-content: space-between; position: absolute; top: 24px; left: 26px; right: 26px; z-index: 1 }
+.name { font-size: 17px; font-weight: 700; gap: 8px; color: #403665 }
+.name svg { color: var(--brand); width: 23px; height: 23px }
+.status { background: #ffffffbc; color: #5d587e; padding: 7px 13px; border: 1px solid #ffffffc9; border-radius: 30px; gap: 8px; font-size: 12px; font-weight: 600 }
+.status i { width: 7px; height: 7px; background: #9287c8; border-radius: 50% }
+.status[data-phase=reply] i, .status[data-phase=reading] i { background: #1caf86; box-shadow: 0 0 0 4px #1caf8616 }
+.character { inset: 4% 0 8% }
+.character::before { content: ''; background: #7264bb33; filter: blur(4px); border-radius: 50%; width: 32%; height: 6%; position: absolute; bottom: 10%; left: 34% }
+.character canvas { display: block; position: relative; filter: drop-shadow(0 7px 0 #ffffff62) }
+.thought { display: flex; padding: 13px 18px; border-radius: 100px 100px 100px 12px; top: 20%; right: 13%; gap: 6px; background: #fff; box-shadow: 0 4px 12px #55488015 }
+.thought b { width: 7px; height: 7px; background: #9686ee; border-radius: 50%; animation: dot .66s ease infinite alternate }
+.thought b:nth-child(2) { animation-delay: .12s }
+.thought b:nth-child(3) { animation-delay: .24s }
+@keyframes dot { 45%,100% { transform: translateY(-4px) } }
+.caption { bottom: 5%; width: 100%; padding: 0 4%; text-align: center; pointer-events: none }
+.caption span { display: inline-block; color: #fff; padding: 11px 24px; font-weight: 600; line-height: 1.5; font-size: clamp(16px,1.55vw,23px); letter-spacing: .5px; border-radius: 16px; background: #30294bf2; box-shadow: 0 6px 14px #5748791c }
+.transport { padding: 19px 22px; gap: 12px; border-top: 1px solid #efecfa }
+.primary { color: white; background: var(--brand); box-shadow: 0 4px 10px #503ed42b; min-width: 128px }
+.primary:hover { background: #5540ca }
+.primary.stop { background: #4e436e }
+.primary.stop:hover { background: #3a3157 }
+.transport .primary, .transport .next { height: 47px }
+.transport .primary { min-width: 140px; font-size: 15px }
+.transport .primary svg { width: 16px }
+.audio { color: #605b76; gap: 7px; margin-left: auto; padding: 10px 0; font-size: 14px; font-weight: 500; position: relative }
+.audio svg { position: absolute; pointer-events: none }
+.audio svg:last-child { right: 0; width: 16px }
+.audio select { appearance: none; position: relative; padding: 5px 20px 5px 25px; border-radius: 5px }
+.audio:hover { color: var(--brand) }
+.chat { padding: clamp(19px, 2.8vh, 28px) 16px 16px; display: flex; flex-direction: column }
+.chat header, .chat p { padding: 0 11px }
+.chat header { justify-content: space-between; gap: 10px }
+.chat h2 { font-size: 19px; gap: 10px }
+.chat h2 svg { height: 21px; width: 21px; color: var(--brand); stroke-width: 2.25 }
+.chat header > span { font-size: 12px; color: var(--muted) }
+.chat p { font-size: 13px; margin: 8px 0 14px; color: var(--muted) }
+.chat ol { display: grid; grid-template-rows: repeat(6, 1fr); flex: 1; gap: 4px }
+.chat li { min-height: 0 }
+.chat button { width: 100%; height: 100%; padding: 9px 11px; border: 1px solid transparent; gap: 13px; border-radius: 16px; text-align: left; justify-content: flex-start }
+.chat button:hover { background: #f7f6fe }
+.chat button[aria-pressed=true] { background: #f2efff; border-color: #d9d1fe }
+.chat button[aria-pressed=true] strong { color: #5040b5 }
+.avatar { display: grid; place-items: center; flex-shrink: 0; width: 40px; height: 40px; border-radius: 50%; font-weight: 600; font-size: 16px; background: #ebe7ff; color: #6756c4 }
+.user1 { background: #fff0d7; color: #ab621f }
+.user2 { background: #dff2f8; color: #24789a }
+.user3 { background: #ddf5eb; color: #237d68 }
+.user4 { background: #fee4ed; color: #b84f80 }
+.line { flex: 1; min-width: 0 }
+.by { font-size: 12px; color: #77728d; margin-bottom: 6px; line-height: 1.25; display: flex; align-items: center; gap: 8px }
+.by span { color: #746b92; background: #f3f1f9; font-size: 11px; border-radius: 6px; padding: 2px 6px }
+[aria-pressed=true] .by span { background: #e0dbff; color: #5944bf }
+.line strong { display: block; font-size: 14px; line-height: 1.45; font-weight: 550 }
+.trigger { display: inline-flex; color: #c2bdd8 }
+.trigger svg { width: 14px }
+button:is(:hover,[aria-pressed=true]) .trigger { color: var(--brand) }
+[aria-pressed=true] .trigger svg { width: 20px }
+.foot { margin: 19px 4px 0; justify-content: space-between; color: var(--muted); font-size: 12px }
+.foot > span { gap: 7px }
+.foot svg { width: 16px; height: 16px; flex-shrink: 0 }
+kbd { font: 12px "Segoe UI", sans-serif; background: white; border: 1px solid #e3e1ee; border-bottom-width: 2px; border-radius: 6px; padding: 1px 6px }
+dialog { padding: 0; border: 0; color: inherit; box-shadow: 0 24px 120px #27204740; width: min(590px, 94vw); border-radius: 24px }
+dialog::backdrop { background: #241b4766; backdrop-filter: blur(4px) }
+.guide { display: flex; flex-direction: column; max-height: 86dvh; font-size: 13px }
+.guide header, .guide footer { gap: 18px; justify-content: space-between; padding: 20px 26px }
+.guide header { border-bottom: 1px solid var(--line) }
+.guide h2 { font-size: 22px; margin-top: 3px }
+.eyebrow { font-weight: 600; color: var(--brand) }
+.icon { width: 36px; height: 36px; border-radius: 50%; background: #f5f4fc }
+.icon:hover { background: #e7e4fa }
+.guide-body { overflow: auto; padding: 18px 26px }
+.guide p { color: #68637e; line-height: 1.65 }
+.guide ol { margin: 12px 0 }
+.guide li { display: flex; align-items: flex-start; padding: 10px 0; gap: 12px }
+.check-icon { display: grid; place-items: center; min-width: 27px; height: 27px; font-weight: 600; background: #eeeafd; color: #6956c6; border-radius: 9px }
+.guide small { font-size: 11px; margin-left: 10px }
+[data-check=found] .check-icon { color: #17846e; background: #ddf4ed }
+[data-check=found] small { color: #13715c }
+[data-check=attention] .check-icon, [data-check=missing] .check-icon { color: #a6682a; background: #fff0dd }
+[data-check=attention] small, [data-check=missing] small { color: #935b22 }
+.guide li p { margin-top: 2px }
+.guide footer { border-top: 1px solid var(--line); font-size: 12px }
+.guide .extra { background: #f6f5fc; border-radius: 12px; padding: 12px 16px }
+@media (max-height: 700px) and (min-width: 761px) {
+  .wrap { padding: 12px 0 }
+  .top { margin-bottom: 12px }
+  main { height: max(489px, 100dvh - 116px) }
+  .chat { padding-top: 15px }
+  .chat p { margin: 5px 0 9px }
+  .chat button { padding-block: 6px }
+  .transport { padding-block: 13px }
+  .foot { margin-top: 12px }
+}
+@media (max-width: 990px) {
+  main { gap: 14px }
+  .transport { padding: 14px; gap: 9px }
+  .transport .primary { min-width: 110px }
+  .chat { padding-inline: 9px }
+  .chat button { gap: 9px }
+  .avatar { width: 34px; height: 34px; font-size: 14px }
+  .line strong { font-size: 13px }
+}
+@media (max-width: 760px) {
+  .wrap { max-width: 520px; justify-content: flex-start }
+  .brand { font-size: 21px; gap: 5px }
+  .brand img { width: 34px; height: 34px }
+  h1 { font-size: 13px; margin-left: 11px; padding-left: 11px }
+  .actions button { font-size: 13px; padding: 0 10px; gap: 6px; height: 36px }
+  .actions { gap: 4px }
+  main { height: auto; display: flex; flex-direction: column }
+  .scene { height: min(91vw, 420px) }
+  .scene-top { top: 15px; left: 16px; right: 16px }
+  .name { font-size: 15px }
+  .transport { padding: 11px; gap: 6px }
+  .transport .primary, .transport .next { height: 42px; padding: 0 10px; font-size: 13px; gap: 5px; min-width: 0 }
+  .audio { font-size: 13px }
+  .chat { padding: 18px 10px 10px }
+  .chat ol { gap: 0 }
+  .chat p { margin-bottom: 7px }
+  .chat button { padding-block: 11px }
+  .line strong { font-size: 14px }
+  .foot .keys { display: none }
+  .caption span { padding: 9px 15px; font-size: 15px }
+  .foot { margin: 12px 3px 4px; line-height: 1.6 }
+  .guide :is(header,footer,.guide-body) { padding: 14px 16px }
+  .guide footer { flex-wrap: wrap; gap: 10px }
+}
+@media (max-width: 365px) {
+  .next svg { display: none }
+  .transport .next { padding-inline: 6px }
+  .audio select { padding-right: 15px }
+  h1 { display: none }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important }
+}
