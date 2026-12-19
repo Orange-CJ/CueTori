@@ -85,6 +85,34 @@ test('paused queue expires chat before paid replies and exposes capped overflow 
   assert.equal(c.operatorStatus.busy, false)
 })
 
+test('an expired SC retry cannot displace a fresh paid reply from a full queue', async t => {
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  const fresh = Array.from({ length: 6 }, (_, i) => '新留言' + i)
+  const turn = await setupTurn(t, (req, res) => {
+    req.resume()
+    fresh.forEach((text, i) => {
+      turn.window.accept(makeEvent({ uid: String(2000 + i), tags: ['sc'], text }))
+      turn.window.flush()
+    })
+    now += 1100
+    res.writeHead(429, { 'Retry-After': '2' }).end()
+  })
+  const c = turn.coordinator
+  await c.handleCommand({ type: 'QUEUE_CONTROL', requestId: 'pause', op: 'pause' })
+  turn.window.accept(makeEvent({ tags: ['sc'], text: '旧留言' }))
+  turn.window.flush()
+  now += 59_000
+  const done = once(turn.notices, 'speak_done', { signal: AbortSignal.timeout(2000) })
+  await c.handleCommand({ type: 'QUEUE_CONTROL', requestId: 'resume', op: 'resume' })
+  await done
+  const { waiting, recentPaid } = c.operatorStatus
+  assert.deepEqual(waiting.map(row => row.text), fresh)
+  assert.deepEqual(recentPaid.map(row => [row.text, row.outcome]), [['旧留言', 'expired']])
+  assert.equal(turn.metrics.counters.get('drop.pending_expired'), 1)
+  assert.equal(turn.metrics.counters.get('queue.discarded_inputs'), 1)
+})
+
 test('a chat upgraded to SC keeps the payment arrival order at queue capacity', async t => {
   const turn = await setupTurn(t, () => assert.fail('paused reply reached LLM'))
   const c = turn.coordinator

@@ -1109,10 +1109,10 @@ export class TurnCoordinator {
         this.active = null
         this.lastActivityAt = performance.now()
         if (retryPaid()) {
-          this.queue.enqueue({
+          this.queue.requeue({
             ...decision, id: randomUUID(),
             others: decision.others.filter(event => !this.deps.context.isEventRevoked(event.id)),
-          })
+          }, this.lastActivityAt)
         } else if (!turn.revoked) this.queue.settle(decision.selected, paidOutcome)
         this.scheduleNextPending()
       }

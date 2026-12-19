@@ -4,6 +4,8 @@ import type { Metrics } from './Metrics'
 import { normalizeEventId, viewerKind } from './types'
 import { mergeGiftEvent, priority, recentViewerRank, selectionRank, type Decision } from './Window'
 
+type DiscardReason = 'pending_replaced' | 'pending_lower_priority' | 'pending_expired' | 'operator' | 'llm_auth' | 'recent_viewer'
+
 const rank = (d: Decision) => selectionRank(d.selected, d.rank ?? d.priority)
 const firstArrival = (d: Decision) => d.firstArrived ?? d.arrived
 const expires = (d: Decision) => d.arrived + (d.priority >= 3 ? replyLimits.paidMs : replyLimits.chatMs)
@@ -78,8 +80,12 @@ export class ReplyQueue {
     if (this.pinned === item) this.pinned = null
   }
 
-  discard(item: Decision, reason: 'pending_replaced' | 'pending_lower_priority' | 'pending_expired' | 'operator' | 'llm_auth' | 'recent_viewer'): void {
+  discard(item: Decision, reason: DiscardReason): void {
     this.take(item)
+    this.recordDiscard(item, reason)
+  }
+
+  private recordDiscard(item: Decision, reason: DiscardReason): void {
     this.metrics.count('drop.' + reason)
     this.metrics.count('queue.discarded_inputs', 1 + item.others.length)
     this.settle(item.selected, reason === 'pending_expired' ? 'expired' : reason === 'operator' ? 'cancelled'
@@ -108,6 +114,16 @@ export class ReplyQueue {
       removed++
     }
     return removed
+  }
+
+  requeue(decision: Decision, now: number): void {
+    this.expire(now)
+    // Reject expired retries before they can replace chat, merge gifts or displace paid replies.
+    if (expires(decision) <= now) {
+      this.recordDiscard(decision, 'pending_expired')
+      return
+    }
+    this.enqueue(decision)
   }
 
   enqueue(decision: Decision): boolean {
