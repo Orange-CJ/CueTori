@@ -188,6 +188,21 @@ test('runtime manifest checks the executable directory, loopback, nested sources
   assert.equal(initial.sha256, snapshot.sha256)
   await assert.rejects(verifyRuntime(out, 'cosy-worker.exe', root), /路径/)
   assert.equal((await verifyRuntime(out, 'other/cosy-worker.exe', root)).matched, false)
+  await t.test('manifest snapshot and verification reject junctions above web/dist and the worker directory', async t => {
+    for (const name of ['web', 'build/cosy-native']) {
+      const alias = join(root, 'alias-' + name.replace('/', '-'))
+      const linked = join(alias, name)
+      await mkdir(dirname(linked), { recursive: true })
+      try {
+        await symlink(join(root, name), linked, 'junction')
+      } catch (error) {
+        if (process.platform !== 'win32' || (error as NodeJS.ErrnoException).code !== 'EPERM') throw error
+        return t.skip('Windows denied fixture junction creation')
+      }
+      await assert.rejects(snapshotRuntime(join(alias, 'linked.json'), alias), /链接/)
+      await assert.rejects(verifyRuntime(out, exe, alias), /链接/)
+    }
+  })
   await rm(join(root, 'plugins/voice-input/sensevoice.py'))
   await assert.rejects(snapshotRuntime(join(root, 'partial.json'), root), /sensevoice\.py/)
   await writeFile(join(root, 'plugins/meme-wiki/entries.json'), 'edited')
