@@ -6,7 +6,6 @@ const shapes = new Map<string, Path2D>()
 type Brush = string | CanvasGradient
 
 function paint(ctx: CanvasRenderingContext2D, p: Pose) {
-  ctx.lineJoin = ctx.lineCap = 'round'
   function finish(path: Path2D, fill: Brush | null, width: number, stroke: string) {
     if (fill) {
       ctx.fillStyle = fill
@@ -62,6 +61,7 @@ function paint(ctx: CanvasRenderingContext2D, p: Pose) {
   const sway = Math.sin(p.time * 2.6) * 0.013
   const lift = 13 * beat + (wow ? 14 : 0)
   ctx.save()
+  ctx.lineJoin = ctx.lineCap = 'round'
   ctx.translate(300 + p.lookX * 6, 520 - lift)
   ctx.rotate(sway + p.lookX * 0.035)
   ctx.translate(-300, -520)
@@ -191,7 +191,6 @@ function paint(ctx: CanvasRenderingContext2D, p: Pose) {
   } else if (angry) {
     shape('M123 93 Q143 102 147 81 M155 125 Q157 101 179 106 M120 109 Q141 111 140 129 M161 82 Q158 96 179 91', null, 8, '#f45e7c')
   }
-  ctx.restore()
   ctx.restore()
 }
 
