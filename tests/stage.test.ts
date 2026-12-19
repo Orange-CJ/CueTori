@@ -6,6 +6,7 @@ import type { EmotionTag, RendererSample } from '../contracts/index'
 import { parseEmotionConfig, STANDARD_EMOTION_TEMPLATES } from '../contracts/index'
 import { Bus } from '../web/src/bus'
 import { FrameStore } from '../web/src/FrameState'
+import { Rehearsal } from '../web/src/rehearsal/player'
 import { ParameterMixer, type CoreModel } from '../web/src/ParameterMixer'
 import { Emotion } from '../web/src/layers/Emotion'
 import { Mouth } from '../web/src/layers/Mouth'
@@ -14,6 +15,28 @@ import { GazeSpring, Spring } from '../web/src/layers/GazeSpring'
 import * as PIXI from 'pixi.js'
 import { defaultCalibration, loadStoredCalibration, parseCalibrationData } from '../web/src/calibration'
 import { destroyLive2DModel, Live2DHost, releaseOrphanedTextures, startLive2DModelLoad } from '../web/src/Live2DHost'
+
+test('silent rehearsal interrupts the current caption and cancels automatic advance', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  Object.defineProperty(globalThis, 'window', { value: globalThis, configurable: true })
+  const player = new Rehearsal()
+  t.after(() => {
+    player.dispose()
+    if (original) Object.defineProperty(globalThis, 'window', original)
+    else Reflect.deleteProperty(globalThis, 'window')
+  })
+  assert.equal(player.snapshot().sound, 'silent')
+  player.play(0, true)
+  t.mock.timers.tick(1000)
+  t.mock.timers.tick(200)
+  assert.equal(player.snapshot().phase, 'reply')
+  assert.ok(player.subtitles.getSnapshot().visible)
+  player.stop()
+  t.mock.timers.tick(15000)
+  assert.equal(player.snapshot().phase, 'stopped')
+  assert.equal(player.subtitles.getSnapshot().text, '')
+})
 
 test('Live2DHost drives Cubism physics before sampling and detaches both frame hooks on model changes', t => {
   const cfg = defaultCalibration('test')

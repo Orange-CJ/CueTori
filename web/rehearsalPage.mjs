@@ -1,11 +1,13 @@
 // @ts-check
 import { createHash } from 'node:crypto'
+import { existsSync, realpathSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { build } from 'vite'
 
-const root = fileURLToPath(new URL('.', import.meta.url))
+const scriptPath = realpathSync.native(fileURLToPath(import.meta.url))
+const root = dirname(scriptPath)
 
 // Build one self-contained document without reading Vite env files or copying web/public.
 export async function rehearsalHtml() {
@@ -34,7 +36,7 @@ export async function rehearsalHtml() {
 <body><div id="app"></div><script>${script}</script></body></html>`
 }
 
-if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync.native(process.argv[1]) === scriptPath) {
   await mkdir(join(root, 'dist'), { recursive: true })
   await writeFile(join(root, 'dist/rehearsal.html'), await rehearsalHtml())
   console.log('web/dist/rehearsal.html')

@@ -1,11 +1,18 @@
 import { app, BrowserWindow, ipcMain, Menu, session } from 'electron'
+import { statSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { checkSetup } from './setupCheck.mjs'
 import { renderRehearsalVoice } from './rehearsalSpeech.mjs'
 
 export async function openRehearsal(cli, firstVisit) {
-  const page = pathToFileURL(resolve('web/dist/rehearsal.html')).href
+  const file = resolve('web/dist/rehearsal.html')
+  if (!statSync(file, { throwIfNoEntry: false })?.isFile()) {
+    throw new Error(app.isPackaged
+      ? '缺少离线试播页 web/dist/rehearsal.html，请重新解压 Desktop 主包。'
+      : '缺少离线试播页 web/dist/rehearsal.html，请先执行 npm run build:rehearsal。')
+  }
+  const page = pathToFileURL(file).href
   const offline = session.fromPartition('cuetori-rehearsal')
   offline.setPermissionRequestHandler((_wc, _name, callback) => callback(false))
   offline.setPermissionCheckHandler(() => false)
