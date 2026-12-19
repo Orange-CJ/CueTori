@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { lstat, readFile, writeFile } from 'node:fs/promises'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { sha256File, type CosyWorkerInfo } from './CosyEngine'
 import { checkedFile, runtimeFiles, runtimeSources, supportFiles } from './runtimeFiles.mjs'
@@ -19,9 +19,10 @@ const digest = /^[0-9a-f]{64}$/u
 // including the actual configured worker path when it lives outside the runtime tree.
 async function checkTreeParents(root: string, directory: string) {
   const parents: string[] = []
-  while (directory !== root) {
+  // The caller chooses the root. Only inspect directories below it on this path.
+  while (relative(root, directory) !== '') {
     const parent = dirname(directory)
-    if (parent === directory) break
+    if (parent === directory || relative(root, parent) === '') break
     parents.push(parent)
     directory = parent
   }
