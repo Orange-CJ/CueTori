@@ -628,8 +628,8 @@ test('TurnCoordinator retries the unplayed SC before the pending gift after real
   assert.equal(requests, 3)
 })
 
-for (const prefix of ['你好', '[emotion:happy]']) {
-  test('HTTP 429 checks final caption delivery before retrying paid input: ' + prefix, async t => {
+for (const prefix of ['你好', '[emotion:happy]', ' \n ']) {
+  test('HTTP 429 checks final caption delivery before retrying paid input: ' + JSON.stringify(prefix), async t => {
     const turn = await setupTurn(t, (req, res) => {
       req.resume()
       writeDelta(res, prefix)

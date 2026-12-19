@@ -1019,13 +1019,14 @@ export class TurnCoordinator {
         if (!usedFallback && (!ok || text.blocked || turn.revoked || text.clamped)) this.deps.replyProvider?.invalidate()
         if (!ok && ending === 'done') ending = 'truncated'
         // finishAudio may have published a final caption held by the safety filter.
-        if (retryIfUndelivered && !turn.abort.signal.aborted && !text.caption) turn.retryUnplayedPaid = true
+        const hasCaption = !!text.caption.trim()
+        if (retryIfUndelivered && !turn.abort.signal.aborted && !hasCaption) turn.retryUnplayedPaid = true
         const requeuePaid = retryPaid()
         const said = playback.confirmedText(pipeline)
         const captionOnly = !ok && !turn.abort.signal.aborted && playback.firstAccepted === null &&
-          !text.blocked && !!text.caption.trim()
+          !text.blocked && hasCaption
         paidOutcome = text.blocked ? 'filtered' : ok ? 'replied' : ending === 'interrupted' ? 'interrupted' : 'failed'
-        if (!text.blocked && !turn.revoked && !requeuePaid && text.caption.trim()) {
+        if (!text.blocked && !turn.revoked && !requeuePaid && hasCaption) {
           this.deps.context.commit(
             {
               id: decision.id,
