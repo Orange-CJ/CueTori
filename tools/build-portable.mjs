@@ -26,8 +26,8 @@ if (process.platform !== 'win32' || process.arch !== 'x64') throw Error('Require
 const root = await realpath(new URL('..', import.meta.url))
 const seven = process.env.SEVEN_ZIP || join(process.env.ProgramFiles, '7-Zip/7z.exe')
 const git = (...args) => execFileSync('git', ['-C', root, ...args], { windowsHide: true, encoding: 'utf8' }).trim()
-function revision() {
-  if (relative(root, git('rev-parse', '--show-toplevel')) || git('status', '--porcelain', '--untracked-files=normal'))
+async function revision() {
+  if (relative(root, await realpath(git('rev-parse', '--show-toplevel'))) || git('status', '--porcelain', '--untracked-files=normal'))
     throw Error('Build from a clean public Git checkout')
   return git('rev-parse', 'HEAD')
 }
@@ -134,7 +134,7 @@ async function verify(restore, expected, prefix = 'archive/CueTori/') {
   if (pending.size) throw Error('Archive missing: ' + [...pending.keys()].join(', '))
 }
 
-const head = revision()
+const head = await revision()
 const pkg = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'))
 expect(pkg.devDependencies.electron, '44.9.1', 'Electron version')
 const parent = await realpath(dirname(resolve(destination)))
@@ -189,7 +189,7 @@ try {
     }
   }
   await verify(ready, hashes, 'archive/')
-  expect(revision(), head, 'source revision')
+  expect(await revision(), head, 'source revision')
   await writeFile(join(ready, 'SHA256SUMS.txt'), lines(hashes), { flag: 'wx' })
   await rename(ready, out)
 } finally {
