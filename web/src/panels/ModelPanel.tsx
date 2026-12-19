@@ -1,6 +1,6 @@
 import { useState, useSyncExternalStore } from 'react'
 import { FolderOpen, HeartHandshake, Save, Sparkles } from 'lucide-react'
-import { BIRD_MODEL, isPngModel } from '../../../contracts/modelAssets.mjs'
+import { BIRD_MODEL, decodeModelPath } from '../../../contracts/modelAssets.mjs'
 import { Live2DSetup } from './Live2DSetup'
 import type { PanelContext } from './shared'
 import type { ModelStore } from '../state/panelStores'
@@ -19,7 +19,7 @@ export function ModelPanel({ store, client }: { store: ModelStore; client?: Pane
 
   const charPct = Math.min(100, (state.personaChars / 3000) * 100)
   const { kernelModelUrl, stageModel } = state
-  const needsLive2D = Boolean(client && !ready && state.modelUrl.trim() && !isPngModel(state.modelUrl.trim()))
+  const needsLive2D = Boolean(client && !ready && decodeModelPath(state.modelUrl.trim()) !== null)
   const loadFailed = kernelModelUrl && stageModel?.failedUrl === kernelModelUrl
 
   return (

@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { BIRD_MODEL, MAX_PNG_BYTES, parsePngModel, readPngSize } from '../contracts/modelAssets.mjs'
 import { loadConfig } from '../server/config'
 import { ContextManager } from '../server/ContextManager'
 import { validateModelAssets } from '../server/modelAssets'
@@ -17,6 +18,7 @@ import { Live2DHost } from '../web/src/Live2DHost'
 import type { PanelContext } from '../web/src/panels/shared'
 import { ModelStore } from '../web/src/state/panelStores'
 import { baseSettings, makeDummyConfig } from './fixtures'
+import { fixtureDir } from './fixtures/workspace'
 
 async function createModelFixtures(root: string) {
   const goodDir = join(root, 'models', 'good')
@@ -63,6 +65,52 @@ async function createModelFixtures(root: string) {
     })
   )
 }
+
+test('PNGTuber requires neutral poses and deduplicates decoded local PNG paths', () => {
+  const neutral = { idle: 'idle.png', talk: 'talk.png' }
+  const model = { version: 1, neutral, happy: { idle: '%69dle.png' } }
+  assert.deepEqual(parsePngModel(model).required, ['idle.png', 'talk.png'])
+  assert.throws(() => parsePngModel({ ...model, version: 2 }), /version/)
+  assert.throws(() => parsePngModel({ ...model, neutral: { idle: 'a.png' } }), /neutral\.talk/)
+  for (const front of ['../a.png', '%2e%2e/a.png', '%252e%252e/a.png', '/a.png', 'CON.png', 'a.jpg'])
+    assert.throws(() => parsePngModel({ ...model, front }), /PNG 相对路径/)
+})
+
+test('PNGTuber checks headers, missing images, consistent dimensions and total pixels before decoding', async t => {
+  const root = await fixtureDir(t)
+  const url = '/models/bird/test.pngtuber.json'
+  const dir = join(root, 'models/bird')
+  await mkdir(dir, { recursive: true })
+  const neutral = { idle: 'idle.png', talk: 'talk.png' }
+  const manifest = join(dir, 'test.pngtuber.json')
+  await writeFile(manifest, JSON.stringify({ version: 1, neutral }))
+  const check = () => validateModelAssets(url, [root])
+  assert.deepEqual(await validateModelAssets(BIRD_MODEL, []), { ok: true })
+
+  // Only IHDR is read on disk. The browser performs the full image decode.
+  const png = Buffer.alloc(57)
+  png.write('89504e470d0a1a0a0000000d49484452', 'hex')
+  png.writeUInt32BE(4096, 16)
+  png.writeUInt32BE(4096, 20)
+  assert.deepEqual(readPngSize(png.subarray(0, 33), MAX_PNG_BYTES), { width: 4096, height: 4096 })
+  assert.throws(() => readPngSize(png, MAX_PNG_BYTES + 1), /16 MiB/)
+  assert.throws(() => readPngSize(png.subarray(0, 32), png.length), /文件头/)
+  assert.throws(() => readPngSize(Buffer.alloc(57), 57), /文件头/)
+  await writeFile(join(dir, 'idle.png'), png)
+  assert.deepEqual(await check(), { ok: false, reason: '缺少模型资产：talk.png' })
+  await writeFile(join(dir, 'talk.png'), png)
+  assert.deepEqual(await check(), { ok: true })
+  png.writeUInt32BE(4097, 16)
+  assert.throws(() => readPngSize(png, png.length), /宽高/)
+  png.writeUInt32BE(1, 16)
+  await writeFile(join(dir, 'talk.png'), png)
+  assert.deepEqual(await check(), { ok: false, reason: 'PNGTuber 图片尺寸不一致：talk.png' })
+  png.writeUInt32BE(4096, 16)
+  await writeFile(join(dir, 'talk.png'), png)
+  await writeFile(join(dir, 'front.png'), png)
+  await writeFile(manifest, JSON.stringify({ version: 1, neutral, front: 'front.png' }))
+  assert.deepEqual(await check(), { ok: false, reason: 'PNGTuber 图片总像素超过限制' })
+})
 
 test('default model and stage sync use the same URL and asset rules', async t => {
   const root = await mkdtemp(join(tmpdir(), 'vtuber-model-rules-'))
