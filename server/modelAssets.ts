@@ -19,6 +19,7 @@ export function modelAssetRoots(dev: boolean): readonly string[] {
 /** The first tree containing models/<id> owns the entire model, including optional files. */
 export async function resolveModelFile(
   pathname: string, roots: readonly string[], canonicalPath: (path: string) => Promise<string> = realpath,
+  inspect: (path: string) => Promise<{ isSymbolicLink(): boolean }> = lstat,
 ) {
   if (!pathname.startsWith('/models/') || /[\\:]/u.test(pathname)) return null
   const id = pathname.split('/')[2]
@@ -28,7 +29,7 @@ export async function resolveModelFile(
     const models = resolve(base, 'models')
     if (index < roots.length - 1) {
       try {
-        await lstat(resolve(models, id))
+        await inspect(resolve(models, id))
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
         throw error
@@ -36,9 +37,15 @@ export async function resolveModelFile(
     }
     const [root, modelsRoot] = await Promise.all([canonicalPath(base), canonicalPath(models)])
     if (!modelsRoot.startsWith(root + sep)) return null
-    if (portableDataDir && base === portableWeb && root !== resolve(await canonicalPath(portableDataDir), 'web/public')) return null
-    if ((roots.length > 1 || base === portableWeb) &&
-        ((await lstat(base)).isSymbolicLink() || modelsRoot !== resolve(root, 'models'))) return null
+    if (portableDataDir && base === portableWeb) {
+      const expected = resolve(await canonicalPath(portableDataDir), 'web/public')
+      if (relative(expected, root) !== '' || (await inspect(dirname(base))).isSymbolicLink()) return null
+    }
+    if (roots.length > 1 || base === portableWeb) {
+      // realpath preserves the on-disk casing. Check links independently of Windows path equality.
+      const [baseInfo, modelsInfo] = await Promise.all([inspect(base), inspect(models)])
+      if (baseInfo.isSymbolicLink() || modelsInfo.isSymbolicLink() || relative(resolve(root, 'models'), modelsRoot) !== '') return null
+    }
     const actual = await canonicalPath(resolve(models, '.' + pathname.slice('/models'.length)))
     if (!actual.startsWith(modelsRoot + sep)) return null
     return { root, actual }

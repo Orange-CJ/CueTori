@@ -5,7 +5,7 @@ import { mkdir, realpath, symlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { Metrics } from '../server/Metrics'
-import { modelAssetRoots, validateModelAssets } from '../server/modelAssets'
+import { modelAssetRoots, resolveModelFile, validateModelAssets } from '../server/modelAssets'
 import { StandaloneWSServer } from '../server/StandaloneWSServer'
 import { serveStatic, serveStaticWithCanonicalPath } from '../server/static'
 import { baseSettings } from './fixtures'
@@ -64,6 +64,17 @@ test('static service keeps model ETag and rejects traversal and linked files out
   assert.equal((await fetch(origin + '/..%2f..%2foutside.json')).status, 403)
 })
 
+test('model path equality cannot override a linked development directory', async () => {
+  const roots = modelAssetRoots(true)
+  const url = '/models/new/a.model3.json'
+  const canonical = async (path: string) => path
+  const inspect = (linked: string) => async (path: string) => ({ isSymbolicLink: () => path === linked })
+  const root = join(process.cwd(), 'web/public')
+  assert.equal((await resolveModelFile(url, roots, canonical, inspect('')))?.root, root)
+  for (const path of [root, join(root, 'models')])
+    assert.equal(await resolveModelFile(url, roots, canonical, inspect(path)), null)
+})
+
 test('development serves the same complete model directory it validates, preferring newly imported files', async t => {
   const root = await temporaryProject(t)
   const server = new StandaloneWSServer({
@@ -76,7 +87,9 @@ test('development serves the same complete model directory it validates, preferr
   const get = (path: string) => fetch(origin + path)
   const roots = modelAssetRoots(true)
   const write = async (tree: string, id: string) => {
-    const dir = join(root, 'web', tree, 'models', id)
+    // On Windows realpath preserves the on-disk spelling of a case-insensitive lookup.
+    const folder = process.platform === 'win32' && tree === 'public' ? 'Models' : 'models'
+    const dir = join(root, 'web', tree, folder, id)
     await mkdir(join(dir, 'textures'), { recursive: true })
     await writeFile(join(dir, 'a.model3.json'), JSON.stringify({
       Version: 3, FileReferences: { Moc: 'a.moc3', Textures: ['textures/a.png'] },
@@ -89,7 +102,9 @@ test('development serves the same complete model directory it validates, preferr
   for (const [id, tree] of [['old', 'dist'], ['new', 'public']]) {
     const url = '/models/' + id + '/a.model3.json'
     assert.deepEqual(await validateModelAssets(url, roots), { ok: true })
-    assert.equal((await get(url)).status, 200)
+    const response = await get(url)
+    assert.equal(response.status, 200)
+    assert.ok(response.headers.get('etag'))
     assert.equal(await (await get('/models/' + id + '/a.moc3')).text(), tree)
   }
   assert.equal((await validateModelAssets('/models/new/a.model3.json')).ok, false)
