@@ -7,7 +7,9 @@ import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { buildManagedKernelArgs, desktopAppArgs, parseDesktopArgs } from '../desktop/cli.mjs'
+import { checkSetup } from '../desktop/setupCheck.mjs'
 import { loadConfig } from '../server/config'
+import { fixtureDir } from './fixtures/workspace'
 import { parseLaunchArgs, parseSpeakArgs, readConfigSource } from '../server/config-source.mjs'
 
 test('only an omitted --config tolerates a missing config.local.json in desktop and kernel', async t => {
@@ -37,6 +39,28 @@ test('only an omitted --config tolerates a missing config.local.json in desktop 
   } finally {
     process.chdir(original)
   }
+})
+
+test('offline setup reports missing or invalid explicit config without checking defaults or leaking values', async t => {
+  const file = join(await fixtureDir(t), 'config.json')
+  const missing = await checkSetup(file)
+  assert.equal(missing[0].state, 'missing')
+  assert.ok(missing.slice(1).every(item => item.state === 'attention'))
+  await writeFile(file, '{')
+  assert.ok((await checkSetup(file)).every(item => item.state === 'attention'))
+
+  const config = { python: 'python', ttsExecutable: file, cudaBin: 42, cosyPrompt: '//private-host/voice',
+    ttsModel: file, ttsSha256: ' ', device: null }
+  await writeFile(file, JSON.stringify(config))
+  const results = await checkSetup(file)
+  assert.deepEqual(Object.fromEntries(results.map(item => [item.id, item.state])), {
+    config: 'found', python: 'attention', worker: 'missing', cuda: 'attention',
+    model: 'attention', voice: 'attention', device: 'attention',
+  })
+  assert.ok(!JSON.stringify(results).includes('private-host'))
+  await writeFile(file, JSON.stringify({ ...config, ttsSha256: 'a'.repeat(64), device: 0 }))
+  const ready = await checkSetup(file)
+  for (const id of ['model', 'device']) assert.equal(ready.find(item => item.id === id)?.state, 'found')
 })
 
 test('CLI preserves isolated desktop options and audit when starting a managed kernel', () => {
