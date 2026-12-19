@@ -33,7 +33,7 @@ export abstract class StageViewport {
     })
   }
 
-  protected receiveViewport(e: LocalEvents['viewport']): void {
+  receiveViewport(e: LocalEvents['viewport']): void {
     if (this.selfUpdatingViewport || (e.modelId !== undefined && this.activeUrl !== '' && e.modelId !== this.activeUrl)) return
     if (this.dragging) {
       // A failed save may roll back while the pointer is still captured.

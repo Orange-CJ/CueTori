@@ -1,6 +1,6 @@
 import { timing } from '../../contracts/index'
 import { BIRD_MODEL, decodeStageModelPath, isPngModel } from '../../contracts/modelAssets.mjs'
-import type { Bus } from './bus'
+import type { Bus, LocalEvents } from './bus'
 import type { Calibration } from './calibration'
 import type { FrameStore } from './FrameState'
 import type { Live2DHost } from './Live2DHost'
@@ -21,7 +21,12 @@ export function createStageHost(
 ): StageHostHandle & { destroy(): void } {
   let png: PngStage | null = null
   let live: { host: Live2DHost; surface: HTMLElement } | null = null
-  let pending: { url: string; abort: AbortController; result: Promise<boolean> } | null = null
+  let pending: {
+    url: string
+    abort: AbortController
+    result: Promise<boolean>
+    viewport?: LocalEvents['viewport']
+  } | null = null
   let preview = false
   let clock = 0
   const placeholder = document.createElement('div')
@@ -90,6 +95,8 @@ export function createStageHost(
       png?.destroy()
       png = null
     }
+    // Apply directly so the controller doesn't treat the replay as a new gesture.
+    if (pending?.viewport) (png ?? live?.host)?.receiveViewport(pending.viewport)
     cancelAnimationFrame(clock)
     placeholder.hidden = true
     if (preview) bus.emit('preview_request', undefined)
@@ -125,6 +132,10 @@ export function createStageHost(
   }
   const current = () => png?.currentModelUrl ?? live?.host.currentModelUrl ?? ''
   const off = [
+    // A direct load_model can publish framing before the renderer exists.
+    bus.on('viewport', value => {
+      if (pending && (value.modelId === undefined || value.modelId === pending.url)) pending.viewport = value
+    }),
     bus.on('preview_request', () => { preview = true }),
     bus.on('preview_stop', () => { preview = false }),
     bus.on('load_model', ({ url }) => {
