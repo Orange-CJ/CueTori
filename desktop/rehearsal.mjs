@@ -49,7 +49,13 @@ export async function openRehearsal(cli, firstVisit) {
     app.relaunch({ args: ['--runtime-dir', resolve(cli.runtimeDir)] })
     window.close()
   })
+  // Closing while the page loads rejects loadURL before Electron emits 'closed'.
+  window.once('close', () => pending.abort())
   window.once('closed', () => { pending.abort(); app.quit() })
-  await window.loadURL(page)
-  if (!window.isDestroyed()) window.show()
+  try {
+    await window.loadURL(page)
+  } catch (error) {
+    if (!pending.signal.aborted) throw error
+  }
+  if (!pending.signal.aborted) window.show()
 }
