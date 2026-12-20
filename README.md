@@ -25,6 +25,21 @@ CueTori 免费开源，目前处于早期开发阶段，提供 Windows 源码版
 
 <!-- 实机演示插入位置 -->
 
+**实机演示 · 41 秒**　说到一半被打断，哪句算说过？　[在 B 站看 93 秒完整版](https://www.bilibili.com/video/BV1wCUxzSE9B/)
+
+https://github.com/user-attachments/assets/baaa9df7-fbf2-41dd-84e5-f91bf5e0382d
+
+<details>
+<summary>演示说明与素材署名</summary>
+
+片中使用测试弹幕和预设回复。语音合成、角色动作、OBS 画面、打断和记忆写入均来自本机实录。部分界面经过裁切和分层，片尾的回归测试使用模拟设备时钟。
+
+- 角色使用[神宫凉子免费配布的 DeepSeek-chan（大肥鱼）](https://www.bilibili.com/video/BV1KmxY66EZ3/)，原画及拆分由神宫凉子完成，Live2D 建模由霓虹猫_NeonNeko 完成。
+- 角色台词由 CosyVoice3 参考[あみたろの声素材工房](https://amitaro.net/)的公开声音素材合成，非あみたろ本人发言或代言。
+- 配乐为 Kevin MacLeod 的 [Brain Dance](https://en.incompetech.com/music/royalty-free/music.html#:~:text=Brain%20Dance)，按 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 使用，已剪辑并调整音量。
+
+</details>
+
 ## 为什么选择 CueTori？
 
 - **直播节奏由你掌握。** 弹幕刷得快时，CueTori 会筛选消息，优先回应礼物、上舰和醒目留言。你可以挑一条弹幕让角色回答，也可以点「打断」停下当前播报，保留后面的队列。
