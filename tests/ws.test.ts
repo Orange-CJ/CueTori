@@ -17,7 +17,7 @@ import { Window } from '../server/Window'
 import { BypassClient } from '../web/src/BypassClient'
 import { Bus } from '../web/src/bus'
 import { defaultCalibration } from '../web/src/calibration'
-import { baseSettings, makeDummyConfig } from './fixtures'
+import { baseSettings, makeDummyConfig, makeEvent } from './fixtures'
 import { EventEmitter, once, on } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
 
@@ -85,6 +85,21 @@ test('diagnostics require operator auth and count only connected self-reported O
   assert.equal(data.tts.pid, 71)
   assert.equal(data.memory.pending, true)
   assert.deepEqual(data.timing.turns, [])
+  metrics.traces.receive(makeEvent({ tags: ['sc'], text: 'private-input' }), true)
+  const traceId = metrics.traces.list('recent')[0].traceId
+  for (const query of ['traces=paid', 'trace=' + traceId]) {
+    const uri = origin + '/metrics?' + query
+    assert.equal((await fetch(uri)).status, 403)
+    const result = await fetch(uri, { headers })
+    assert.equal(result.headers.get('cache-control'), 'no-store')
+    const content = await result.text()
+    assert.ok(content.includes(traceId))
+    assert.doesNotMatch(content, /private-input/)
+    assert.equal(content.includes('"steps"'), query.startsWith('trace='))
+  }
+  for (const query of ['trace=bad-id', 'traces=unknown', 'traces=paid&trace=' + traceId])
+    assert.equal((await fetch(origin + '/metrics?' + query, { headers })).status, 400)
+  assert.ok(!JSON.stringify(await get()).includes(traceId))
   assert.deepEqual(await (await fetch(origin + '/metrics', { headers })).json(), metrics.snapshot())
   const closed = once(obs, 'close')
   obs.close()

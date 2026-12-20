@@ -71,6 +71,7 @@ export function ControlCenter({
   ]
 
   const [active, setActiveTab] = useState<TabId>('viewport')
+  const [trace, setTrace] = useState('')
   const [modelVisited, setModelVisited] = useState(false)
   const [pluginsVisited, setPluginsVisited] = useState(false)
   const setActive = (id: TabId) => {
@@ -79,7 +80,7 @@ export function ControlCenter({
     setActiveTab(id)
   }
   const panel = useRef<HTMLDivElement>(null)
-  useEffect(() => { if (panel.current) panel.current.scrollTop = 0 }, [active])
+  useEffect(() => { if (panel.current) panel.current.scrollTop = 0 }, [active, trace])
   const [diagnosticPin, setDiagnosticPin] = useState('')
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([])
   const activeIndex = Math.max(
@@ -166,7 +167,8 @@ export function ControlCenter({
         className="studio-panel studio-scroll" data-panel={active}
       >
         {active === 'viewport' && <ViewportPanel store={stores.viewport} ctx={ctx} visible={!collapsed} />}
-        {active === 'queue' && operatorTools && <QueuePanel store={stores.telemetry} />}
+        {active === 'queue' && operatorTools && <QueuePanel store={stores.telemetry}
+          openTrace={id => { setTrace(id); setActive('diagnostics') }} />}
         {modelVisited && (
           <div style={{ display: active === 'model' ? 'contents' : 'none' }}>
             <ModelPanel store={stores.model} client={operatorTools ? ctx.client : undefined} />
@@ -186,7 +188,7 @@ export function ControlCenter({
           </div>
         )}
         {active === 'diagnostics' && operatorTools && !collapsed && (
-          <LazyDiagnosticsPanel ctx={ctx} pin={diagnosticPin} setPin={setDiagnosticPin} />
+          <LazyDiagnosticsPanel ctx={ctx} trace={trace} setTrace={setTrace} pin={diagnosticPin} setPin={setDiagnosticPin} />
         )}
       </div>
     </aside>

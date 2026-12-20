@@ -81,6 +81,10 @@ test('fragmented tool calls reach the real wiki, only the continuation ends TTS,
   const finished = await turn.start(makeEvent({ text: '这个梗怎么接？' }))
   assert.equal(finished.ok, true)
   assert.equal(requests.length, 2)
+  const trace = turn.metrics.traces.read(String(finished.id))!
+  assert.deepEqual(trace.steps.filter(s => s.code === 'request').map(s => s.round), [1, 2])
+  assert.deepEqual(trace.steps.filter(s => s.code.startsWith('tools_')).map(s => s.code), ['tools_start', 'tools_done'])
+  assert.doesNotMatch(JSON.stringify(trace), /Traveling-Wave Tube|行波管|meme-wiki|tool_calls/)
   assert.deepEqual(requests[0].tools.map((tool: any) => tool.function.name), ['meme-wiki__lookup', 'meme-wiki__example'])
   assert.equal(requests[1].tools, undefined)
   const [assistant, one, two] = requests[1].messages.slice(-3)

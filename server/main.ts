@@ -276,6 +276,11 @@ const coordinator: TurnCoordinator = new TurnCoordinator({
         },
 })
 
+metrics.traces.snapshot = () => ({
+  pending: coordinator.pendingCount, llm: coordinator.llmState, ttsReady: tts.ready,
+  deviceReady: device.ready, bufferedMs: device.bufferedMs, underruns: metrics.counters.get('audio.underrun') ?? 0,
+})
+
 // Built-ins never subscribe to raw viewer events.
 const eventPlugins = pluginsConfig === undefined ? null : pluginHost
 window = new Window(

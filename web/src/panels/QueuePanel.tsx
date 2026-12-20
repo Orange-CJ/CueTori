@@ -41,7 +41,7 @@ function ClearQueue({ store, paid, paidKey }: { store: TelemetryStore; paid: num
   </div>
 }
 
-export function QueuePanel({ store }: { store: TelemetryStore }) {
+export function QueuePanel({ store, openTrace }: { store: TelemetryStore; openTrace?: (id: string) => void }) {
   const getOperator = () => store.getSnapshot().operator
   const live = useSyncExternalStore(store.subscribe, getOperator, getOperator)
   if (!live) return <StudioCard title="待回复"><p>等待内核同步队列…</p></StudioCard>
@@ -86,6 +86,7 @@ export function QueuePanel({ store }: { store: TelemetryStore }) {
         {live.recentPaid.map(item => <div key={item.id} className="queue-item">
           <div className="queue-actions">
             <span>{new Date(item.at).toLocaleTimeString('zh-CN', { hour12: false })}</span>
+            {openTrace && <StudioButton size="sm" variant="ghost" onClick={() => openTrace(item.id)}>查看追踪</StudioButton>}
             <StatusPill label={results[item.outcome]} tone={item.outcome === 'replied' ? 'ok' : item.outcome === 'failed' ? 'err' : 'warn'} />
           </div>
           {item.outcome !== 'revoked' && <Message item={item} />}

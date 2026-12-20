@@ -56,8 +56,16 @@ export class MemoryWriter {
     this.clearTimer()
     if (!this.pending) return Promise.resolve(true)
     const revision = this.revision
-    const done = this.save(this.pending).then(
+    // Attribute the result only to turns actually present in this write, even if
+    // a newer snapshot was scheduled while the atomic replacement was in flight.
+    const snapshot = this.pending
+    const report = (saved: boolean) => {
+      for (const pairs of [snapshot.history, snapshot.pendingSummary])
+        for (const pair of pairs ?? []) this.metrics.traces.memoryResult(pair.id, saved)
+    }
+    const done = this.save(snapshot).then(
       () => {
+        report(true)
         this.saved = revision
         this.lastSavedAt = Date.now()
         if (this.revision === revision) this.pending = null
@@ -67,6 +75,7 @@ export class MemoryWriter {
         return true
       },
       error => {
+        report(false)
         this.failures++
         this.metrics.setFaultSource('config_io', 'memory_save')
         console.error('memory.save', String(error))

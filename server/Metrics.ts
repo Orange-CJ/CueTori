@@ -1,5 +1,7 @@
+import { TraceRecorder } from './TraceRecorder'
 import { timingStages, type DanmakuSource, type FaultCode, type Health, type TimingHistory, type TurnTiming } from '../contracts/index'
 export class Metrics {
+  readonly traces = new TraceRecorder()
   readonly counters = new Map<string, number>()
   readonly faults = new Set<FaultCode>()
   danmakuSource?: DanmakuSource

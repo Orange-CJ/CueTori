@@ -193,6 +193,7 @@ export class DeviceSink {
       const id = String(e.id)
       const cutoff = this.cutoffs.get(id)
       if (cutoff !== undefined) {
+        this.metrics.traces.note(id, 'cutoff_done')
         this.cutoffs.delete(id)
         cutoff.resolve()
       }
