@@ -133,15 +133,15 @@ CueTori 最初只是一个我自己折腾着玩的项目。后来决定将它开
 - 其内部研究模型不受上述限制。
 - 将阻止中国在人工智能领域缩小技术差距列为采取相关措施的理由之一。
 
-其中，公告原文写道：
-
+> **[Anthropic 公告摘录](https://www.anthropic.com/news/expanding-safeguards-ai-research)** · 作者 Sam McCandlish
+>
 > Our internal research models do not have these limits.
-
-我们的内部研究模型不受这些限制。
-
+>
+> **译文**「我们的内部研究模型不受这些限制。」
+>
 > I also don’t want Claude to help authoritarian governments such as China’s close the gap with democracies.
-
-我也不希望 Claude 帮助中国等威权政府缩小与民主国家之间的差距。
+>
+> **译文**「我也不希望 Claude 帮助中国等威权政府缩小与民主国家之间的差距。」
 
 作为一名中国独立开发者，我对此持明确的反对态度。
 
