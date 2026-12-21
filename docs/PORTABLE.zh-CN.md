@@ -56,7 +56,7 @@
 - `CueTori.exe` 是入口，`data/` 保存你的资料。
 - `resources/app/.venv/Scripts/python.exe` 是可移动的 Python 3.12 运行时。保留这个目录名。语音识别、视觉服务和相应权重另备。
 - `resources/app/build/cosy-native/bin/` 应有两个 EXE 和六个 DLL。合成使用 `cosy-worker.exe` 和五个配套 DLL，制作音色还需要 `cuetori-extract.exe` 和 `onnxruntime.dll`。当前构建要求 AVX2，GPU 目标为 `sm_86`、`sm_89`、`sm_120a`，没有覆盖所有显卡。若缺少 MSVC 运行库，请从 Microsoft 安装 x64 Visual C++ Redistributable。
-- Cosy 包不含 NVIDIA 驱动或 CUDA。请安装兼容驱动和 [NVIDIA CUDA 12.8](https://developer.nvidia.com/cuda-12-8-0-download-archive)，将配置里的 `cudaBin` 指向包含 `cudart64_12.dll`、`cublas64_12.dll`、`cublasLt64_12.dll` 的目录，或设置 `LIVE2D_CUDA_BIN`。这个构建即使选 CPU 也需要这些动态库。
+- Cosy 包不含 NVIDIA 驱动或 CUDA。请安装兼容驱动和 [NVIDIA CUDA 12.8](https://developer.nvidia.com/cuda-12-8-0-download-archive)，将配置里的 `cudaBin` 指向包含 `cudart64_12.dll`、`cublas64_12.dll`、`cublasLt64_12.dll` 的目录，或设置 `LIVE2D_CUDA_BIN`。该环境变量指定的目录存在时会优先于手选目录。如它指向旧版，请更新或移除该变量后重启。这个构建即使选 CPU 也需要这些动态库。
 
 ## 配置和资源
 

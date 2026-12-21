@@ -180,7 +180,7 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
               return <li key={id} data-check={item?.state}>
                 <span className="check-icon">{ok ? <Check /> : <FolderOpen />}</span>
                 <div><strong>{labels[id]}</strong>
-                  <p>{item?.name || (ok ? '已找到' : item?.detail || '正在检查…')}</p>
+                  <p>{item?.name || (ok && id !== 'cuda' ? '已找到' : item?.detail || '正在检查…')}</p>
                   {id === 'cuda' && !ok && <button className="file-link" disabled={!!busy} onClick={() => run('downloadCuda')}>前往 NVIDIA 下载<ExternalLink /></button>}
                   {id === 'model' && <button className="file-link" disabled={!!busy} onClick={() => run('downloadModel')}>下载指定 F16 权重 · 约 1.6 GB<ExternalLink /></button>}
                   {id === 'voice' && <button className="file-link" disabled={!!busy} onClick={() => run('maker')}>从 WAV 制作音色<ArrowRight /></button>}

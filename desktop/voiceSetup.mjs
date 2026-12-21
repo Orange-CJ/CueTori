@@ -5,7 +5,7 @@ import { basename, isAbsolute, join, relative, resolve } from 'node:path'
 import { removeDraft, runVoiceProcess, voiceCommand } from './voiceProcess.mjs'
 import { BIRD_MODEL } from '../contracts/modelAssets.mjs'
 import { defaultConfigPath, portableDataDir } from '../server/config-source.mjs'
-import { checkCuda, checkFile, probe } from './setupCheck.mjs'
+import { locateCuda, checkFile, probe } from './setupCheck.mjs'
 import { createVoiceMaker } from './voiceExtract.mjs'
 
 const python = '.venv/Scripts/python.exe'
@@ -29,19 +29,6 @@ async function devices(signal) {
   if (!Array.isArray(list) || !list.every(d => Number.isSafeInteger(d.index) && d.index >= 0 &&
       typeof d.name === 'string' && typeof d.default === 'boolean')) throw Error('Invalid audio device list')
   return list
-}
-
-async function detectCuda() {
-  const candidates = [
-    process.env.LIVE2D_CUDA_BIN,
-    process.env.CUDA_PATH_V12_8 && join(process.env.CUDA_PATH_V12_8, 'bin'),
-    join(process.env.ProgramFiles, 'NVIDIA GPU Computing Toolkit/CUDA/v12.8/bin'),
-    process.env.CUDA_PATH && join(process.env.CUDA_PATH, 'bin'),
-    'dependencies/cuda-12.8/bin',
-  ]
-  for (const dir of candidates) {
-    if (dir && await probe(dir, true) === 'found' && (await checkCuda(dir)).state === 'found') return dir
-  }
 }
 
 function advice(issues) {
@@ -76,8 +63,9 @@ export function createVoiceSetup(choose, signal, { makerOnly = false, fetchModel
     const checks = {}
     checks.python = await checkFile('python', python, 'python', '将 Python 包解压到和主包相同的位置。')
     checks.worker = await checkFile('worker', worker, 'ttsExecutable', '将 Cosy 包解压到和主包相同的位置。')
-    cudaBin ??= await detectCuda()
-    checks.cuda = await checkCuda(cudaBin)
+    const cuda = await locateCuda(cudaBin)
+    checks.cuda = cuda.check
+    if (cuda.directory && checks.cuda.state === 'found') cudaBin = cuda.directory
     for (const id of ['model', 'voice']) {
       const row = await checkFile(id, files[id], id, '请选择文件。')
       checks[id] = { ...row, name: row.state === 'found' ? basename(files[id]) : '' }

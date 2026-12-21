@@ -9,6 +9,21 @@ export const portableDataDir = process.versions.electron &&
   relative(join(bin, 'resources', 'app'), fileURLToPath(new URL('..', import.meta.url))) === ''
   ? join(bin, 'data') : undefined
 export const defaultConfigPath = join(portableDataDir ?? '', 'config.local.json')
+
+/** @param {string | undefined} configured */
+export function cudaDirectories(configured) {
+  const { LIVE2D_CUDA_BIN, CUDA_PATH_V12_8, ProgramFiles, CUDA_PATH } = process.env
+  // Explicit paths and the bundled runtime retain priority over system installs.
+  const dirs = [LIVE2D_CUDA_BIN, configured, 'dependencies/cuda-12.8/bin']
+  if (process.platform === 'win32') {
+    const local = /** @param {string} path */ path => /^[a-z]:[\\/]/iu.test(path)
+    if (CUDA_PATH_V12_8 && local(CUDA_PATH_V12_8)) dirs.push(join(CUDA_PATH_V12_8, 'bin'))
+    if (ProgramFiles && local(ProgramFiles)) dirs.push(join(ProgramFiles, 'NVIDIA GPU Computing Toolkit/CUDA/v12.8/bin'))
+    if (CUDA_PATH && local(CUDA_PATH)) dirs.push(join(CUDA_PATH, 'bin'))
+  }
+  return dirs.filter(dir => dir !== undefined).filter(Boolean)
+}
+
 const defaultPort = 8787
 export const defaultBlivechatPort = 12450
 

@@ -2,7 +2,7 @@
 import { lstat, open } from 'node:fs/promises'
 import { hasGgufHeader } from '../server/gguf.mjs'
 import { dirname, join, parse, resolve, sep } from 'node:path'
-import { defaultConfigPath, portableDataDir, readConfigSource } from '../server/config-source.mjs'
+import { cudaDirectories, defaultConfigPath, portableDataDir, readConfigSource } from '../server/config-source.mjs'
 
 const ids = /** @type {const} */ (['config', 'python', 'worker', 'cuda', 'model', 'voice', 'device'])
 /** @typedef {typeof ids[number]} Id */
@@ -44,17 +44,28 @@ async function libraries(id, dir, names, hint) {
   return item(id, 'found', id === 'cuda' ? '已找到 CUDA 12 运行库，未验证显卡。' : '已找到 Cosy 程序和配套 DLL。')
 }
 
+/** @param {string | undefined} cudaBin */
+export async function locateCuda(cudaBin) {
+  // Match ttsWorkerPath's first existing directory. Never send paths to the renderer.
+  for (const dir of cudaDirectories(cudaBin)) {
+    const state = await probe(dir, true)
+    const override = dir === process.env.LIVE2D_CUDA_BIN
+    const prefix = override ? '环境变量 LIVE2D_CUDA_BIN 优先于手选目录。' : ''
+    if (state === 'attention') return { check: item('cuda', state,
+      prefix + '请选择有读取权限的本地实际目录，避开网络路径、目录联接和符号链接。') }
+    if (state === 'found') {
+      const check = await libraries('cuda', dir, ['cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll'], '请核对 CUDA 12.8 安装目录。')
+      if (override) check.detail = prefix + (check.state === 'found' ? check.detail : '请更新或移除该变量并重启。' + check.detail)
+      return { check, directory: dir }
+    }
+  }
+  return { check: item('cuda', 'missing', '未找到 CUDA 12.8，请安装或选择包含运行库的 bin 目录。') }
+}
+
 /** @param {unknown} cudaBin */
 export async function checkCuda(cudaBin) {
   if (cudaBin !== undefined && typeof cudaBin !== 'string') return item('cuda', 'attention', '请核对 cudaBin 类型。')
-  // Match ttsWorkerPath's first existing CUDA directory, even if a DLL is missing there.
-  for (const dir of [process.env.LIVE2D_CUDA_BIN, cudaBin, 'dependencies/cuda-12.8/bin']) {
-    if (!dir) continue
-    const state = await probe(dir, true)
-    if (state === 'attention') return item('cuda', state, '无法检查，请核对 LIVE2D_CUDA_BIN 和 cudaBin。')
-    if (state === 'found') return libraries('cuda', dir, ['cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll'], '请核对 CUDA 12.8 安装目录。')
-  }
-  return item('cuda', 'missing', '检查范围内未找到 CUDA 12.8，请单独安装并指定 cudaBin。')
+  return (await locateCuda(cudaBin)).check
 }
 
 /** @param {'python'|'worker'|'model'|'voice'} id @param {unknown} path @param {string} field @param {string} hint */
