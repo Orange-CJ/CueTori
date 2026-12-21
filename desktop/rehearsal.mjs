@@ -1,9 +1,10 @@
-import { app, BrowserWindow, ipcMain, Menu, session } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, session, shell } from 'electron'
 import { statSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { checkSetup } from './setupCheck.mjs'
 import { renderRehearsalVoice } from './rehearsalSpeech.mjs'
+import { createVoiceSetup } from './voiceSetup.mjs'
 
 export async function openRehearsal(cli, firstVisit) {
   const file = resolve('web/dist/rehearsal.html')
@@ -35,10 +36,10 @@ export async function openRehearsal(cli, firstVisit) {
   const pending = new AbortController()
   const handle = (name, action) => {
     const channel = 'rehearsal:' + name
-    ipcMain.handle(channel, event => {
+    ipcMain.handle(channel, (event, ...args) => {
       if (event.sender !== view || event.senderFrame !== view.mainFrame || event.senderFrame.url !== page)
         throw new Error('Invalid rehearsal request')
-      return action()
+      return action(...args)
     })
     window.once('closed', () => ipcMain.removeHandler(channel))
   }
@@ -51,11 +52,32 @@ export async function openRehearsal(cli, firstVisit) {
     return narration
   })
   handle('check', () => checkSetup(cli.configPath))
-  if (firstVisit) handle('studio', () => {
-    // Only a fresh, no-argument portable launch offers this explicit handoff.
-    app.relaunch({ args: ['--runtime-dir', resolve(cli.runtimeDir)] })
-    window.close()
-  })
+  if (firstVisit) {
+    const setup = createVoiceSetup(async kind => {
+      const picker = kind === 'cuda'
+        ? { title: '选择可信的 CUDA 12.8 安装目录或 bin 文件夹', properties: ['openDirectory'] }
+        : { title: kind === 'model' ? '选择 CosyVoice3 F16 权重' : '选择已获授权的 GGUF 参考音色',
+          properties: ['openFile'], filters: [{ name: 'CosyVoice3', extensions: ['gguf'] }] }
+      const result = await dialog.showOpenDialog(window, picker)
+      return result.filePaths[0]
+    }, pending.signal)
+    handle('setup', async (action, value) => {
+      if (typeof action !== 'string' || (value !== undefined && value !== null && !Number.isSafeInteger(value)))
+        throw Error('Invalid setup request')
+      if (action === 'downloadModel' || action === 'downloadCuda') {
+        const url = action === 'downloadCuda' ? 'https://developer.nvidia.com/cuda-12-8-0-download-archive'
+          : 'https://huggingface.co/Lourdle/Fun-CosyVoice3-0.5B-2512-GGUF/blob/ab01740bbbfcc059fd748163787554f7c8977e64/CosyVoice3-2512_F16.gguf'
+        await shell.openExternal(url)
+        return {}
+      }
+      return setup.request(action, value)
+    })
+    handle('studio', () => {
+      if (setup.busy) throw Error('Setup still running')
+      app.relaunch({ args: ['--runtime-dir', resolve(cli.runtimeDir)] })
+      window.close()
+    })
+  }
   // Closing while the page loads rejects loadURL before Electron emits 'closed'.
   window.once('close', () => pending.abort())
   window.once('closed', () => { pending.abort(); app.quit() })

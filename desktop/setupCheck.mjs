@@ -1,5 +1,6 @@
 // @ts-check
-import { lstat } from 'node:fs/promises'
+import { lstat, open } from 'node:fs/promises'
+import { hasGgufHeader } from '../server/gguf.mjs'
 import { dirname, join, parse, resolve, sep } from 'node:path'
 import { defaultConfigPath, portableDataDir, readConfigSource } from '../server/config-source.mjs'
 
@@ -15,7 +16,7 @@ function item(id, state, detail) {
 
 // Do not follow junctions to shares, search PATH or execute a configured program.
 /** @param {unknown} path @param {boolean} [directory] @returns {Promise<State>} */
-async function probe(path, directory = false) {
+export async function probe(path, directory = false) {
   if (typeof path !== 'string' || !path.trim() || /^[\\/]{2}|[\x00-\x1f]/u.test(path)) return 'attention'
   const target = resolve(path)
   const { root } = parse(target)
@@ -44,7 +45,7 @@ async function libraries(id, dir, names, hint) {
 }
 
 /** @param {unknown} cudaBin */
-async function checkCuda(cudaBin) {
+export async function checkCuda(cudaBin) {
   if (cudaBin !== undefined && typeof cudaBin !== 'string') return item('cuda', 'attention', '请核对 cudaBin 类型。')
   // Match ttsWorkerPath's first existing CUDA directory, even if a DLL is missing there.
   for (const dir of [process.env.LIVE2D_CUDA_BIN, cudaBin, 'dependencies/cuda-12.8/bin']) {
@@ -57,7 +58,7 @@ async function checkCuda(cudaBin) {
 }
 
 /** @param {'python'|'worker'|'model'|'voice'} id @param {unknown} path @param {string} field @param {string} hint */
-async function checkFile(id, path, field, hint) {
+export async function checkFile(id, path, field, hint) {
   if (typeof path !== 'string' || ((id === 'worker' || id === 'python') && !/[\\/]/u.test(path)))
     return item(id, 'attention', '请在 ' + field + ' 中指定本地文件路径。')
   const state = await probe(path)
@@ -65,6 +66,21 @@ async function checkFile(id, path, field, hint) {
   if (state === 'missing') return item(id, state, hint)
   if (id === 'worker') return libraries(id, dirname(path),
     ['cosyvoice.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll', 'ggml-cuda.dll'], '请检查 Cosy 组件。')
+  if (id === 'model' || id === 'voice') {
+    try {
+      const input = await open(path, 'r')
+      try {
+        const header = Buffer.alloc(24)
+        const { bytesRead } = await input.read(header)
+        if (!hasGgufHeader(header.subarray(0, bytesRead), (await input.stat()).size, id === 'model'))
+          return item(id, 'attention', id === 'voice' ? '请选择提取好的 CosyVoice3 GGUF 音色，不能直接使用 WAV。' : '请使用 CosyVoice3 GGUF v3 权重。')
+      } finally {
+        await input.close()
+      }
+    } catch {
+      return item(id, 'attention', '无法读取文件头，请检查文件权限。')
+    }
+  }
   return item(id, state, '已找到 ' + field + ' 指向的文件。')
 }
 

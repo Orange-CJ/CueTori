@@ -1,0 +1,196 @@
+import { execFile } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { constants } from 'node:fs'
+import { copyFile, unlink, writeFile } from 'node:fs/promises'
+import { basename, isAbsolute, join, relative, resolve } from 'node:path'
+import { promisify } from 'node:util'
+import { BIRD_MODEL } from '../contracts/modelAssets.mjs'
+import { defaultConfigPath, portableDataDir } from '../server/config-source.mjs'
+import { checkCuda, checkFile, probe } from './setupCheck.mjs'
+
+const exec = promisify(execFile)
+const python = '.venv/Scripts/python.exe'
+const worker = 'build/cosy-native/bin/cosy-worker.exe'
+const enumerate = [
+  'import json, sounddevice as sd',
+  'api = next(a for a in sd.query_hostapis() if a["name"] == "Windows WASAPI")',
+  'print(json.dumps([dict(index=d["index"],name=d["name"],default=d["index"]==api["default_output_device"])',
+  ' for d in sd.query_devices() if d["index"] in api["devices"] and d["max_output_channels"]>0]))',
+].join('\n')
+
+function childOptions(signal, timeout) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
+    /^(SystemRoot|SystemDrive|WINDIR|TEMP|TMP|USERPROFILE|APPDATA|LOCALAPPDATA|ProgramFiles(?:\(x86\))?|ComSpec|ProgramData|PATH|PATHEXT|LIVE2D_CUDA_BIN|CUDA_VISIBLE_DEVICES)$/i.test(name)))
+  return { signal, windowsHide: true, timeout, env: { ...env, ELECTRON_RUN_AS_NODE: '1', PYTHONDONTWRITEBYTECODE: '1' } }
+}
+
+async function devices(signal) {
+  const { stdout } = await exec(resolve(python), ['-I', '-B', '-X', 'utf8', '-c', enumerate], childOptions(signal, 12000))
+  const list = JSON.parse(stdout)
+  if (!Array.isArray(list) || !list.every(d => Number.isSafeInteger(d.index) && d.index >= 0 &&
+      typeof d.name === 'string' && typeof d.default === 'boolean')) throw Error('Invalid audio device list')
+  return list
+}
+
+async function detectCuda() {
+  const candidates = [
+    process.env.LIVE2D_CUDA_BIN,
+    process.env.CUDA_PATH_V12_8 && join(process.env.CUDA_PATH_V12_8, 'bin'),
+    join(process.env.ProgramFiles, 'NVIDIA GPU Computing Toolkit/CUDA/v12.8/bin'),
+    process.env.CUDA_PATH && join(process.env.CUDA_PATH, 'bin'),
+    'dependencies/cuda-12.8/bin',
+  ]
+  for (const dir of candidates) {
+    if (dir && await probe(dir, true) === 'found' && (await checkCuda(dir)).state === 'found') return dir
+  }
+}
+
+function advice(issues) {
+  const detail = issues.join('\n')
+  if (/SHA-256/.test(detail)) return '权重校验失败。请从向导中的下载页获取指定版本的 F16 文件。'
+  if (/cosyPrompt|参考音频/.test(detail)) return '音色文件不兼容。请重新选择提取好的 CosyVoice3 音色。'
+  if (/python=|音频探测/.test(detail)) return '无法打开音频设备。请检查 Python 组件，或刷新后更换输出设备。'
+  if (/NVIDIA|CUDA0/.test(detail)) return '无法使用 NVIDIA 显卡，请确认驱动已安装且显卡可用。'
+  if (/DLL|\.dll|ttsExecutable/.test(detail)) return '语音组件或 CUDA 运行库不完整，请检查解压位置及 CUDA 目录。'
+  return '语音检查失败。请重新检查组件与文件，确认目录可读写。'
+}
+
+async function command(args, signal, timeout) {
+  try {
+    const result = await exec(process.execPath, ['--import', 'tsx', ...args], childOptions(signal, timeout))
+    return JSON.parse(result.stdout.trim().split(/\r?\n/).at(-1))
+  } catch (error) {
+    // doctor reports failed checks on stdout and exits 1. Never expose paths or raw child logs to the page.
+    if (error.code === 1 && error.stdout) {
+      const report = JSON.parse(error.stdout.trim().split(/\r?\n/).at(-1))
+      if (report.case === 'doctor' && report.status === 'FAIL') return report
+    }
+    throw error
+  }
+}
+
+// Only the portable first-run window can create a setup session. Never execute paths from a user's config.
+export function createVoiceSetup(choose, signal) {
+  if (!portableDataDir) throw Error('Portable setup only')
+  const files = {
+    model: '../../data/assets/tts/cosy/CosyVoice3-2512_F16.gguf',
+    voice: '../../data/assets/tts/cosy/reference.gguf',
+  }
+  let cudaBin
+  let outputs = []
+  let ready = false
+  let verified
+  let played
+  let job
+  let saved = false
+
+  async function scan(active) {
+    ready = false
+    const checks = {}
+    checks.python = await checkFile('python', python, 'python', '将 Python 包解压到和主包相同的位置。')
+    checks.worker = await checkFile('worker', worker, 'ttsExecutable', '将 Cosy 包解压到和主包相同的位置。')
+    cudaBin ??= await detectCuda()
+    checks.cuda = await checkCuda(cudaBin)
+    for (const id of ['model', 'voice']) {
+      const row = await checkFile(id, files[id], id, '请选择文件。')
+      checks[id] = { ...row, name: row.state === 'found' ? basename(files[id]) : '' }
+    }
+    outputs = []
+    if (checks.python.state === 'found') {
+      try {
+        outputs = await devices(active)
+      } catch (error) {
+        console.warn('setup.audio', error.code ?? error.name)
+        checks.python = { state: 'attention', detail: '无法列出声卡，请核对 Python 包及 Windows 音频服务。' }
+      }
+    }
+    if (resolve(files.model) === resolve(files.voice))
+      checks.voice = { state: 'attention', detail: '音色和主模型不能是同一个文件。请选择提取好的 GGUF 音色。' }
+    ready = Object.values(checks).every(item => item.state === 'found')
+    return { checks, outputs }
+  }
+
+  async function withDraft(config, action) {
+    const file = join(portableDataDir, 'voice-setup-' + randomUUID() + '.json')
+    await writeFile(file, JSON.stringify(config, null, 2) + '\n', { flag: 'wx' })
+    try {
+      return await action(file)
+    } finally {
+      await unlink(file)
+    }
+  }
+
+  async function run(action, device, active) {
+    if (saved || await probe(defaultConfigPath) !== 'missing' || await probe(portableDataDir, true) !== 'found')
+      return { error: '配置已存在或目录不可用。向导不会覆盖已有配置。' }
+    if (action === 'save') {
+      if (!played) return { error: '请先完成一次试听。' }
+      await withDraft(played, file => copyFile(file, defaultConfigPath, constants.COPYFILE_EXCL))
+      saved = true
+      return { saved }
+    }
+    if (action === 'preview') {
+      if (!verified) return { error: '请先检查文件和声卡。' }
+      const config = verified
+      verified = undefined
+      const report = await withDraft(config, file => command(
+        ['tools/speak.ts', '--config', file, '--text', '你好，这是当前音色的试听。'], active, 150000))
+      if (report.case !== 'tts-speak' || report.status !== 'COMPLETED') return { error: '播放不完整，请检查音色和声卡后重试。' }
+      played = config
+      return { played: true }
+    }
+
+    verified = played = undefined
+    if (action === 'verify') {
+      if (!ready) return { error: '请先补齐组件和语音文件，再重新检查。' }
+      if (device !== null && !outputs.some(d => d.index === device)) return { error: '请刷新并选择有效的输出设备。' }
+      // Use the kernel's pinned F16 digest. Never bless a picked file by hashing it into the config.
+      const config = { ttsModel: files.model, cosyPrompt: files.voice, cudaBin, device, modelUrl: BIRD_MODEL }
+      const report = await withDraft(config, file => command(
+        ['tools/run-acceptance.ts', 'doctor', '--config', file], active, 60000))
+      if (report.case !== 'doctor' || report.status !== 'PASS') return { error: advice(report.observed.issues) }
+      const output = report.observed.device
+      if (device !== null && !outputs.some(d => d.index === output.index && d.name === output.name && d.index === device))
+        return { error: '声卡列表发生变化，请刷新后重新选择。' }
+      verified = config
+      return { verified: output.name }
+    }
+    if (action === 'model' || action === 'voice' || action === 'cuda') {
+      const selection = await choose(action)
+      if (selection) {
+        if (action === 'cuda') {
+          const nested = join(selection, 'bin')
+          cudaBin = await probe(nested, true) === 'found' ? nested : selection
+        } else {
+          const local = relative(portableDataDir, selection)
+          files[action] = isAbsolute(local) || local.startsWith('..') ? selection : join('../../data', local)
+        }
+      }
+    } else if (action !== 'scan') throw Error('Unknown setup action')
+    return scan(active)
+  }
+
+  return {
+    get busy() { return !!job },
+    async request(action, device) {
+      if (action === 'cancel') {
+        verified = undefined
+        job?.abort()
+        return {}
+      }
+      if (job || signal.aborted) return { error: '正在处理上一步，请稍候。' }
+      job = new AbortController()
+      try {
+        return await run(action, device, AbortSignal.any([signal, job.signal]))
+      } catch (error) {
+        console.warn('setup.' + action, error.code ?? error.name)
+        if (error.code === 'EEXIST') return { error: '配置已经存在，未覆盖。' }
+        if (error.name === 'AbortError') return { error: '已停止试听。' }
+        if (action === 'preview') return { error: '试听失败，请检查显存、音色和输出设备后重试。' }
+        return { error: '操作未完成，请检查组件和目录写入权限。' }
+      } finally {
+        job = undefined
+      }
+    },
+  }
+}

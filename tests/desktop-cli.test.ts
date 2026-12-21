@@ -60,7 +60,8 @@ test('offline setup reports missing or invalid explicit config without checking 
   assert.ok(!JSON.stringify(results).includes('private-host'))
   await writeFile(file, JSON.stringify({ ...config, ttsSha256: 'a'.repeat(64), device: 0 }))
   const ready = await checkSetup(file)
-  for (const id of ['model', 'device']) assert.equal(ready.find(item => item.id === id)?.state, 'found')
+  assert.equal(ready.find(item => item.id === 'model')?.state, 'attention', 'a JSON file is not GGUF')
+  assert.equal(ready.find(item => item.id === 'device')?.state, 'found')
 })
 
 test('CLI preserves isolated desktop options and audit when starting a managed kernel', () => {

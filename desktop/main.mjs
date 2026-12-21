@@ -12,8 +12,10 @@ import { desktopExitCode, stopManagedKernel } from './shutdown.mjs'
 
 process.chdir(fileURLToPath(new URL('..', import.meta.url)))
 const args = desktopAppArgs(process.argv, app.isPackaged)
-const cli = parseDesktopArgs(args)
-const firstVisit = Boolean(portableDataDir && !args.length && !existsSync(defaultConfigPath) && !existsSync(cli.userDataDir))
+const setupRequested = portableDataDir && args.length === 1 && args[0] === '--voice-setup'
+const cli = parseDesktopArgs(setupRequested ? ['--rehearsal'] : args)
+const firstVisit = Boolean(portableDataDir && !existsSync(defaultConfigPath) &&
+  (setupRequested || (!args.length && !existsSync(cli.userDataDir))))
 const rehearsal = cli.rehearsal || firstVisit
 app.setName('CueTori')
 app.setPath('userData', rehearsal ? resolve(cli.runtimeDir, 'rehearsal-profile') : cli.userDataDir)
@@ -439,6 +441,19 @@ app.whenReady().then(async () => {
           },
         },
         { type: 'separator' },
+        ...(portableDataDir && !cli.configPath && !existsSync(defaultConfigPath) && managedKernel ? [{
+          label: '重启并配置语音…',
+          click: async () => {
+            const { response } = await dialog.showMessageBox(control, {
+              type: 'question', message: '退出当前控制台并打开首次语音配置？',
+              detail: '这会停止本次内核和播报。', buttons: ['取消', '重启'], defaultId: 0, cancelId: 0,
+            })
+            if (response === 1 && !shuttingDown) {
+              app.relaunch({ args: ['--voice-setup'] })
+              await exitApp(0)
+            }
+          },
+        }] : []),
         {
           label: '退出',
           click: () => {
