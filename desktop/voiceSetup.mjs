@@ -169,6 +169,15 @@ export function createVoiceSetup(openDialog, signal, { makerOnly = false, fetchM
       const report = await withDraft(config, file => voiceCommand(
         ['tools/speak.ts', '--config', file, '--text', '你好，这是当前音色的试听。'], childOptions(active, 150000)))
       active.throwIfAborted()
+      if (report.case === 'tts-speak' && report.status === 'INCOMPLETE') {
+        switch (report.failure) {
+          case 'model': return { error: '无法加载语音权重。请重新选择指定的 F16 文件，确认文件可读且显存充足。' }
+          case 'voice': return { error: '无法加载参考音色。请重新选择 CosyVoice3 音色，或用 WAV 重新制作。' }
+          case 'device': return { error: '播放设备启动失败。请刷新设备，重新选择输出后再试听。' }
+          case 'worker': return { error: '语音引擎启动失败。请检查 Cosy 组件、CUDA 运行库和显卡驱动。' }
+          case 'timeout': return { error: '语音启动超时。请检查显卡和音频设备后重试。' }
+        }
+      }
       if (report.case !== 'tts-speak' || report.status !== 'COMPLETED') return { error: '播放不完整，请检查音色和声卡后重试。' }
       played = config
       return { played: true }
@@ -241,6 +250,7 @@ export function createVoiceSetup(openDialog, signal, { makerOnly = false, fetchM
           5: '无法加载提取模型，请检查内存和 Cosy 组件。',
           7: '无法保存音色，请检查磁盘空间和写入权限。',
         })[error.code] ?? '制作失败，请检查录音、Cosy 组件和磁盘空间。' }
+        if (action === 'preview' && error.name === 'TimeoutError') return { error: '试听超时。请检查显卡和音频设备后重试。' }
         if (action === 'preview') return { error: '试听失败，请检查显存、音色和输出设备后重试。' }
         return { error: '操作未完成，请检查组件和目录写入权限。' }
       } finally {

@@ -133,12 +133,15 @@ test('portable voice wizard without hardware or downloads', async t => {
     import { readFile } from 'node:fs/promises'
     export { removeDraft } from '${pathToFileURL(resolve('desktop/voiceProcess.mjs')).href}'
     export const runVoiceProcess = async () => '[]'
+    export let failure
+    export function failWith(value) { failure = value }
     export async function voiceCommand(args) {
       const config = JSON.parse(await readFile(args[args.indexOf('--config') + 1], 'utf8'))
       if (config.modelUrl !== 'builtin:cuetori') throw Error('preview must not require Live2D')
+      if (!args.includes('doctor') && failure === 'timer') throw new DOMException('expired', 'TimeoutError')
       return args.includes('doctor')
         ? { case: 'doctor', status: 'PASS', observed: { device: { name: 'test' } } }
-        : { case: 'tts-speak', status: 'COMPLETED' }
+        : { case: 'tts-speak', status: failure ? 'INCOMPLETE' : 'COMPLETED', failure }
     }
   `)
   const cwd = process.cwd(), exe = process.execPath, env = process.env, electron = process.versions.electron
@@ -271,6 +274,17 @@ test('portable voice wizard without hardware or downloads', async t => {
       header.writeBigUInt64LE(4n, 8)
       header.writeBigUInt64LE(1n, 16)
       for (const name of ['CosyVoice3-2512_F16.gguf', 'reference.gguf']) await writeFile(join(assets, name), header)
+      const { failWith } = await import(pathToFileURL(join(app, 'desktop/voiceProcess.mjs')).href)
+      const retry = make()
+      await retry.request('scan')
+      for (const [failure, message] of [['model', '语音权重'], ['voice', '参考音色'], ['worker', '语音引擎'],
+        ['device', '播放设备'], ['timeout', '超时'], ['timer', '试听超时'], ['other', '播放不完整']]) {
+        failWith(failure)
+        await retry.request('verify', null)
+        assert.ok((await retry.request('preview')).error.includes(message))
+        assert.match((await retry.request('save')).error, /请先完成/)
+      }
+      failWith(undefined)
       for (const first of ['model', 'voice']) {
         const wizard = make()
         await wizard.request('scan')

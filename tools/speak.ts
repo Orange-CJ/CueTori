@@ -10,10 +10,16 @@ import { Metrics } from '../server/Metrics'
 import { TTSPipeline } from '../server/TTSPipeline'
 
 const { text, configPath, outPath } = parseSpeakArgs(process.argv.slice(2))
+let workerFailure: 'model' | 'voice' | 'worker' | 'timeout' | undefined
 const config = await loadConfig(configPath),
   metrics = new Metrics(),
   abort = new AbortController(),
-  tts = new CosyEngine(config, metrics)
+  tts = new CosyEngine(config, metrics, event => {
+    // One-shot playback cannot recover a missed startup. Keep live restarts in CosyEngine.
+    if (event.type !== 'worker_exit' || workerFailure) return
+    if (event.readyTimedOut) workerFailure = 'timeout'
+    else workerFailure = event.code === 10 ? 'model' : event.code === 11 ? 'voice' : 'worker'
+  })
 const device = new DeviceSink(config, metrics, () => {})
 const out = outPath === null ? null : createWriteStream(outPath, { flags: 'wx' })
 let outError: unknown = null
@@ -22,7 +28,7 @@ if (out !== null) {
     outError = error
   })
 }
-try {
+async function speak() {
   if (out !== null) {
     await once(out, 'open')
     if (outError !== null) throw outError
@@ -30,8 +36,14 @@ try {
   await tts.start()
   if (out === null) device.start()
   const deadline = Date.now() + 120000
-  while (!tts.ready || (out === null && !device.ready)) {
-    if (Date.now() > deadline) throw new Error('worker startup deadline exceeded')
+  for (;;) {
+    const failure = workerFailure ?? (metrics.counters.has('device.exit') ? 'device' : undefined)
+    if (failure || Date.now() > deadline) {
+      console.log(JSON.stringify({ case: 'tts-speak', status: 'INCOMPLETE', failure: failure ?? 'timeout' }))
+      process.exitCode = 2
+      return
+    }
+    if (tts.ready && (out !== null || device.ready)) break
     await new Promise<void>(r => setTimeout(r, 50))
   }
   const sentence = { id: randomUUID(), index: 0, text, emotion: 'neutral' as const }
@@ -77,6 +89,10 @@ try {
     })
   )
   if (!complete) process.exitCode = 2
+}
+
+try {
+  await speak()
 } finally {
   abort.abort()
   if (out !== null && !out.writableFinished) out.destroy()

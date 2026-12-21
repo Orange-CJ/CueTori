@@ -333,7 +333,7 @@ export class CosyEngine implements SentenceEngine {
       worker.start()
       this.launches++
       this.worker = worker
-      this.readyTimer = setTimeout(() => this.exited(worker, 'Cosy ready timeout'), this.timeouts.readyMs)
+      this.readyTimer = setTimeout(() => this.exited(worker, 'Cosy ready timeout', true), this.timeouts.readyMs)
       this.readyTimer.unref()
     })().finally(() => {
       if (this.starting === task) this.starting = null
@@ -546,7 +546,7 @@ export class CosyEngine implements SentenceEngine {
     this.closingWorkers.add(closing)
     return closing
   }
-  private exited(source: WorkerProcess | null, reason: string): void {
+  private exited(source: WorkerProcess | null, reason: string, readyTimedOut = false): void {
     if (source !== this.worker || this.stopped) return
     console.error(JSON.stringify({ type: 'tts.exit', reason }))
     this.metrics.count('tts.exit')
@@ -560,6 +560,7 @@ export class CosyEngine implements SentenceEngine {
       job.discard()
       job.onFatal?.(job.error)
     }
+    this.observe({ type: 'worker_exit', code: source?.child.exitCode ?? null, readyTimedOut })
   }
   async *synthesize(
     sentence: Sentence,
