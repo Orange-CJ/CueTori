@@ -77,13 +77,12 @@ export async function openRehearsal(cli, { firstVisit, makerOnly, studioArgs, on
       fetchModel: (url, options) => downloads.fetch(url, options),
       progress: percent => { if (!pending.signal.aborted) view.send('rehearsal:progress', percent) },
     })
-    let created
     handle('setup', async (action, value) => {
       if (typeof action !== 'string' || (action === 'extract' ? typeof value !== 'string' || value.length > 600
         : value !== undefined && value !== null && !Number.isSafeInteger(value)))
         throw Error('Invalid setup request')
-      if (action === 'reveal' && created) {
-        shell.showItemInFolder(resolve(portableDataDir, 'voices', created))
+      if (action === 'reveal' && setup.created) {
+        shell.showItemInFolder(resolve(portableDataDir, 'voices', setup.created))
         return {}
       }
       if (action === 'modelPage') {
@@ -96,9 +95,7 @@ export async function openRehearsal(cli, { firstVisit, makerOnly, studioArgs, on
         await shell.openExternal(url)
         return {}
       }
-      const result = await setup.request(action, value)
-      if (result.created) created = result.created
-      return result
+      return setup.request(action, value)
     })
     let switching = false
     if (firstVisit) handle('studio', () => {

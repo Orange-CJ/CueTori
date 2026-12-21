@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { copyFile, open } from 'node:fs/promises'
-import { basename, isAbsolute, join, relative, resolve } from 'node:path'
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { removeDraft, runVoiceProcess, voiceCommand } from './voiceProcess.mjs'
 import { BIRD_MODEL } from '../contracts/modelAssets.mjs'
 import { defaultConfigPath, portableDataDir } from '../server/config-source.mjs'
@@ -19,7 +19,7 @@ const enumerate = [
 
 function childOptions(signal, timeout) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
-    /^(SystemRoot|SystemDrive|WINDIR|TEMP|TMP|USERPROFILE|APPDATA|LOCALAPPDATA|ProgramFiles(?:\(x86\))?|ComSpec|ProgramData|PATH|PATHEXT|LIVE2D_CUDA_BIN|CUDA_VISIBLE_DEVICES)$/i.test(name)))
+    /^(SystemRoot|SystemDrive|WINDIR|TEMP|TMP|USERPROFILE|APPDATA|LOCALAPPDATA|ProgramFiles(?:\(x86\))?|ComSpec|ProgramData|PATH|PATHEXT|LIVE2D_CUDA_BIN|CUDA_PATH(?:_V12_8)?|CUDA_VISIBLE_DEVICES)$/i.test(name)))
   return { signal, timeout, env: { ...env, ELECTRON_RUN_AS_NODE: '1', PYTHONDONTWRITEBYTECODE: '1' } }
 }
 
@@ -42,13 +42,26 @@ function advice(issues) {
 }
 
 // Only portable windows can create a session. Never execute paths from a user's config.
-export function createVoiceSetup(choose, signal, { makerOnly = false, fetchModel, progress } = {}) {
+export function createVoiceSetup(openDialog, signal, { makerOnly = false, fetchModel, progress } = {}) {
   if (!portableDataDir) throw Error('Portable setup only')
+  // Native file dialogs have no AbortSignal. Only detach the picker, never a running job or file cleanup.
+  async function choose(kind, active) {
+    active.throwIfAborted()
+    const { promise, reject } = Promise.withResolvers()
+    const abort = () => reject(active.reason)
+    active.addEventListener('abort', abort, { once: true })
+    try {
+      return await Promise.race([openDialog(kind), promise])
+    } finally {
+      active.removeEventListener('abort', abort)
+    }
+  }
   const make = createVoiceMaker(choose, fetchModel, progress)
   const files = {
     model: '../../data/assets/tts/cosy/CosyVoice3-2512_F16.gguf',
     voice: '../../data/assets/tts/cosy/reference.gguf',
   }
+  let created
   let cudaBin
   let outputs = []
   let ready = false
@@ -65,8 +78,8 @@ export function createVoiceSetup(choose, signal, { makerOnly = false, fetchModel
     checks.worker = await checkFile('worker', worker, 'ttsExecutable', '将 Cosy 包解压到和主包相同的位置。')
     const cuda = await locateCuda(cudaBin)
     checks.cuda = cuda.check
-    // Report a failed selection once, then let the next scan rediscover CUDA.
-    cudaBin = checks.cuda.state === 'found' ? cuda.directory : undefined
+    // Only retain a successful manual selection. Child processes rediscover environment and system paths.
+    if (checks.cuda.state !== 'found' || cuda.directory !== cudaBin || cuda.override) cudaBin = undefined
     for (const id of ['model', 'voice']) {
       const row = await checkFile(id, files[id], id, '请选择文件。')
       checks[id] = { ...row, name: row.state === 'found' ? basename(files[id]) : '' }
@@ -83,7 +96,11 @@ export function createVoiceSetup(choose, signal, { makerOnly = false, fetchModel
     if (resolve(files.model) === resolve(files.voice))
       checks.voice = { state: 'attention', detail: '音色和主模型不能是同一个文件。请选择提取好的 GGUF 音色。' }
     ready = Object.values(checks).every(item => item.state === 'found')
-    return { checks, outputs }
+    return { checks, outputs, created: checks.voice.state === 'found' ? selectedVoice() : undefined }
+  }
+
+  function selectedVoice() {
+    if (created && (makerOnly || relative(join(portableDataDir, 'voices', created), files.voice) === '')) return created
   }
 
   async function withDraft(config, action) {
@@ -106,10 +123,14 @@ export function createVoiceSetup(choose, signal, { makerOnly = false, fetchModel
       return { error: '配置已存在或目录不可用。向导不会覆盖已有配置。' }
     if (['maker', 'wav', 'downloadTools', 'importTools', 'extract'].includes(action)) {
       verified = played = undefined
+      if (makerOnly && action === 'maker') created = undefined
       const result = await make(action, value, childOptions(active, 120000))
-      if (result.created && !makerOnly) {
-        files.voice = join('../../data/voices', result.created)
-        return { ...result, ...await scan(active) }
+      if (result.created) {
+        created = result.created
+        if (!makerOnly) {
+          files.voice = join('../../data/voices', created)
+          return scan(active)
+        }
       }
       return result
     }
@@ -150,14 +171,14 @@ export function createVoiceSetup(choose, signal, { makerOnly = false, fetchModel
       return { verified: output.name }
     }
     if (action === 'model' || action === 'voice' || action === 'cuda') {
-      const selection = await choose(action)
+      const selection = await choose(action, active)
       if (selection) {
         if (action === 'cuda') {
           const nested = join(selection, 'bin')
           cudaBin = await probe(nested, true) === 'found' ? nested : selection
         } else {
           const local = relative(portableDataDir, selection)
-          files[action] = isAbsolute(local) || local.startsWith('..') ? selection : join('../../data', local)
+          files[action] = isAbsolute(local) || local === '..' || local.startsWith('..' + sep) ? selection : join('../../data', local)
         }
       }
     } else if (action !== 'scan') throw Error('Unknown setup action')
@@ -166,6 +187,7 @@ export function createVoiceSetup(choose, signal, { makerOnly = false, fetchModel
 
   return {
     get busy() { return !!job },
+    get created() { return selectedVoice() },
     async drain() {
       // request() owns error reporting. Closing only waits for its finally blocks.
       if (pending) await Promise.allSettled([pending])
@@ -182,10 +204,11 @@ export function createVoiceSetup(choose, signal, { makerOnly = false, fetchModel
         pending = run(action, value, AbortSignal.any([signal, job.signal]))
         return await pending
       } catch (error) {
+        if (error.name === 'AbortError') return { error: '操作已停止。' }
         console.warn('setup.' + action, error.code ?? error.name)
         if (error.code === 'LOCAL_PATH') return { error: '请选择可读的本地文件或文件夹，网络路径、目录联接和符号链接无法使用。' }
         if (error.code === 'EEXIST') return { error: '目标文件已经存在，未覆盖。' }
-        if (error.name === 'AbortError') return { error: '操作已停止。' }
+        if (error.code === 'MODEL_PATH') return { error: '请检查 data/frontend-onnx，移走与模型同名的目录或链接，并确认有读写权限。' }
         if (action === 'downloadTools') return { error: '下载或校验失败，请重试，或从模型页下载后选择本地目录。' }
         if (action === 'importTools') return { error: '请确认目录包含指定的两份 INT8 文件，且文件完整。' }
         if (action === 'extract' && error.name === 'TimeoutError')

@@ -1,18 +1,18 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, rmdir, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, parse, resolve } from 'node:path'
 import test from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { buildManagedKernelArgs, desktopAppArgs, parseDesktopArgs } from '../desktop/cli.mjs'
-import { checkSetup } from '../desktop/setupCheck.mjs'
+import { checkSetup, probe } from '../desktop/setupCheck.mjs'
 import { runVoiceProcess } from '../desktop/voiceProcess.mjs'
 import { voiceTranscript } from '../contracts/rehearsal.mjs'
 import { loadConfig } from '../server/config'
 import { fixtureDir } from './fixtures/workspace'
-import { parseLaunchArgs, parseSpeakArgs, readConfigSource } from '../server/config-source.mjs'
+import { localPathParts, parseLaunchArgs, parseSpeakArgs, readConfigSource } from '../server/config-source.mjs'
 
 test('only an omitted --config tolerates a missing config.local.json in desktop and kernel', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'vtuber-cli-config-'))
@@ -41,6 +41,21 @@ test('only an omitted --config tolerates a missing config.local.json in desktop 
   } finally {
     process.chdir(original)
   }
+})
+
+test('local path checks walk prefixes on demand and stop at a missing parent', async t => {
+  const dir = await fixtureDir(t)
+  const root = parse(dir).root
+  const parts = localPathParts(join(root, 'first', 'ignored', '..', 'second') + '/a'.repeat(2048))
+  assert.ok(parts)
+  assert.equal(parts.next().value, join(root, 'first'))
+  assert.equal(parts.next().value, join(root, 'first', 'second'))
+  assert.deepEqual([...localPathParts(root)!], [root])
+  assert.equal(await probe(join(dir, 'missing') + '/a'.repeat(2048), true), 'missing')
+  assert.equal(await probe(dir, true), 'found')
+  assert.equal(await probe(dir), 'attention')
+  for (const invalid of ['  ', '//host/share', 'file:stream', 'bad\0path'])
+    assert.equal(localPathParts(invalid), undefined)
 })
 
 test('offline setup reports missing or invalid explicit config without checking defaults or leaking values', async t => {
@@ -72,6 +87,154 @@ test('voice creation counts normalized Unicode characters and rejects control ta
   assert.equal(voiceTranscript(line + '啊'), '')
   assert.equal(voiceTranscript('一\n 二'), '一 二')
   assert.equal(voiceTranscript('<|instruct|>'), '')
+})
+
+function wave(format: number, seconds = 3, extensible = false) {
+  const frame = format === 3 ? 4 : 2
+  const size = seconds * 8000 * frame
+  const data = extensible ? 60 : 36
+  const wav = Buffer.alloc(data + 8 + size)
+  wav.write('RIFF')
+  wav.writeUInt32LE(wav.length - 8, 4)
+  wav.write('WAVEfmt ', 8)
+  wav.writeUInt32LE(data - 20, 16)
+  wav.writeUInt16LE(extensible ? 0xfffe : format, 20)
+  wav.writeUInt16LE(1, 22)
+  wav.writeUInt32LE(8000, 24)
+  wav.writeUInt32LE(8000 * frame, 28)
+  wav.writeUInt16LE(frame, 32)
+  wav.writeUInt16LE(frame * 8, 34)
+  if (extensible) {
+    wav.writeUInt16LE(22, 36)
+    wav.writeUInt16LE(frame * 8, 38)
+    wav.writeUInt32LE(format, 44)
+    wav.write('00001000800000aa00389b71', 48, 'hex')
+  }
+  wav.write('data', data)
+  wav.writeUInt32LE(size, data + 4)
+  return wav
+}
+
+test('portable voice wizard without hardware or downloads', async t => {
+  const root = await fixtureDir(t)
+  const app = join(root, 'resources/app')
+  const data = join(root, 'data')
+  const bin = join(app, 'build/cosy-native/bin')
+  for (const dir of [data, bin, ...['desktop', 'server', 'contracts'].map(name => join(app, name))])
+    await mkdir(dir, { recursive: true })
+  // Exercise the real portable path guard, without granting setup access in a source checkout.
+  for (const name of ['desktop/voiceSetup', 'desktop/voiceExtract', 'desktop/voiceProcess', 'desktop/setupCheck',
+    'server/config-source', 'server/gguf', 'contracts/modelAssets', 'contracts/emotions-core', 'contracts/rehearsal'])
+    await copyFile(name + '.mjs', join(app, name + '.mjs'))
+  for (const name of ['cuetori-extract.exe', 'onnxruntime.dll']) await writeFile(join(bin, name), '')
+  const cwd = process.cwd(), exe = process.execPath, env = process.env, electron = process.versions.electron
+  try {
+    process.chdir(app)
+    process.env = { ...env, LIVE2D_CUDA_BIN: '  ', CUDA_PATH_V12_8: '', CUDA_PATH: '', ProgramFiles: '' }
+    process.versions.electron = 'test'
+    process.execPath = join(root, 'CueTori.exe')
+    const { createVoiceSetup } = await import(pathToFileURL(join(app, 'desktop/voiceSetup.mjs')).href)
+    process.execPath = exe
+    const { cudaDirectories, findCudaDirectory } = await import(pathToFileURL(join(app, 'server/config-source.mjs')).href)
+    assert.deepEqual(cudaDirectories('  '), ['dependencies/cuda-12.8/bin'])
+    process.env.LIVE2D_CUDA_BIN = ' env-dir '
+    assert.deepEqual(cudaDirectories(' selected '), ['env-dir', 'selected', 'dependencies/cuda-12.8/bin'])
+    delete process.env.LIVE2D_CUDA_BIN
+    const wav = join(data, '录音.wav')
+    const wrong = join(data, 'wrong')
+    let transfers = 0
+    const setup = createVoiceSetup((kind: string) => kind === 'cuda' ? wrong : wav, new AbortController().signal, {
+      fetchModel: () => {
+        transfers++
+        return { ok: true, body: [Buffer.alloc(8654637)] }
+      },
+      progress() {},
+    })
+
+    await t.test('accepts PCM, float and extensible WAV, rejects bad lengths and invalid subformats', async () => {
+      for (const valid of [wave(1), wave(3, 30), wave(1, 3, true), wave(3, 3, true), Buffer.concat([wave(1), Buffer.alloc(8)])]) {
+        await writeFile(wav, valid)
+        assert.equal((await setup.request('wav')).wav.name, '录音.wav')
+      }
+      await setup.request('maker')
+      assert.match((await setup.request('extract', '测试')).error, /WAV/)
+      const badGuid = wave(1, 3, true)
+      badGuid[59] = 0
+      const badChunk = wave(1)
+      badChunk.writeUInt32LE(badChunk.length, 40)
+      for (const bad of [wave(1, 2), wave(1, 31), wave(1).subarray(0, -1), badGuid, badChunk]) {
+        await writeFile(wav, bad)
+        assert.match((await setup.request('wav')).error, /重新导出/)
+      }
+    })
+
+    await t.test('checks both targets before fetching and cleans up a wrong digest', async () => {
+      const dir = join(data, 'frontend-onnx')
+      const blocked = join(dir, 'speech_tokenizer_v3.int8.onnx')
+      await mkdir(blocked, { recursive: true })
+      assert.match((await setup.request('downloadTools')).error, /同名/)
+      assert.equal(transfers, 0)
+      await rmdir(blocked)
+      assert.match((await setup.request('downloadTools')).error, /校验失败/)
+      assert.equal(transfers, 1)
+      assert.deepEqual(await readdir(dir), [])
+    })
+
+    await t.test('recovers from a bad manual CUDA choice on the next scan', async () => {
+      const bundled = join(app, 'dependencies/cuda-12.8/bin')
+      await mkdir(wrong)
+      await mkdir(bundled, { recursive: true })
+      for (const name of ['cudart64_12', 'cublas64_12', 'cublasLt64_12']) await writeFile(join(bundled, name + '.dll'), '')
+      assert.equal((await setup.request('cuda')).checks.cuda.state, 'missing')
+      assert.equal((await setup.request('scan')).checks.cuda.state, 'found')
+    })
+
+    await t.test('portable CUDA lookup rejects a parent junction before following it', async t => {
+      const target = join(root, 'system')
+      await mkdir(join(target, 'bin'), { recursive: true })
+      try {
+        await symlink(target, join(root, 'alias'), 'junction')
+      } catch (error) {
+        if (process.platform !== 'win32' || (error as NodeJS.ErrnoException).code !== 'EPERM') throw error
+        return t.skip('Windows denied fixture junction creation')
+      }
+      process.env.LIVE2D_CUDA_BIN = '  ' + join(root, 'alias/bin') + ' '
+      assert.equal(findCudaDirectory(undefined, true).blocked, true)
+      assert.equal(findCudaDirectory(undefined, false).directory, join(root, 'alias/bin'))
+      const check = (await setup.request('scan')).checks.cuda
+      assert.equal(check.state, 'attention')
+      assert.match(check.detail, /LIVE2D_CUDA_BIN/)
+      delete process.env.LIVE2D_CUDA_BIN
+    })
+
+    await t.test('shutdown detaches an unanswered picker and ignores late fulfillment', { timeout: 3000 }, async () => {
+      const closing = new AbortController()
+      let opened!: () => void, finish!: (path: string) => void
+      const pending = new Promise<string>(resolve => { finish = resolve })
+      const start = new Promise<void>(resolve => { opened = resolve })
+      const session = createVoiceSetup(() => { opened(); return pending }, closing.signal)
+      const result = session.request('model')
+      await start
+      closing.abort()
+      await session.drain()
+      assert.equal((await result).error, '操作已停止。')
+      finish('ignored')
+      assert.equal(session.busy, false)
+    })
+
+    await t.test('a config created mid-session is preserved', async () => {
+      const file = join(data, 'config.local.json')
+      await writeFile(file, '{"port":17777}')
+      assert.match((await setup.request('save')).error, /不会覆盖/)
+      assert.equal(await readFile(file, 'utf8'), '{"port":17777}')
+    })
+  } finally {
+    process.chdir(cwd)
+    process.execPath = exe
+    if (electron === undefined) delete process.versions.electron
+    else process.versions.electron = electron
+    process.env = env
+  }
 })
 
 test('voice job waits for exit and gives a failed process precedence over a broken input pipe', async () => {
