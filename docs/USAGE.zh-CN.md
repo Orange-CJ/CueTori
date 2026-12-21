@@ -50,7 +50,7 @@ Windows 下省略 `python` 时使用项目根目录的 `.venv/Scripts/python.exe
 2. 从 [Live2D 官网](https://www.live2d.com/zh-CHS/sdk/download/web/)阅读条款并下载 Cubism SDK for Web。拖入原始 ZIP 或点击选择，确认来源后程序仅提取 Core。ZIP 上限 128 MiB，Core 上限 8 MiB。脚本会在舞台页面执行，浏览器版舞台与操作员控制台可能共用同一页面。文件结构、API 特征和 CRC 检查无法证明来源。勿导入第三方 ZIP。
 3. 组件写入项目的 `dependencies/live2d/`，不进入源码包。重启程序并刷新已打开的 OBS 浏览器源。便携版请参照[便携版说明](PORTABLE.zh-CN.md#可选的-live2d-舞台)。
 
-另行准备一份有权使用的角色目录，根目录应有且仅有一个 `.model3.json`。部署脚本将模型复制到 `web/public`，移除副本里的 Idle 动作组，并将 `modelUrl` 合并到本机配置。可用 `--license <路径>` 一并复制 Core 许可文件。
+另行准备一份有权使用的角色目录，根目录应有且仅有一个 `.model3.json`。模型目录只提供 JSON、MOC3、PNG、JPEG 和 WebP 资源。部署脚本跳过随附的网页和脚本，将模型复制到 `web/public`，移除副本里的 Idle 动作组，并将 `modelUrl` 合并到本机配置。可用 `--license <路径>` 一并复制 Core 许可文件。
 
 ```powershell
 node tools/prepare-assets.mjs --model-dir "D:/Characters/Example"

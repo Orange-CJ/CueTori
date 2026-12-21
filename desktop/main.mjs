@@ -416,7 +416,13 @@ if (owner) app.whenReady().then(async () => {
     port,
     getSessionToken: () => operatorSessionToken,
   }))
-  for (const window of [stage, control, subtitle]) {
+  const demoQuery = demo ? '&demo=1' : ''
+  const pages = [
+    [stage, `${origin}/?mode=obs&desktop=1${demoQuery}`],
+    [control, `${origin}/operator?mode=operator&desktop=1${demoQuery}`],
+    [subtitle, `${origin}/subtitle?mode=subtitle&desktop=1`],
+  ]
+  for (const [window, page] of pages) {
     window.on('page-title-updated', event => event.preventDefault())
     window.webContents.setWindowOpenHandler(
       window === control
@@ -427,12 +433,12 @@ if (owner) app.whenReady().then(async () => {
           }
         : () => ({ action: 'deny' })
     )
-    const restrictOrigin = event => {
-      if (URL.parse(event.url)?.origin !== origin) event.preventDefault()
+    const restrictPage = event => {
+      if (event.url !== page) event.preventDefault()
     }
-    window.webContents.on('will-navigate', restrictOrigin)
-    window.webContents.on('will-frame-navigate', restrictOrigin)
-    window.webContents.on('will-redirect', restrictOrigin)
+    window.webContents.on('will-navigate', restrictPage)
+    window.webContents.on('will-frame-navigate', restrictPage)
+    window.webContents.on('will-redirect', restrictPage)
   }
   control.on('close', event => {
     if (shuttingDown) return
@@ -541,14 +547,9 @@ if (owner) app.whenReady().then(async () => {
     const item = appMenu.getMenuItemById('toggle-subtitle')
     if (item) item.checked = false
   })
-  const demoQuery = demo ? '&demo=1' : ''
   // Closing the stage can reject loadURL before Electron emits 'closed'.
   stage.once('close', onStageClose)
-  await Promise.all([
-    stage.loadURL(`${origin}/?mode=obs&desktop=1${demoQuery}`),
-    control.loadURL(`${origin}/operator?mode=operator&desktop=1${demoQuery}`),
-    subtitle.loadURL(`${origin}/subtitle?mode=subtitle&desktop=1`),
-  ])
+  await Promise.all(pages.map(([window, page]) => window.loadURL(page)))
   if (shuttingDown) return
   stage.off('close', onStageClose)
   if (!control.isDestroyed() && !control.isVisible()) control.show()

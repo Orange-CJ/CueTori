@@ -58,6 +58,14 @@ test('static service keeps model ETag and rejects traversal and linked files out
   assert.equal((await fetch(origin + '/alias%2f..%2f' + path.slice(1) + '/model.json', {
     headers: { 'If-None-Match': response.headers.get('etag')! },
   })).status, 304)
+  assert.equal(response.headers.get('x-content-type-options'), 'nosniff')
+  for (const name of ['notes.html', 'script.JS', 'art.svg', 'style.css', 'unknown.bin']) {
+    await writeFile(join(directory, name), 'fixture')
+    const blocked = await fetch(origin + path + '/' + name, { headers: { 'If-None-Match': '*' } })
+    assert.equal(blocked.status, 404, name)
+  }
+  await writeFile(join(root, 'web/dist/index.html'), 'app')
+  assert.equal(await (await fetch(origin + '/operator')).text(), 'app')
   assert.equal((await fetch(origin + path + '/model.json/child')).status, 404)
   assert.equal((await fetch(origin + path + '/linked/outside.json')).status, 404)
   if (canonicalPath !== null) assert.equal(simulatedResolutions, 1)
@@ -95,6 +103,7 @@ test('development serves the same complete model directory it validates, preferr
       Version: 3, FileReferences: { Moc: 'a.moc3', Textures: ['textures/a.png'] },
     }))
     await writeFile(join(dir, 'a.moc3'), tree)
+    await writeFile(join(dir, 'unused.html'), 'fixture')
     await writeFile(join(dir, 'textures/a.png'), tree)
   }
   await write('dist', 'old')
@@ -106,6 +115,7 @@ test('development serves the same complete model directory it validates, preferr
     assert.equal(response.status, 200)
     assert.ok(response.headers.get('etag'))
     assert.equal(await (await get('/models/' + id + '/a.moc3')).text(), tree)
+    assert.equal((await get('/models/' + id + '/unused.html')).status, 404)
   }
   assert.equal((await validateModelAssets('/models/new/a.model3.json')).ok, false)
   await writeFile(join(root, 'web/public/private.txt'), 'private')

@@ -3,7 +3,7 @@ import { dirname, posix, relative, resolve, sep } from 'node:path'
 import { parseEmotionConfig } from '../contracts/index'
 import {
   BIRD_MODEL, decodeStageModelPath, isPngModel, MAX_MODEL_JSON_BYTES, MAX_PNG_PIXELS,
-  parseModelReferences, parsePngModel, readPngSize,
+  modelAssetMime, parseModelReferences, parsePngModel, readPngSize,
 } from '../contracts/modelAssets.mjs'
 import { portableDataDir } from './config-source.mjs'
 
@@ -93,6 +93,7 @@ export async function validateModelAssets(
     const file = await resolveModelFile(posix.normalize(pathname), roots)
     if (!file) return { ok: false, reason: '模型路径越界' }
     const modelActual = file.actual
+    if (!modelAssetMime(modelActual)) return { ok: false, reason: '不支持的模型清单文件类型' }
     const png = isPngModel(pathname)
     if (png && relative(resolve(file.root, '.' + pathname), modelActual) !== '')
       return { ok: false, reason: 'PNGTuber 清单路径不能是链接' }
@@ -124,6 +125,7 @@ export async function validateModelAssets(
         if (!actualAsset.startsWith(modelDir + sep)) {
           return { ok: false, reason: '模型资产符号链接越界' }
         }
+        if (!modelAssetMime(actualAsset)) return { ok: false, reason: '不支持的模型资产类型：' + asset }
         const info = await stat(actualAsset)
         if (!info.isFile()) {
           return { ok: false, reason: `缺少模型资产：${String(asset)}` }
@@ -153,7 +155,7 @@ export async function validateModelAssets(
           return { ok: false, reason: '模型 EmotionMap 符号链接越界' }
         }
         const emotionInfo = await stat(actualEmotion)
-        if (!emotionInfo.isFile() || emotionInfo.size > 65536) {
+        if (!modelAssetMime(actualEmotion) || !emotionInfo.isFile() || emotionInfo.size > 65536) {
           return { ok: false, reason: '模型 EmotionMap 文件无效或过大' }
         }
         parseEmotionConfig(JSON.parse(await readFile(actualEmotion, 'utf8')))
@@ -171,7 +173,7 @@ export async function validateModelAssets(
           return { ok: false, reason: '模型 emotions.json 符号链接越界' }
         }
         const emotionInfo = await stat(actualEmotion)
-        if (!emotionInfo.isFile() || emotionInfo.size > 65536) {
+        if (!modelAssetMime(actualEmotion) || !emotionInfo.isFile() || emotionInfo.size > 65536) {
           return { ok: false, reason: '模型 emotions.json 文件无效或过大' }
         }
         parseEmotionConfig(JSON.parse(await readFile(actualEmotion, 'utf8')))

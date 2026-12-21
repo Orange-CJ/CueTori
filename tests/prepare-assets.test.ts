@@ -132,6 +132,8 @@ test('model-only import does not execute, overwrite or copy an installed Core', 
   const core = join(installed, 'live2dcubismcore.min.js')
   const script = 'throw new Error("never run this in Node")'
   await writeFile(core, script)
+  await writeFile(join(source, 'notes.html'), 'fixture')
+  await writeFile(join(source, 'script.js'), 'fixture')
   await writeFile(join(source, 'avatar.model3.json'), JSON.stringify({
     Version: 3, FileReferences: { Moc: 'avatar.moc3', Textures: ['tex.png'] },
   }))
@@ -139,6 +141,8 @@ test('model-only import does not execute, overwrite or copy an installed Core', 
   await writeFile(join(source, 'tex.png'), 'texture')
   const result = await runPrepareAssets(['--model-dir', source], { rootDir })
   assert.equal(result.model, '/models/avatar/avatar.model3.json')
+  const deployed = join(rootDir, 'web/public/models/avatar')
+  assert.deepEqual((await readdir(deployed)).sort(), ['avatar.moc3', 'avatar.model3.json', 'tex.png'])
   assert.equal(result.coreSha256, null)
   assert.equal(await readFile(core, 'utf8'), script)
   await assert.rejects(stat(join(rootDir, 'web/public/live2dcubismcore.min.js')), { code: 'ENOENT' })
