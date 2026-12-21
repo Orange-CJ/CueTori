@@ -43,6 +43,11 @@ bool stopping = false;
 bool stopping_model = false;
 
 #ifdef _WIN32
+std::string utf8(const std::filesystem::path& path) {
+    const auto bytes = path.u8string();
+    return std::string(bytes.begin(), bytes.end());
+}
+
 // A PATH launch and the loaded DLL can resolve to different directories.
 json module_path(const wchar_t* name) {
     const auto module = GetModuleHandleW(name);
@@ -53,8 +58,7 @@ json module_path(const wchar_t* name) {
         return nullptr;
     }
     path.resize(size);
-    const auto utf8 = std::filesystem::path(path).u8string();
-    return std::string(utf8.begin(), utf8.end());
+    return utf8(path);
 }
 #endif
 
@@ -223,14 +227,22 @@ static void warm_stream_kernels(ggml_backend_t backend) {
         throw std::runtime_error("CUDA warmup failed");
 }
 
+#ifdef _WIN32
+int wmain(int argc, wchar_t** argv) {
+    // Cosy reads UTF-8 paths. Narrow CRT argv would already have lost Unicode.
+    const auto arg = [argv](int i) { return utf8(argv[i]); };
+#else
 int main(int argc, char** argv) {
+    const auto arg = [argv](int i) { return std::string(argv[i]); };
+#endif
+    int exit_code = 1;
     cosyvoice_context_t model = nullptr;
     cosyvoice_tts_context_t tts = nullptr;
     PromptCache prompt_cache;
     try {
         if (argc < 3) throw std::invalid_argument("model and prompt required");
-        const std::string model_path = argv[1];
-        const std::string default_prompt = argv[2];
+        const std::string model_path = arg(1);
+        const std::string default_prompt = arg(2);
         std::string backend_name = "CUDA0";
         int diffusion_steps = 10;
         int threads = 4;
@@ -252,9 +264,10 @@ int main(int argc, char** argv) {
         };
 
         for (int i = 3; i < argc; i += 2) {
-            const std::string flag = argv[i];
+            const std::string flag = arg(i);
             if (i + 1 >= argc) throw std::invalid_argument("missing value for flag: " + flag);
-            const char* value = argv[i + 1];
+            const auto option = arg(i + 1);
+            const char* value = option.c_str();
             if (flag == "--backend") {
                 if (!value || *value == '\0' || std::strlen(value) > 32) {
                     throw std::invalid_argument("invalid --backend");
@@ -301,12 +314,17 @@ int main(int argc, char** argv) {
         params.dit_allow_kv_cache_fallback = false;
         params.dit_kv_cache_length = 4096;
         params.diffusion_steps = diffusion_steps; params.strict_seed_mode = true; params.seed = 20261113;
+        // Startup exit codes consumed by the one-shot speech command.
+        exit_code = 10;
         model = cosyvoice_load_from_file_ext(model_path.c_str(), &params, backend, static_cast<uint32_t>(threads));
         if (!model) throw std::runtime_error("model load failed");
         const auto load_ms = phase_ms();
         cosyvoice_set_chunk_tokens(model, static_cast<uint32_t>(chunk_tokens));
         std::string active_prompt = default_prompt;
-        tts = cosyvoice_tts_context_new(model, prompt_cache.get_or_load(model, default_prompt));
+        exit_code = 11;
+        auto prompt = prompt_cache.get_or_load(model, default_prompt);
+        exit_code = 1;
+        tts = cosyvoice_tts_context_new(model, prompt);
         if (!tts) throw std::runtime_error("TTS init failed");
         cosyvoice_tts_context_set_flags(tts, COSYVOICE_TTS_FLAG_TEXT_NORMALIZATION | COSYVOICE_TTS_FLAG_FADE_IN);
         const auto prompt_ms = phase_ms();
@@ -493,6 +511,6 @@ int main(int argc, char** argv) {
         prompt_cache.clear();
         if (tts) cosyvoice_tts_context_free(tts);
         if (model) cosyvoice_free(model);
-        return 1;
+        return exit_code;
     }
 }

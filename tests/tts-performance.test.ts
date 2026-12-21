@@ -326,7 +326,8 @@ test('P3-2: Hardware inference config validates safely, CosyEngine forwards CLI 
     const workerEnv = { ...process.env, PATH: ttsWorkerPath(makeDummyConfig(), dirname(nativeExe)) }
     for (const [badArgs, expectedErr] of [
       [['m.gguf', 'p.gguf', '--diffusion-steps', '0'], /--diffusion-steps out of range/u],
-      [['m.gguf', 'p.gguf', '--unknown-flag', '1'], /unknown flag/u],
+      // Exercise the same argv conversion as model and prompt paths, without loading a GPU.
+      [['m.gguf', 'p.gguf', '--中文 𠮷', '1'], /unknown flag: --中文 𠮷/u],
     ] as const) {
       const res = await new Promise<{ code: number | null; stderr: string }>((resolveRun, rejectRun) => {
         const child = spawn(nativeExe, badArgs, {
