@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto'
-import { constants } from 'node:fs'
-import { copyFile, open } from 'node:fs/promises'
+import { constants, renameSync } from 'node:fs'
+import { copyFile, mkdir, open, rmdir } from 'node:fs/promises'
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { removeDraft, runVoiceProcess, voiceCommand } from './voiceProcess.mjs'
 import { BIRD_MODEL } from '../contracts/modelAssets.mjs'
-import { defaultConfigPath, portableDataDir } from '../server/config-source.mjs'
-import { locateCuda, checkFile, probe } from './setupCheck.mjs'
+import { defaultConfigPath, modelImportLock, portableDataDir } from '../server/config-source.mjs'
+import { locateCuda, checkFile, probe, voiceSetupBase } from './setupCheck.mjs'
 import { createVoiceMaker } from './voiceExtract.mjs'
 
 const python = '.venv/Scripts/python.exe'
@@ -56,6 +56,9 @@ export function createVoiceSetup(openDialog, signal, { makerOnly = false, fetchM
       active.removeEventListener('abort', abort)
     }
   }
+  const base = makerOnly ? undefined : voiceSetupBase()
+  const unchanged = () => base && voiceSetupBase()?.source === base.source
+  const protectedConfig = { error: '配置已存在、已更改或目录不可用。向导不会覆盖已有配置。' }
   const make = createVoiceMaker(choose, fetchModel, progress)
   const files = {
     model: '../../data/assets/tts/cosy/CosyVoice3-2512_F16.gguf',
@@ -119,8 +122,8 @@ export function createVoiceSetup(openDialog, signal, { makerOnly = false, fetchM
   }
 
   async function run(action, value, active) {
-    if (saved || (!makerOnly && await probe(defaultConfigPath) !== 'missing') || await probe(portableDataDir, true) !== 'found')
-      return { error: '配置已存在或目录不可用。向导不会覆盖已有配置。' }
+    if (saved || (!makerOnly && !unchanged()) || await probe(portableDataDir, true) !== 'found')
+      return protectedConfig
     if (['maker', 'wav', 'downloadTools', 'importTools', 'extract'].includes(action)) {
       verified = played = undefined
       if (makerOnly && action === 'maker') created = undefined
@@ -137,9 +140,27 @@ export function createVoiceSetup(openDialog, signal, { makerOnly = false, fetchM
     if (makerOnly) throw Error('Voice creation only')
     if (action === 'save') {
       if (!played) return { error: '请先完成一次试听。' }
-      await withDraft(played, file => copyFile(file, defaultConfigPath, constants.COPYFILE_EXCL))
-      saved = true
-      return { saved }
+      // Doctor and preview use the built-in bird so installing Live2D is never a voice prerequisite.
+      const config = { ...played, modelUrl: base.modelUrl ?? played.modelUrl }
+      return withDraft(config, async file => {
+        const lock = join(portableDataDir, modelImportLock)
+        try {
+          await mkdir(lock, { mode: 0o700 })
+        } catch (error) {
+          if (error.code === 'EEXIST') return { error: '模型导入或保存正在进行，请稍后重试。如模型已更新，请重启向导。' }
+          throw error
+        }
+        try {
+          active.throwIfAborted()
+          if (!unchanged()) return protectedConfig
+          if (base.source === null) await copyFile(file, defaultConfigPath, constants.COPYFILE_EXCL)
+          else renameSync(file, defaultConfigPath)
+          saved = true
+          return { saved }
+        } finally {
+          await removeDraft(lock, rmdir)
+        }
+      })
     }
     if (action === 'preview') {
       if (!verified) return { error: '请先检查文件和声卡。' }

@@ -12,6 +12,7 @@ import { runVoiceProcess } from '../desktop/voiceProcess.mjs'
 import { voiceTranscript } from '../contracts/rehearsal.mjs'
 import { loadConfig } from '../server/config'
 import { fixtureDir } from './fixtures/workspace'
+import { runPrepareAssets } from '../tools/prepare-assets.mjs'
 import { localPathParts, parseLaunchArgs, parseSpeakArgs, readConfigSource } from '../server/config-source.mjs'
 
 test('only an omitted --config tolerates a missing config.local.json in desktop and kernel', async t => {
@@ -127,6 +128,19 @@ test('portable voice wizard without hardware or downloads', async t => {
     'server/config-source', 'server/gguf', 'contracts/modelAssets', 'contracts/emotions-core', 'contracts/rehearsal'])
     await copyFile(name + '.mjs', join(app, name + '.mjs'))
   for (const name of ['cuetori-extract.exe', 'onnxruntime.dll']) await writeFile(join(bin, name), '')
+  // Keep filesystem checks and draft cleanup real. Stub only speech, device and doctor processes.
+  await writeFile(join(app, 'desktop/voiceProcess.mjs'), `
+    import { readFile } from 'node:fs/promises'
+    export { removeDraft } from '${pathToFileURL(resolve('desktop/voiceProcess.mjs')).href}'
+    export const runVoiceProcess = async () => '[]'
+    export async function voiceCommand(args) {
+      const config = JSON.parse(await readFile(args[args.indexOf('--config') + 1], 'utf8'))
+      if (config.modelUrl !== 'builtin:cuetori') throw Error('preview must not require Live2D')
+      return args.includes('doctor')
+        ? { case: 'doctor', status: 'PASS', observed: { device: { name: 'test' } } }
+        : { case: 'tts-speak', status: 'COMPLETED' }
+    }
+  `)
   const cwd = process.cwd(), exe = process.execPath, env = process.env, electron = process.versions.electron
   try {
     process.chdir(app)
@@ -220,6 +234,66 @@ test('portable voice wizard without hardware or downloads', async t => {
       assert.equal((await result).error, '操作已停止。')
       finish('ignored')
       assert.equal(session.busy, false)
+    })
+
+    await t.test('model import before or after setup preserves both choices and rejects concurrent edits', async () => {
+      const source = join(root, 'avatar'), file = join(data, 'config.local.json')
+      const lock = join(data, '.prepare-assets-lock')
+      const { voiceSetupBase } = await import(pathToFileURL(join(app, 'desktop/setupCheck.mjs')).href)
+      const make = () => createVoiceSetup(() => {}, new AbortController().signal)
+      const modelUrl = '/models/avatar/a.model3.json'
+      await mkdir(source)
+      await writeFile(join(source, 'a.model3.json'), JSON.stringify({
+        Version: 3, FileReferences: { Moc: 'a.moc3', Textures: ['a.png'] },
+      }))
+      await writeFile(join(source, 'a.moc3'), 'model')
+      await writeFile(join(source, 'a.png'), 'texture')
+      const importModel = () => runPrepareAssets(['--model-dir', source], { rootDir: data })
+      await importModel()
+      const original = await readFile(file, 'utf8')
+      assert.equal(voiceSetupBase().modelUrl, modelUrl)
+      assert.match((await setup.request('scan')).error, /不会覆盖/)
+      for (const bad of ['{', '{}', '{"modelUrl":"/bad"}', JSON.stringify({ modelUrl, port: 17888 })]) {
+        await writeFile(file, bad)
+        assert.equal(voiceSetupBase(), undefined)
+        assert.match((await make().request('scan')).error, /不会覆盖/)
+      }
+      await writeFile(file, original)
+      await mkdir('.venv/Scripts', { recursive: true })
+      await writeFile('.venv/Scripts/python.exe', '')
+      for (const name of ['cosy-worker.exe', 'cosyvoice.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll', 'ggml-cuda.dll'])
+        await writeFile(join(bin, name), '')
+      const assets = join(data, 'assets/tts/cosy')
+      await mkdir(assets, { recursive: true })
+      const header = Buffer.alloc(160)
+      header.write('GGUF')
+      header.writeUInt32LE(3, 4)
+      header.writeBigUInt64LE(4n, 8)
+      header.writeBigUInt64LE(1n, 16)
+      for (const name of ['CosyVoice3-2512_F16.gguf', 'reference.gguf']) await writeFile(join(assets, name), header)
+      for (const first of ['model', 'voice']) {
+        const wizard = make()
+        await wizard.request('scan')
+        assert.equal((await wizard.request('verify', null)).verified, 'test')
+        assert.equal((await wizard.request('preview')).played, true)
+        if (first === 'model') {
+          await mkdir(lock)
+          assert.match((await wizard.request('save')).error, /模型导入/)
+          await rmdir(lock)
+          const changed = JSON.stringify({ modelUrl: '/models/other/b.model3.json' })
+          await writeFile(file, changed)
+          assert.match((await wizard.request('save')).error, /不会覆盖/)
+          assert.equal(await readFile(file, 'utf8'), changed)
+          await writeFile(file, original)
+        }
+        assert.equal((await wizard.request('save')).saved, true)
+        if (first === 'voice') await importModel()
+        const saved = JSON.parse(await readFile(file, 'utf8'))
+        assert.equal(saved.modelUrl, modelUrl)
+        assert.match(saved.cosyPrompt, /reference\.gguf$/)
+        assert.equal(voiceSetupBase(), undefined)
+        await rm(file)
+      }
     })
 
     await t.test('a config created mid-session is preserved', async () => {

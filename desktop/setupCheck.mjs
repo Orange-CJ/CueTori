@@ -1,8 +1,33 @@
 // @ts-check
+import { lstatSync, readFileSync } from 'node:fs'
 import { lstat, open } from 'node:fs/promises'
+import { decodeModelPath } from '../contracts/modelAssets.mjs'
 import { hasGgufHeader } from '../server/gguf.mjs'
 import { dirname, join } from 'node:path'
-import { defaultConfigPath, findCudaDirectory, localPathParts, portableDataDir, readConfigSource } from '../server/config-source.mjs'
+import { defaultConfigPath, findCudaDirectory, localPathParts, parseConfigJson, portableDataDir, readConfigSource } from '../server/config-source.mjs'
+
+// The profile and instance lock must be chosen before Electron is ready.
+// Only the model importer's single-field config may be extended by first-run setup.
+export function voiceSetupBase() {
+  if (!portableDataDir) return
+  const parts = localPathParts(defaultConfigPath)
+  if (!parts) return
+  try {
+    for (const part of parts) {
+      const info = lstatSync(part, { throwIfNoEntry: false })
+      if (!info) return { source: null, modelUrl: undefined }
+      if (part !== defaultConfigPath) {
+        if (!info.isDirectory()) return
+      } else if (!info.isFile() || info.nlink !== 1 || info.size > 4096) return
+    }
+    const source = readFileSync(defaultConfigPath, 'utf8')
+    const config = parseConfigJson(source)
+    if (typeof config?.modelUrl === 'string' && Object.keys(config).length === 1 && decodeModelPath(config.modelUrl))
+      return { source, modelUrl: config.modelUrl }
+  } catch {
+    // Unreadable or malformed configuration belongs to the user.
+  }
+}
 
 const ids = /** @type {const} */ (['config', 'python', 'worker', 'cuda', 'model', 'voice', 'device'])
 /** @typedef {typeof ids[number]} Id */

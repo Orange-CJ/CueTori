@@ -8,7 +8,7 @@ import { isDeepStrictEqual } from 'node:util'
 import vm from 'node:vm'
 import { decodeModelPath, MAX_MODEL_JSON_BYTES, modelAssetMime, parseModelReferences, relativeAsset } from '../contracts/modelAssets.mjs'
 import { MAX_EMOTION_CONFIG_BYTES, parseEmotionConfig } from '../contracts/emotions-core.mjs'
-import { parseConfigJson, parseOptions } from '../server/config-source.mjs'
+import { modelImportLock, parseConfigJson, parseOptions } from '../server/config-source.mjs'
 
 export const EXTENDED_SIGNATURE_PARAMS = /** @type {const} */ ([
   'ParamBlush',
@@ -754,7 +754,7 @@ export async function runPrepareAssets(argv = process.argv.slice(2), runOptions 
   const options = parseOptions(argv, ['--core', '--license', '--emotion-map', '--ref', '--model-dir'])
   const rootDir = await realpath(runOptions.rootDir ?? process.cwd())
   // Acquire before reading the current deployment. Never take over another writer's recovery files.
-  const work = join(rootDir, '.prepare-assets-lock')
+  const work = join(rootDir, modelImportLock)
   try {
     await mkdir(work, { mode: 0o700 })
   } catch (error) {
