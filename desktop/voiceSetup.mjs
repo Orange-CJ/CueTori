@@ -65,7 +65,8 @@ export function createVoiceSetup(choose, signal, { makerOnly = false, fetchModel
     checks.worker = await checkFile('worker', worker, 'ttsExecutable', '将 Cosy 包解压到和主包相同的位置。')
     const cuda = await locateCuda(cudaBin)
     checks.cuda = cuda.check
-    if (cuda.directory && checks.cuda.state === 'found') cudaBin = cuda.directory
+    // Report a failed selection once, then let the next scan rediscover CUDA.
+    cudaBin = checks.cuda.state === 'found' ? cuda.directory : undefined
     for (const id of ['model', 'voice']) {
       const row = await checkFile(id, files[id], id, '请选择文件。')
       checks[id] = { ...row, name: row.state === 'found' ? basename(files[id]) : '' }
