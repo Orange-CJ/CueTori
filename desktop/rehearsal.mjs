@@ -7,7 +7,7 @@ import { checkSetup } from './setupCheck.mjs'
 import { renderRehearsalVoice } from './rehearsalSpeech.mjs'
 import { createVoiceSetup } from './voiceSetup.mjs'
 
-export async function openRehearsal(cli, firstVisit, makerOnly) {
+export async function openRehearsal(cli, { firstVisit, makerOnly, studioArgs, onShutdown }) {
   const file = resolve('web/dist/rehearsal.html')
   if (!statSync(file, { throwIfNoEntry: false })?.isFile()) {
     throw new Error(app.isPackaged
@@ -53,10 +53,15 @@ export async function openRehearsal(cli, firstVisit, makerOnly) {
     return narration
   })
   handle('check', () => checkSetup(cli.configPath))
+  let setup
+  onShutdown(async () => {
+    pending.abort()
+    await setup?.drain()
+  })
   if (firstVisit || makerOnly) {
     const downloads = session.fromPartition('cuetori-voice-models', { cache: false })
     downloads.webRequest.onBeforeRequest((details, done) => done({ cancel: !details.url.startsWith('https://') }))
-    const setup = createVoiceSetup(async kind => {
+    setup = createVoiceSetup(async kind => {
       const picker = kind === 'onnx'
         ? { title: '选择含两个 INT8 提取模型的文件夹', properties: ['openDirectory'] }
         : kind === 'wav'
@@ -95,9 +100,13 @@ export async function openRehearsal(cli, firstVisit, makerOnly) {
       if (result.created) created = result.created
       return result
     })
+    let switching = false
     if (firstVisit) handle('studio', () => {
-      if (setup.busy) throw Error('Setup still running')
-      app.relaunch({ args: ['--runtime-dir', resolve(cli.runtimeDir)] })
+      if (switching) return
+      if (setup.busy || pending.signal.aborted) throw Error('Setup unavailable')
+      // No-arg launches would re-enter the wizard when setup was skipped.
+      app.relaunch({ args: studioArgs.length ? studioArgs : ['--runtime-dir', resolve(cli.runtimeDir)] })
+      switching = true
       window.close()
     })
   }

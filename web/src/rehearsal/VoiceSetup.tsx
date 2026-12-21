@@ -31,7 +31,7 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
   const [step, setStep] = useState(0)
   const [scan, setScan] = useState<Scan>()
   const [device, setDevice] = useState<number | null>(null)
-  const [busy, setBusy] = useState<Action>()
+  const [busy, setBusy] = useState<Action | 'studio'>()
   const [error, setError] = useState('')
   const [played, setPlayed] = useState(false)
   const [saved, setSaved] = useState(false)
@@ -40,6 +40,18 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
   const cancelled = useRef(false)
   const ready = (i: number) => files[i].every(id => scan?.checks[id].state === 'found')
   const auditioning = busy === 'verify' || busy === 'preview'
+
+  async function enterStudio() {
+    if (busy) return
+    setBusy('studio')
+    setError('')
+    try {
+      await window.rehearsal!.studio!()
+    } catch {
+      setError('无法进入控制台，请重试或重新打开程序。')
+      setBusy(undefined)
+    }
+  }
 
   async function run(action: Action) {
     if (busy) return
@@ -165,8 +177,9 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
           <p>下次双击 CueTori 就能直接进入控制台。请保留刚才选用的权重和音色文件。</p>
           <p className="extra">在「路由 → 采样参数」可以再次试听。自动回复还需配置模型接口和直播间。</p>
         </div>
-        <footer><button className="secondary" onClick={() => close(true)}>返回试播</button>
-          <button className="primary" onClick={() => void window.rehearsal!.studio!()}>进入控制台<ArrowRight /></button></footer>
+        <footer><button className="secondary" disabled={!!busy} onClick={() => close(true)}>返回试播</button>
+          {error && <p role="alert" className="failure">{error}</p>}
+          <button className="primary" disabled={!!busy} onClick={() => void enterStudio()}>进入控制台<ArrowRight /></button></footer>
       </> : <>
         <div className="steps">{pages.map((page, i) => <span key={page} data-active={step >= i} aria-current={step === i ? 'step' : undefined}>
           <b>{step > i ? <Check /> : i + 1}</b>{page}</span>)}</div>

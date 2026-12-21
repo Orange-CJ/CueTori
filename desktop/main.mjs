@@ -12,14 +12,28 @@ import { desktopExitCode, stopManagedKernel } from './shutdown.mjs'
 
 process.chdir(fileURLToPath(new URL('..', import.meta.url)))
 const args = desktopAppArgs(process.argv, app.isPackaged)
-const setupRequested = portableDataDir && args.length === 1 && args[0] === '--voice-setup'
+const setupRequested = Boolean(portableDataDir && args[0] === '--voice-setup')
 const makerOnly = Boolean(portableDataDir && args.length === 1 && args[0] === '--make-voice')
-const cli = parseDesktopArgs(setupRequested || makerOnly ? ['--rehearsal'] : args)
+const studioArgs = setupRequested ? args.slice(1) : args
+const cli = parseDesktopArgs(makerOnly ? ['--rehearsal'] : studioArgs)
+if (setupRequested && (cli.configPath || cli.noKernel || cli.rehearsal))
+  throw Error('--voice-setup requires a managed desktop with the default config')
 const firstVisit = Boolean(portableDataDir && !existsSync(defaultConfigPath) &&
   (setupRequested || (!args.length && !existsSync(cli.userDataDir))))
-const rehearsal = cli.rehearsal || firstVisit
+const rehearsal = cli.rehearsal || firstVisit || setupRequested
 app.setName('CueTori')
 app.setPath('userData', rehearsal ? resolve(cli.runtimeDir, 'rehearsal-profile') : cli.userDataDir)
+
+// Only offline windows sharing this profile compete for the lock.
+const owner = !rehearsal || app.requestSingleInstanceLock()
+if (!owner) app.exit(0)
+if (rehearsal && owner) app.on('second-instance', () => {
+  const [window] = BrowserWindow.getAllWindows()
+  if (!window) return
+  if (window.isMinimized()) window.restore()
+  window.focus()
+})
+let stopRehearsal
 
 const {
   configPath,
@@ -67,6 +81,7 @@ async function forceStop(child) {
 async function exitApp(code = 0, failure = null) {
   if (shuttingDown) return
   shuttingDown = true
+  if (stopRehearsal) await stopRehearsal()
   const child = managedKernel
   managedKernel = null
   const started = performance.now()
@@ -159,16 +174,20 @@ async function startManagedKernel(port) {
 }
 
 app.on('before-quit', event => {
-  if (!shuttingDown) {
-    event.preventDefault()
-    void exitApp(0)
-  }
+  // Closing the last window can request quit twice. Only exitApp may
+  // finish shutdown, after the pending voice job has released its files.
+  event.preventDefault()
+  void exitApp(0)
 })
 
-app.whenReady().then(async () => {
+if (owner) app.whenReady().then(async () => {
   if (configSource === null) {
     const { openRehearsal } = await import('./rehearsal.mjs')
-    return openRehearsal(cli, firstVisit, makerOnly)
+    if (shuttingDown) return
+    return openRehearsal(cli, {
+      firstVisit, makerOnly, studioArgs,
+      onShutdown: stop => { stopRehearsal = stop },
+    })
   }
   const port = explicitPort === null ? configSource.port : Number(explicitPort)
   const blivechatPort = resolveBlivechatPort(configSource.blivechatPort, port)
@@ -450,7 +469,7 @@ app.whenReady().then(async () => {
               detail: '这会停止本次内核和播报。', buttons: ['取消', '重启'], defaultId: 0, cancelId: 0,
             })
             if (response === 1 && !shuttingDown) {
-              app.relaunch({ args: ['--voice-setup'] })
+              app.relaunch({ args: ['--voice-setup', ...args] })
               await exitApp(0)
             }
           },
