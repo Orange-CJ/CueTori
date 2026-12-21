@@ -36,8 +36,11 @@ export class Metrics {
   }
   count(name: string, amount = 1): void {
     this.counters.set(name, (this.counters.get(name) ?? 0) + amount)
+    if (name === 'device.exit') this.recap.alert('deviceExit', null)
+    if (name === 'tts.exit') this.recap.alert('ttsExit', null)
     if (name === 'tts.short_audio') this.recap.alert('shortAudio', null)
     if (name === 'audio.underrun') this.recap.alert('underrun', null)
+    if (name === 'astra.timeout') this.recap.alert('astraTimeout', null)
   }
   sample(name: string, value: number): void {
     const items = this.samples.get(name) ?? []

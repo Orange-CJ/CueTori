@@ -549,6 +549,7 @@ export class CosyEngine implements SentenceEngine {
   private exited(source: WorkerProcess | null, reason: string): void {
     if (source !== this.worker || this.stopped) return
     console.error(JSON.stringify({ type: 'tts.exit', reason }))
+    this.metrics.count('tts.exit')
     this.metrics.faults.add('tts_exit')
     const job = this.active
     this.active = null
