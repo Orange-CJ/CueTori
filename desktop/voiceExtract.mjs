@@ -4,6 +4,7 @@ import { copyFile, mkdir, open, rename, stat } from 'node:fs/promises'
 import { basename, join, resolve } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { removeDraft, runVoiceProcess } from './voiceProcess.mjs'
+import { voiceTranscript } from '../contracts/rehearsal.mjs'
 import { portableDataDir } from '../server/config-source.mjs'
 import { checkFile, probe } from './setupCheck.mjs'
 
@@ -17,8 +18,14 @@ const bin = resolve('build/cosy-native/bin')
 const exe = join(bin, 'cuetori-extract.exe')
 const invalid = '请选择 3–30 秒、单声道或立体声的普通 PCM 或浮点 WAV，最大 48 MB。'
 
+async function localFile(file) {
+  const state = await probe(file)
+  if (state === 'attention') throw Object.assign(Error('Unsupported local path'), { code: 'LOCAL_PATH' })
+  return state === 'found'
+}
+
 async function wavInfo(file) {
-  if (!/\.wav$/iu.test(file) || await probe(file) !== 'found') return
+  if (!await localFile(file) || !/\.wav$/iu.test(file)) return
   const input = await open(file, 'r')
   try {
     const { size } = await input.stat()
@@ -26,11 +33,13 @@ async function wavInfo(file) {
     const buf = Buffer.alloc(48)
     const read = async (pos, count) => (await input.read(buf, 0, count, pos)).bytesRead === count
     const tag = pos => buf.toString('latin1', pos, pos + 4)
-    if (!await read(0, 12) || tag(0) !== 'RIFF' || tag(8) !== 'WAVE' || buf.readUInt32LE(4) + 8 !== size) return
+    if (!await read(0, 12) || tag(0) !== 'RIFF' || tag(8) !== 'WAVE') return
+    const riffEnd = buf.readUInt32LE(4) + 8
+    if (riffEnd < 44 || riffEnd > size) return
     let frame, rate
-    for (let pos = 12, i = 0; i < 128 && await read(pos, 8); i++) {
+    for (let pos = 12, i = 0; i < 128 && pos + 8 <= riffEnd && await read(pos, 8); i++) {
       const length = buf.readUInt32LE(4)
-      if (pos + 8 + length > size) return
+      if (pos + 8 + length > riffEnd) return
       if (tag(0) === 'fmt ') {
         if (frame || length < 16 || !await read(pos + 8, Math.min(length, 40))) return
         let format = buf.readUInt16LE()
@@ -38,7 +47,11 @@ async function wavInfo(file) {
         rate = buf.readUInt32LE(4)
         frame = buf.readUInt16LE(12)
         const bits = buf.readUInt16LE(14)
-        if (format === 65534 && length >= 40) format = buf.readUInt32LE(24)
+        if (format === 65534) {
+          if (length < 40 || buf.readUInt16LE(16) < 22 || 18 + buf.readUInt16LE(16) > length ||
+              buf.toString('hex', 28, 40) !== '00001000800000aa00389b71') return
+          format = buf.readUInt32LE(24)
+        }
         if (![1, 2].includes(channels) || rate < 8000 || rate > 192000 || frame !== channels * bits / 8 ||
             !(format === 1 && [8, 16, 24, 32].includes(bits) || format === 3 && bits === 32)) return
       } else if (tag(0) === 'data') {
@@ -77,7 +90,7 @@ async function prepare(dir, local, fetchModel, progress, signal) {
       let stream
       if (local) {
         const file = join(local, name)
-        if (await probe(file) !== 'found' || (await stat(file)).size !== bytes) throw Error('Wrong model')
+        if (!await localFile(file) || (await stat(file)).size !== bytes) throw Error('Wrong model')
         stream = createReadStream(file)
       } else {
         const response = await fetchModel(source + name, { signal, credentials: 'omit' })
@@ -119,7 +132,7 @@ export function createVoiceMaker(choose, fetchModel, progress) {
   return async (action, value, options) => {
     const { signal } = options
     if (await probe(exe) !== 'found' || await probe(join(bin, 'onnxruntime.dll')) !== 'found')
-      return { prepared: false, error: '缺少音色提取工具，请将新版 Cosy 包与主包解压到同一目录。' }
+      return { unavailable: true, prepared: false, error: '缺少音色提取工具，请将新版 Cosy 包与主包解压到同一目录。' }
     if (action === 'maker') return { prepared: await ready(signal) }
     if (action === 'downloadTools' || action === 'importTools') {
       const local = action === 'importTools' ? await choose('onnx') : undefined
@@ -136,8 +149,8 @@ export function createVoiceMaker(choose, fetchModel, progress) {
       wav = file
       return { wav: info }
     }
-    const text = value.trim().replace(/\s+/gu, ' ')
-    if (!text || text.length > 300 || /[\x00-\x1f<]|[|]>/u.test(text)) return { error: '请填写 1–300 字的录音原文，不含控制符或指令标签。' }
+    const text = voiceTranscript(value)
+    if (!text) return { error: '请填写 1–300 字的录音原文，不含控制符或指令标签。' }
     if (!wav || !await wavInfo(wav)) return { error: invalid }
     if (!await ready(signal)) return { prepared: false, error: '提取模型缺失或校验失败，请重新下载或导入。' }
     const voices = join(portableDataDir, 'voices')

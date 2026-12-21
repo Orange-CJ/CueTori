@@ -194,6 +194,7 @@ export function createVoiceSetup(choose, signal, { makerOnly = false, fetchModel
         return await pending
       } catch (error) {
         console.warn('setup.' + action, error.code ?? error.name)
+        if (error.code === 'LOCAL_PATH') return { error: '请选择可读的本地文件或文件夹，网络路径、目录联接和符号链接无法使用。' }
         if (error.code === 'EEXIST') return { error: '目标文件已经存在，未覆盖。' }
         if (error.name === 'AbortError') return { error: '操作已停止。' }
         if (action === 'downloadTools') return { error: '下载或校验失败，请重试，或从模型页下载后选择本地目录。' }

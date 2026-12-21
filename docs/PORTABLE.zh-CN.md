@@ -25,7 +25,7 @@
 
 首次配置时点「从 WAV 制作音色」。单独制作可双击解压目录中的 `Make-Voice.cmd`，不用输入命令。单独制作只需要 Desktop 和新版 Cosy 组件，使用本机 CPU，不启动内核，不改已有配置。
 
-1. 点「导入 WAV」，选择本人录音或已获语音合成授权的录音。用 3–30 秒、最大 48 MB 的 PCM 或 32 位浮点 WAV，单声道或双声道，采样率 8–192 kHz。建议 5–12 秒清晰单人说话，剪掉音乐、回声和长停顿。
+1. 点「导入 WAV」，选择本人录音或已获语音合成授权的录音。请使用本地实际路径，避开网络共享、目录联接和符号链接。用 3–30 秒、最大 48 MB 的 PCM 或 32 位浮点 WAV，单声道或双声道，采样率 8–192 kHz。建议 5–12 秒清晰单人说话，剪掉音乐、回声和长停顿。
 2. 逐字填入录音原文，保留标点，最多 300 字。无需填写角色设定或提示词。换录音后请重新填写。
 3. 首次点「下载模型」从 Hugging Face 获取约 253 MB 的文件。也可以从[固定版本的模型页](https://huggingface.co/Lourdle/Fun-CosyVoice3-0.5B-2512-GGUF/tree/ab01740bbbfcc059fd748163787554f7c8977e64/frontend-onnx)下载 `campplus.int8.onnx` 和 `speech_tokenizer_v3.int8.onnx`，放进同一文件夹，点「选择本地目录」。校验通过后缓存到 `data/frontend-onnx/`，以后可离线制作。
 4. 确认授权后点「制作音色」。向导自动选中新文件，可继续试听。单独制作时点「打开文件位置」查看新文件。每次生成的 `data/voices/voice-*.gguf` 都包含录音特征和原文，取消后续配置也会保留。录音和原文不会上传，请妥善保管生成的文件。
@@ -55,7 +55,7 @@
 
 - `CueTori.exe` 是入口，`data/` 保存你的资料。
 - `resources/app/.venv/Scripts/python.exe` 是可移动的 Python 3.12 运行时。保留这个目录名。语音识别、视觉服务和相应权重另备。
-- `resources/app/build/cosy-native/bin/cosy-worker.exe` 应和五个 DLL 在一起。当前构建要求 AVX2，GPU 目标为 `sm_86`、`sm_89`、`sm_120a`，没有覆盖所有显卡。若缺少 MSVC 运行库，请从 Microsoft 安装 x64 Visual C++ Redistributable。
+- `resources/app/build/cosy-native/bin/` 应有两个 EXE 和六个 DLL。合成使用 `cosy-worker.exe` 和五个配套 DLL，制作音色还需要 `cuetori-extract.exe` 和 `onnxruntime.dll`。当前构建要求 AVX2，GPU 目标为 `sm_86`、`sm_89`、`sm_120a`，没有覆盖所有显卡。若缺少 MSVC 运行库，请从 Microsoft 安装 x64 Visual C++ Redistributable。
 - Cosy 包不含 NVIDIA 驱动或 CUDA。请安装兼容驱动和 [NVIDIA CUDA 12.8](https://developer.nvidia.com/cuda-12-8-0-download-archive)，将配置里的 `cudaBin` 指向包含 `cudart64_12.dll`、`cublas64_12.dll`、`cublasLt64_12.dll` 的目录，或设置 `LIVE2D_CUDA_BIN`。这个构建即使选 CPU 也需要这些动态库。
 
 ## 配置和资源

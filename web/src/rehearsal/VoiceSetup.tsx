@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { voiceTranscript } from '../../../contracts/rehearsal.mjs'
 import { ArrowRight, Check, ChevronLeft, ExternalLink, FolderOpen, LoaderCircle, RefreshCw, Volume2, X } from 'lucide-react'
 
 type Action = 'scan' | 'cuda' | 'model' | 'voice' | 'downloadCuda' | 'downloadModel' | 'verify' | 'preview' | 'cancel' | 'save'
@@ -10,7 +11,7 @@ type Scan = {
 }
 type Wav = { name: string; seconds: string }
 type Result = Partial<Scan> & { error?: string; verified?: string; played?: boolean; saved?: boolean
-  prepared?: boolean; created?: string; wav?: Wav }
+  prepared?: boolean; unavailable?: boolean; created?: string; wav?: Wav }
 export type SetupRequest = (action: Action, value?: number | string | null) => Promise<Result>
 const labels = { python: 'Python 音频组件', worker: 'Cosy 语音组件', cuda: 'CUDA 12.8', model: '语音权重', voice: '参考音色' }
 const pages = ['检查环境', '准备音色', '试听并保存']
@@ -24,6 +25,7 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
   const [text, setText] = useState('')
   const [consent, setConsent] = useState(false)
   const [prepared, setPrepared] = useState(false)
+  const [unavailable, setUnavailable] = useState(false)
   const [progress, setProgress] = useState(0)
   const [created, setCreated] = useState('')
   const [step, setStep] = useState(0)
@@ -34,6 +36,7 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
   const [played, setPlayed] = useState(false)
   const [saved, setSaved] = useState(false)
   const [output, setOutput] = useState('')
+  const transcript = voiceTranscript(text)
   const cancelled = useRef(false)
   const ready = (i: number) => files[i].every(id => scan?.checks[id].state === 'found')
   const auditioning = busy === 'verify' || busy === 'preview'
@@ -50,8 +53,11 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
     setError('')
     if (action !== 'save') setPlayed(false)
     try {
-      let result = await request(action, action === 'verify' ? device : action === 'extract' ? text : undefined)
-      if (result.prepared !== undefined) setPrepared(result.prepared)
+      let result = await request(action, action === 'verify' ? device : action === 'extract' ? transcript : undefined)
+      if (result.prepared !== undefined) {
+        setPrepared(result.prepared)
+        setUnavailable(!!result.unavailable)
+      }
       if (result.wav || (action === 'wav' && result.error) || result.created) {
         setWav(result.wav)
         setConsent(false)
@@ -77,7 +83,7 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
         setBusy('preview')
         result = await request('preview')
       }
-      if (cancelled.current && !result.created) return setError(making ? '操作已停止。' : '已停止试听。')
+      if (cancelled.current && !result.created && !result.prepared) return setError(making ? '操作已停止。' : '已停止试听。')
       if (result.played) setPlayed(true)
       if (result.saved) setSaved(true)
       if (result.error) setError(result.error)
@@ -102,6 +108,7 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
     : busy === 'downloadTools' ? '正在下载并校验提取模型 · ' + progress + '%'
     : busy === 'importTools' ? '正在导入并校验提取模型 · ' + progress + '%'
     : busy ? '正在检查本机…'
+    : making && text.trim() && !transcript ? '原文限 300 字，请去掉控制符和指令标签。'
     : making ? '录音和原文只在本机处理。' : step === 1 && created ? '音色已选中，保存在 data/voices。'
     : played ? '设备已完成播放。确认听到后再保存。'
     : step < 2 ? '保存前不会改变现有设置。' : '请先调低音量。试听不会连接直播间。')
@@ -123,14 +130,16 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
           </> : <>
             <p>选一段 3–30 秒的清晰单人录音，建议 5–12 秒，避开音乐、回声和长停顿。</p>
             <div className="wav-picker">
-              <button className="secondary" disabled={!!busy} onClick={() => run('wav')}><FolderOpen />{wav ? '更换 WAV' : '导入 WAV'}</button>
+              <button className="secondary" disabled={!!busy || unavailable} onClick={() => run('wav')}><FolderOpen />{wav ? '更换 WAV' : '导入 WAV'}</button>
               <strong>{wav ? wav.name + ' · ' + wav.seconds + ' 秒' : '尚未选择录音'}</strong>
             </div>
             <label className="output">录音原文
-              <textarea rows={3} value={text} maxLength={300} disabled={!!busy || !wav} placeholder="逐字填写这段录音里的话，保留标点，无需添加角色设定。"
+              <textarea rows={3} value={text} maxLength={600} disabled={!!busy || unavailable || !wav} placeholder="逐字填写这段录音里的话，保留标点，无需添加角色设定。"
                 onChange={e => setText(e.target.value)} />
             </label>
-            <div className="extra">{prepared ? <strong>提取模型已就绪 · 可离线制作</strong> : <>
+            <div className="extra">{unavailable
+              ? <button className="secondary" disabled={!!busy} onClick={() => run('maker')}>重新检查组件</button>
+              : prepared ? <strong>提取模型已就绪 · 可离线制作</strong> : <>
               <p>首次制作需要两份提取模型。可从 Hugging Face 下载，或导入已有的 INT8 文件。</p>
               <div className="model-actions">
                 <button className="secondary" disabled={!!busy} onClick={() => run('downloadTools')}>下载模型 · 253 MB</button>
@@ -139,7 +148,7 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
               </div>
               <p>campplus.int8.onnx 和 speech_tokenizer_v3.int8.onnx</p>
             </>}</div>
-            <label className="permission"><input type="checkbox" checked={consent} disabled={!!busy || !wav}
+            <label className="permission"><input type="checkbox" checked={consent} disabled={!!busy || unavailable || !wav}
               onChange={e => setConsent(e.target.checked)} />这是我本人的录音，或我已获得语音合成授权。</label>
           </>}
         </div>
@@ -149,7 +158,7 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
           {created ? <button className="primary" disabled={!!busy} onClick={() => run('maker')}>再做一个</button>
             : busy === 'extract' || busy === 'downloadTools' || busy === 'importTools'
               ? <button className="secondary" onClick={() => { cancelled.current = true; void request('cancel').catch(() => setError('停止失败。')) }}>取消</button>
-              : <button className="primary" disabled={!!busy || !wav || !text.trim() || !consent || !prepared} onClick={() => run('extract')}>制作音色</button>}
+              : <button className="primary" disabled={!!busy || !wav || !transcript || !consent || !prepared} onClick={() => run('extract')}>制作音色</button>}
         </footer>
       </> : saved ? <>
         <div className="guide-body">

@@ -8,3 +8,9 @@ export const cues = /** @type {const} */ ([
   { user: '莓莓酱', text: '可你嘴边还沾着巧克力呀', reply: '才没有！那是我的小雀斑。', emotion: 'pout' },
   { user: '云朵邮差', text: '再寄你一盒，记得签收！', reply: '好耶！这次我们一人一半！', emotion: 'happy' },
 ])
+
+/** @param {string} raw */
+export function voiceTranscript(raw) {
+  const text = raw.trim().replace(/\s+/gu, ' ')
+  return Array.from(text).length <= 300 && !/[\x00-\x1f<]|[|]>/u.test(text) ? text : ''
+}

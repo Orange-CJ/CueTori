@@ -2,6 +2,7 @@ import { app, BrowserWindow, dialog, ipcMain, Menu, session, shell } from 'elect
 import { statSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { portableDataDir } from '../server/config-source.mjs'
 import { checkSetup } from './setupCheck.mjs'
 import { renderRehearsalVoice } from './rehearsalSpeech.mjs'
 import { createVoiceSetup } from './voiceSetup.mjs'
@@ -54,6 +55,7 @@ export async function openRehearsal(cli, firstVisit, makerOnly) {
   handle('check', () => checkSetup(cli.configPath))
   if (firstVisit || makerOnly) {
     const downloads = session.fromPartition('cuetori-voice-models', { cache: false })
+    downloads.webRequest.onBeforeRequest((details, done) => done({ cancel: !details.url.startsWith('https://') }))
     const setup = createVoiceSetup(async kind => {
       const picker = kind === 'onnx'
         ? { title: '选择含两个 INT8 提取模型的文件夹', properties: ['openDirectory'] }
@@ -72,11 +74,11 @@ export async function openRehearsal(cli, firstVisit, makerOnly) {
     })
     let created
     handle('setup', async (action, value) => {
-      if (typeof action !== 'string' || (action === 'extract' ? typeof value !== 'string' || value.length > 300
+      if (typeof action !== 'string' || (action === 'extract' ? typeof value !== 'string' || value.length > 600
         : value !== undefined && value !== null && !Number.isSafeInteger(value)))
         throw Error('Invalid setup request')
       if (action === 'reveal' && created) {
-        shell.showItemInFolder(resolve('../../data/voices', created))
+        shell.showItemInFolder(resolve(portableDataDir, 'voices', created))
         return {}
       }
       if (action === 'modelPage') {
