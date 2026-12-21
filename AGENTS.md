@@ -3,6 +3,44 @@
 本仓库是 Windows 上的 AI 虚拟主播程序。先按任务找到负责状态的模块，再看调用方和对应测试。
 保持常规 CI 在没有角色、音色、模型权重或直播凭据的环境中也能运行。
 
+## 公开版的同步边界
+
+- 本仓的公共功能以 `Orange-CJ/CueTori` 已合并的 `main` 为基线。功能、修复和发布准备分别使用主题分支，Codex 新分支默认使用 `codex/` 前缀。草稿 PR、未合并分支和本地试用包不能计入已合并功能。
+- 与独立的自用仓协作时，公共能力优先在本仓实现和验证。自用仓按已合并的公开提交回迁，保留自己的架构和本机适配。反向移植仅提取通用改动及测试，不合并私有历史，不引入个人配置、角色资源、设备标识或本机路径。
+- 推送前复核目标远端、分支、待推的每个提交及文件内容。维护者从自用环境向公开仓提交时，核对作者和提交者均使用 GitHub noreply 邮箱。只推指定分支。开 PR 默认用草稿，合并前核对目标、最新提交和检查结果。推送或合并后重新核实远端指向。
+- 正式打包使用干净的公开版检出，记录来源提交和组件校验结果。不要从使用过的直播目录重新打包。
+
+## 版本管理与 Agent 协作
+
+### 开工先确认归属
+
+在准备修改的目录中运行以下只读检查。记录仓库根目录、Git 公共目录、当前分支、起点提交、目标分支和已有改动。
+
+```powershell
+git rev-parse --show-toplevel --path-format=absolute --git-common-dir HEAD
+git status -sb -uall
+git branch -vv
+git worktree list
+```
+
+- 同一仓库的 worktree 共用 Git 公共目录，各自有独立的工作文件和暂存区。目录嵌套、分支名和聊天记录都不能证明仓库归属。新 worktree 不会继承未提交改动。
+- 比较同仓分支时用 `git rev-list --left-right --count main...HEAD`。左列是当前分支落后的提交数，右列是领先数。再看 `git log --oneline main..HEAD` 和 `git diff --stat main...HEAD` 确认实际功能。跨独立仓库按文件、调用链和测试比较。
+- `origin/*` 是本地缓存。需要确认云端时先核对远端地址，再用 `git ls-remote --heads origin` 查实际指向，另查 PR 的草稿、合并和 CI 状态。无法联网就标明未核实。
+
+### 分工与交接
+
+- 每项独立的并行开发任务使用单独分支和 worktree，从明确的已提交基线创建。新 worktree 放在其他仓库目录之外。接续同一任务时先核对原分支、工作目录和未提交改动。
+- 主 Agent 明确目标仓库、基线、各自负责的文件和验证范围。共享契约和重叠文件指定一个写入者。其他 Agent 只处理分配范围，由主 Agent 复核差异、决定集成顺序并在集成后复验。
+- 保留用户和其他 Agent 的改动，包括未跟踪文件。遇到重叠修改先核对归属，不擅自覆盖、重置、清理或暂存他人工作。需要依赖未提交改动时，先协调交接或在获准后固定为提交。
+- 获准提交时按功能拆分，相关测试和文档随改动提交。按路径或片段暂存，复核 `git diff --cached --stat`、`git diff --cached` 和 `git diff --cached --check`。用户要求暂不提交时，明确列出仍在工作区的文件。
+- 交接写清仓库和 worktree、分支、起点与当前提交、功能范围、待提交文件、验证结果与未验项、PR 和合并状态、下一步及负责人。对外内容省略本机路径和私有信息。
+
+### 集成与清理
+
+- 同步已有主线前检查工作区和提交祖先关系。能快进时用 `git merge --ff-only`，出现分叉先查两边独有提交，保留双方历史。区分本地提交、推送、开 PR、合并、发布和删除远端分支，逐项遵守用户授权。
+- 清理前确认工作已交接、分支已合入目标主线，并逐个检查 worktree 的已修改、未跟踪和忽略文件。用 `git merge-base --is-ancestor` 核实包含关系。无法确认时保留分支，先保护验收资料、录制和用户数据。
+- 获准清理本地时，用 `git worktree remove` 和 `git branch -d`，不强删。失效登记先用 `git worktree prune --dry-run --verbose` 核对。完成后复查分支、worktree 和工作区状态。
+
 ## 先隔离运行数据
 
 - 排查配置时先读 [config.example.json](config.example.json)。已有运行目录的 `settings.json` 会覆盖部分配置默认值，例如人设。
@@ -18,13 +56,15 @@
 | 启动参数、桌面连接 | `server/config-source.mjs`、`desktop/cli.mjs`、`desktop/main.mjs` | `tests/desktop-cli.test.ts`、`tests/desktop-auth.test.ts` |
 | 弹幕来源 | `server/DanmakuInputManager.ts`、`server/BliveChatInput.ts`、`workers/bili.py`、`workers/blivechat.py` | `tests/blivechat.test.ts`、`tests/blivechat_bridge_test.py`、`tests/bili_cookie_test.py` |
 | 选题、付费顺序、撤回 | `server/DanmakuClient.ts`、`server/Window.ts`、`server/ReplyQueue.ts` | `tests/danmaku.test.ts`、`tests/turn-queue.test.ts`、`tests/turn-revocation.test.ts`、`tests/memory-and-revocation.test.ts` |
-| 生成、打断、记忆 | `server/TurnCoordinator.ts`、`server/ContextManager.ts` | `tests/turn.test.ts`、`tests/turn-preemption.test.ts`、`tests/turn-provider.test.ts`、`tests/context.test.ts` |
+| 调度、生成、打断与试听 | `server/TurnCoordinator.ts`、`server/turn/LiveReply.ts`、`server/turn/LocalSpeech.ts`、`server/turn/types.ts` | `tests/turn.test.ts`、`tests/turn-preemption.test.ts`、`tests/turn-provider.test.ts`、`tests/turn-local.test.ts`、`tests/trace.test.ts` |
+| 历史、观众画像、提示词 | `server/ContextManager.ts`、`server/memory/ViewerProfiles.ts`、`server/memory/prompt.ts` | `tests/context.test.ts`、`tests/memory-and-revocation.test.ts` |
 | 模型请求、工具续轮、超时 | `server/LLMStreamWorker.ts`、`server/TurnWatchdog.ts` | `tests/turn-watchdog.test.ts`、`tests/turn-tools.test.ts`、`tests/turn-stream.test.ts` |
 | 流式正文、表情与过滤 | `server/TurnTextStream.ts`、`server/ContentSafety.ts`、`server/SentenceStream.ts` | `tests/turn-emotion.test.ts`、`tests/turn-safety.test.ts`、`tests/sentence.test.ts` |
 | 合成、播放回执 | `server/TTSPipeline.ts`、`server/PlaybackSession.ts`、`server/DeviceSink.ts` | `tests/tts.test.ts`、`tests/device.test.ts`、`tests/turn.test.ts` |
-| 操作台命令与持久化 | `server/OperatorCommands.ts`、`server/StandaloneWSServer.ts` | `tests/turn-commands.test.ts`、`tests/memory-and-revocation.test.ts`、`tests/ws.test.ts` |
+| 操作台命令与持久化 | `server/transport/control.ts`、`server/OperatorCommands.ts`、`server/StandaloneWSServer.ts` | `tests/turn-commands.test.ts`、`tests/memory-and-revocation.test.ts`、`tests/ws.test.ts` |
+| HTTP 路由与鉴权 | `server/transport/HttpRoutes.ts`、`server/StandaloneWSServer.ts` | `tests/ws.test.ts`、`tests/desktop-auth.test.ts`、`tests/static.test.ts` |
 | 舞台与 OBS | `server/StandaloneWSServer.ts`、`web/src/stageController.ts`、`web/src/Live2DHost.ts` | `tests/ws.test.ts`、`tests/stage-sync.test.ts`、`tests/stage-transitions.test.ts` |
-| 本地插件 | `contracts/plugin.ts`、`server/PluginHost.ts`、`server/PluginRPC.ts` | `tests/plugin-host.test.ts`、`tests/plugin-hooks.test.ts` |
+| 本地插件 | `contracts/plugin.ts`、`server/PluginHost.ts`、`server/plugins/config.ts`、`server/PluginRPC.ts` | `tests/plugin-host.test.ts`、`tests/plugin-hooks.test.ts` |
 
 内核从 [server/main.ts](server/main.ts) 组装各模块。跨进程改动先顺着[一条弹幕的处理路径](ARCHITECTURE.zh-CN.md)找到两端。
 音频提交要同时看 `server/DeviceSink.ts` 和 `workers/device.py`。
