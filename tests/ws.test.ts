@@ -54,6 +54,41 @@ test('Live2D status is public, install requires an operator and rejects missing 
   assert.deepEqual(await (await fetch(url + 'status')).json(), before)
 })
 
+test('recaps require operator access, reject stale or untrusted marks and stop writes on shutdown', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'recap-http-'))
+  const metrics = new Metrics()
+  const server = new StandaloneWSServer({
+    settings: baseSettings, token: 'bootstrap', metrics, onCommand: async () => {}, voices: [], modelUrl: '',
+  })
+  t.after(async () => {
+    await server.close()
+    await metrics.recap.close()
+    await rm(directory, { recursive: true, force: true })
+  })
+  await metrics.recap.open(directory, false)
+  await server.listen(0)
+  const origin = 'http://127.0.0.1:' + server.boundPort
+  const url = origin + '/metrics?recap=1'
+  const headers = { 'Content-Type': 'application/json', Authorization: 'Bearer ' + await exchangeSession(origin, 'bootstrap') }
+  const post = (body: object) => fetch(url, { method: 'POST', headers, body: JSON.stringify(body) })
+  assert.equal((await fetch(url)).status, 403)
+  assert.equal((await fetch(url, { method: 'POST' })).status, 403)
+  assert.equal((await fetch(url + '&trace=x', { headers })).status, 400)
+  assert.equal((await post({ action: 'start', id: null, text: 'private' })).status, 400)
+  assert.equal((await post({ action: 'x'.repeat(600) })).status, 413)
+  const start = await post({ action: 'start', id: null })
+  assert.equal(start.headers.get('cache-control'), 'no-store')
+  const { id } = (await start.json()).sessions[0]
+  assert.equal((await post({ action: 'mark', id: null })).status, 409)
+  assert.equal((await post({ action: 'mark', id })).status, 200)
+  assert.equal((await post({ action: 'end', id })).status, 200)
+  const { sessions } = await (await fetch(url, { headers })).json()
+  assert.equal(sessions[0].status, 'ended')
+  assert.deepEqual(sessions[0].timeline.map((m: { kind: string }) => m.kind), ['manual'])
+  server.beginShutdown()
+  assert.equal((await post({ action: 'start', id })).status, 503)
+})
+
 test('diagnostics require operator auth and count only connected self-reported OBS pages', async t => {
   const metrics = new Metrics()
   const server = new StandaloneWSServer({

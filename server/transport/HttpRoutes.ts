@@ -4,6 +4,7 @@ import { posix } from 'node:path'
 import { emotionTags, MAX_DEMO_BODY_BYTES, MAX_DEMO_SAMPLES } from '../../contracts/index'
 import type { DemoHandler, DemoRequest, OperatorDiagnostics, StageSync } from '../../contracts/index'
 import { pluginActions, pluginIdentifierPattern, pluginIdPattern } from '../../contracts/plugin'
+import { isRecapCommand } from '../../contracts/recap'
 import { traceFilters, traceIdPattern } from '../../contracts/trace'
 import type { ExternalEvents } from '../ExternalEvents'
 import { Live2DComponents } from '../live2dComponents'
@@ -142,6 +143,7 @@ export class HttpRoutes {
     if (url.pathname === '/demo' && req.method === 'POST') return this.demo(req, res)
     if (url.pathname === '/health' && req.method === 'GET') return this.health(res, url)
     if (url.pathname === '/session' && req.method === 'POST') return this.exchangeSession(req, res)
+    if (url.pathname === '/metrics' && url.searchParams.has('recap')) return this.recap(req, res, url)
     if (url.pathname === '/metrics' && req.method === 'GET') return this.metrics(req, res, url)
     if (url.pathname === '/stage-config' && req.method === 'GET') {
       res.setHeader('Content-Type', 'application/json')
@@ -366,6 +368,37 @@ export class HttpRoutes {
     if (matchedBootstrap) this.bootstrap = ''
     res.writeHead(200, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify({ sessionToken: this.session }))
+  }
+
+  private async recap(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+    if (!this.authorized(req)) { res.writeHead(403).end(); return }
+    if (url.searchParams.size !== 1 || url.searchParams.get('recap') !== '1') { res.writeHead(400).end(); return }
+    const { recap } = this.options.metrics
+    if (req.method === 'POST') {
+      if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+        res.writeHead(415).end()
+        return
+      }
+      const body = await this.readBody(req, 512)
+      if (body === null) {
+        res.writeHead(413, { Connection: 'close' }).end(() => req.socket.destroy())
+        return
+      }
+      let command: unknown
+      try { command = JSON.parse(body) } catch { res.writeHead(400).end(); return }
+      if (!isRecapCommand(command)) { res.writeHead(400).end(); return }
+      if (this.server.isShuttingDown()) { res.writeHead(503).end(); return }
+      if (res.destroyed) return
+      const operation = recap.command(command)
+      this.server.hostOps.add(operation)
+      try {
+        if (!await operation) { res.writeHead(409).end(); return }
+      } finally { this.server.hostOps.delete(operation) }
+    } else if (req.method !== 'GET') {
+      res.writeHead(405, { Allow: 'GET, POST' }).end()
+      return
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(recap.page()))
   }
 
   private metrics(req: IncomingMessage, res: ServerResponse, url: URL): void {
