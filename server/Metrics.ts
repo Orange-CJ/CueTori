@@ -1,7 +1,10 @@
 import { TraceRecorder } from './TraceRecorder'
-import { timingStages, type DanmakuSource, type FaultCode, type Health, type TimingHistory, type TurnTiming } from '../contracts/index'
+import { StreamRecap } from './StreamRecap'
+import { TurnTimings } from './TurnTimings'
+import type { DanmakuSource, FaultCode, Health, TimingHistory, TurnTiming } from '../contracts/index'
 export class Metrics {
-  readonly traces = new TraceRecorder()
+  readonly recap = new StreamRecap()
+  readonly traces = new TraceRecorder(this.recap)
   readonly counters = new Map<string, number>()
   readonly faults = new Set<FaultCode>()
   danmakuSource?: DanmakuSource
@@ -15,13 +18,9 @@ export class Metrics {
   }
   get latestTurn(): TurnTiming | undefined { return this.turns.at(-1) }
   timings(): TimingHistory {
-    const percentiles = {} as TimingHistory['percentiles']
-    for (const key of timingStages) {
-      const values = this.turns.map(t => t.stages[key]).filter(v => v !== null).sort((a, b) => a - b)
-      const n = values.length
-      percentiles[key] = { n, p50: values[Math.ceil(n * 0.5) - 1] ?? null, p95: values[Math.ceil(n * 0.95) - 1] ?? null }
-    }
-    return { turns: this.turns.slice(), percentiles }
+    const history = new TurnTimings()
+    for (const turn of this.turns) history.add(turn)
+    return { turns: this.turns.slice(), percentiles: history.percentiles() }
   }
   setFaultSource(code: FaultCode, source: string): void {
     const sources = this.faultSources.get(code) ?? new Set<string>()
@@ -37,6 +36,8 @@ export class Metrics {
   }
   count(name: string, amount = 1): void {
     this.counters.set(name, (this.counters.get(name) ?? 0) + amount)
+    if (name === 'tts.short_audio') this.recap.alert('shortAudio', null)
+    if (name === 'audio.underrun') this.recap.alert('underrun', null)
   }
   sample(name: string, value: number): void {
     const items = this.samples.get(name) ?? []

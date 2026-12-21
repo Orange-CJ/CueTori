@@ -178,6 +178,7 @@ test('TurnCoordinator proactive idle talk triggers after silence and is immediat
     }
   )
 
+  await turn.metrics.recap.open(turn.dir, false)
   const idleStarted = once(turn.notices, 'control', { signal: AbortSignal.timeout(2500) })
   turn.coordinator.resetIdleTimer()
   await idleStarted
@@ -202,6 +203,13 @@ test('TurnCoordinator proactive idle talk triggers after silence and is immediat
   const done = await chatDone
   assert.equal(done.ok, true)
   assert.equal(turn.metrics.counters.get('idle.preempted'), 1)
+  await turn.metrics.recap.close()
+  const [recap] = turn.metrics.recap.page().sessions
+  assert.equal(recap.origin, 'idle')
+  assert.equal(recap.counts.idle, 1)
+  assert.equal(recap.counts.chat, 1)
+  assert.equal(recap.counts.interrupted, 1)
+  assert.equal(recap.counts.recovered, 1)
   assert.equal((prompts[1].selected as any).text, '主播我来啦')
 
   const decoded = decodeControl({

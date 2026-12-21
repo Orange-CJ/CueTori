@@ -10,6 +10,7 @@ import { SentenceStream } from '../SentenceStream'
 import { TurnTextStream } from '../TurnTextStream'
 import { TurnWatchdog } from '../TurnWatchdog'
 import { TTSPipeline } from '../TTSPipeline'
+import type { MemoryChatPair } from '../../contracts/wire'
 import type { Decision, Window } from '../Window'
 import { viewerKind } from '../types'
 import type { CoordinatorDeps, PlaybackHost } from './types'
@@ -119,28 +120,29 @@ export class LiveReply {
   private recordTimings(
     turn: ActiveTurn, watchdog: TurnWatchdog, pipeline: TTSPipeline,
     outcome: TurnTiming['outcome'], usage: TurnMetrics['usage'],
+    session: string | undefined, delivery: MemoryChatPair['delivery'],
   ): void {
     const { decision, playback } = turn
     const { firstToken, firstText } = watchdog
-    if (!decision.proactive) {
-      this.deps.metrics.recordTurn({
-        id: decision.id,
-        outcome,
-        stages: {
-          window: elapsed(decision.arrived, decision.decidedAt),
-          queue: elapsed(decision.decidedAt, turn.started),
-          request: elapsed(turn.started, watchdog.firstRequestFlushedAt),
-          token: elapsed(watchdog.firstRequestFlushedAt, firstToken),
-          reasoning: elapsed(firstToken, firstText),
-          sentence: elapsed(firstText, pipeline.synthesisStartedAt),
-          synthesis: elapsed(pipeline.synthesisStartedAt, pipeline.firstRawPcmAt),
-          buffer: elapsed(pipeline.firstRawPcmAt, playback.firstPcm),
-          submit: elapsed(playback.firstPcm, playback.firstAccepted),
-          device: elapsed(playback.firstAccepted, playback.firstPlayout),
-          total: elapsed(decision.arrived, playback.firstPlayout),
-        },
-      })
+    const timing: TurnTiming = {
+      id: decision.id,
+      outcome,
+      stages: {
+        window: elapsed(decision.arrived, decision.decidedAt),
+        queue: elapsed(decision.decidedAt, turn.started),
+        request: elapsed(turn.started, watchdog.firstRequestFlushedAt),
+        token: elapsed(watchdog.firstRequestFlushedAt, firstToken),
+        reasoning: elapsed(firstToken, firstText),
+        sentence: elapsed(firstText, pipeline.synthesisStartedAt),
+        synthesis: elapsed(pipeline.synthesisStartedAt, pipeline.firstRawPcmAt),
+        buffer: elapsed(pipeline.firstRawPcmAt, playback.firstPcm),
+        submit: elapsed(playback.firstPcm, playback.firstAccepted),
+        device: elapsed(playback.firstAccepted, playback.firstPlayout),
+        total: elapsed(decision.arrived, playback.firstPlayout),
+      },
     }
+    if (!decision.proactive) this.deps.metrics.recordTurn(timing)
+    this.deps.metrics.recap.turn(session, !!decision.proactive, timing, decision.arrived, delivery)
     this.host.emit(
       {
         type: 'metrics',
@@ -160,7 +162,8 @@ export class LiveReply {
   async run(turn: ActiveTurn, window: Pick<Window, 'markReplied' | 'tryFiller'>): Promise<void> {
     const { decision, playback } = turn
     const traces = this.deps.metrics.traces
-    traces.start(decision.selected, decision.id)
+    const { recap } = this.deps.metrics
+    const session = decision.proactive ? recap.idle() : traces.start(decision.selected, decision.id)
     const observeRequest = traces.requestObserver(decision.selected)
     const { sentences, modelAbort, text, cancelModel } = this.createTextStream(turn, visible => {
       this.host.emit({ type: 'control', ...control(), text_chunk: visible })
@@ -228,6 +231,7 @@ export class LiveReply {
     const failAudio = (error: unknown) => {
       if (audioError !== null) return
       traces.note(decision.id, 'audio_error')
+      recap.alert('audioError', session)
       audioError = error
       console.error('audio.pipeline', String(error))
       if (playback.firstPcm !== null || this.host.hasFiller(decision.id)) void turn.playback.cutoff()
@@ -242,6 +246,7 @@ export class LiveReply {
       onSlow: decision.proactive ? undefined : () => window.tryFiller(decision.id),
       onTimeout: (reason, elapsedMs) => {
         this.llmFailure = 'timeout'
+        recap.alert('timeout', session)
         traces.note(decision.id, reason === 'first_token' ? 'timeout_token' : reason === 'first_text' ? 'timeout_text' : reason)
         this.deps.observe('llm', { type: 'watchdog_abort', id: decision.id, reason, elapsedMs })
       },
@@ -263,7 +268,10 @@ export class LiveReply {
       if (playback.stopped || audioError !== null) sentences.cancel()
       else await sentences.end()
       await audio
-      return playback.finish(pipeline)
+      const finished = await playback.finish(pipeline)
+      if (!playback.ended && !playback.stopped && playback.firstPcm !== null &&
+          !pipeline.playbackSignal.aborted && audioError === null) recap.alert('audioError', session)
+      return finished
     }
 
     try {
@@ -320,6 +328,7 @@ export class LiveReply {
       const stream = replyProvider ? replyProvider.stream(prompt, selectedText, modelAbort.signal, trace, {
         async *stream(messages, onTail) {
           traces.note(decision.id, 'fallback')
+          recap.alert('fallback', session)
           usedFallback = true
           if (worker) yield* worker.stream(messages, onTail)
           else if (!replyProvider.ready) retryIfUndelivered = true
@@ -367,6 +376,7 @@ export class LiveReply {
         } else {
           this.deps.metrics.count(`llm.error.${event.code}`)
           this.llmFailure = event.status === 408 || event.status === 504 ? 'timeout' : 'error'
+          if (this.llmFailure === 'timeout') recap.alert('timeout', session)
           this.deps.metrics.faults.add(event.code === 'llm_cut' ? 'llm_cut' : 'llm_http')
           traces.note(decision.id, 'llm_error', { status: event.status ?? undefined })
           const http = !replyProvider || usedFallback
@@ -416,8 +426,9 @@ export class LiveReply {
         const captionOnly = !ok && !turn.abort.signal.aborted && playback.firstAccepted === null &&
           !text.blocked && hasCaption
         paidOutcome = text.blocked ? 'filtered' : ok ? 'replied' : ending === 'interrupted' ? 'interrupted' : 'failed'
+        let delivery: MemoryChatPair['delivery']
         if (!text.blocked && !turn.revoked && !requeuePaid && hasCaption) {
-          const delivery = said ? (playback.ended && !pipeline.hasSentenceFailure ? 'spoken' : 'partial')
+          delivery = said ? (playback.ended && !pipeline.hasSentenceFailure ? 'spoken' : 'partial')
             : captionOnly ? 'caption_only' : 'unconfirmed'
           this.deps.context.commit(
             {
@@ -450,7 +461,7 @@ export class LiveReply {
             this.replyFailures++
           }
         }
-        this.recordTimings(turn, watchdog, pipeline, ok ? 'ok' : ending === 'interrupted' ? 'interrupted' : 'incomplete', usage)
+        this.recordTimings(turn, watchdog, pipeline, ok ? 'ok' : ending === 'interrupted' ? 'interrupted' : 'incomplete', usage, session, delivery)
         this.host.emitSpeakDone({
           id: decision.id,
           ok,

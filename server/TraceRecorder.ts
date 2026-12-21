@@ -4,6 +4,7 @@ import {
   memoryDetails, traceIdPattern, traceListLimit, traceStepLimit, type EventTrace, type TraceCode,
   type TraceFilter, type TraceState, type TraceStep, type TraceSummary,
 } from '../contracts/trace'
+import type { RecapTicket, StreamRecap } from './StreamRecap'
 import type { RequestTrace } from './LLMStreamWorker'
 import { viewerKind } from './types'
 
@@ -13,6 +14,7 @@ type Pool = keyof typeof limits
 type Fields = Pick<TraceStep, 'memory' | 'segmentIndex' | 'delayMs' | 'status' | 'relatedTraceId' | 'requestAttempt' | 'round'>
 interface Entry {
   data: EventTrace
+  ticket?: RecapTicket
   start: number
   updated: number
   paid: boolean
@@ -31,6 +33,7 @@ const anomalies = new Set<TraceCode>([
 
 /** Correlation stays outside WorldEvent, prompts, persisted memory and the stage protocol. */
 export class TraceRecorder {
+  constructor(private readonly recap?: StreamRecap) {}
   private readonly sessionId = randomUUID()
   private readonly events = new WeakMap<WorldEvent, string>()
   private readonly index = new Map<string, Entry>()
@@ -75,6 +78,7 @@ export class TraceRecorder {
       attempts: 0, issue: false, outcome: null, last: 'received', omitted: 0, steps: [],
     }
     const entry: Entry = { data, start, updated: start, pool: 'active', paid, aliases: new Set() }
+    entry.ticket = this.recap?.receive(data.kind, paid, !!drop)
     this.index.set(traceId, entry)
     // A duplicate can even be the same object. Never rebind the original.
     if (!drop) this.events.set(event, traceId)
@@ -93,7 +97,7 @@ export class TraceRecorder {
     this.finish(incoming, 'merged', kept)
   }
 
-  start(event: WorldEvent, turnId: string): void {
+  start(event: WorldEvent, turnId: string): string | undefined {
     const entry = this.get(event)
     if (!entry) return
     this.alias(entry, turnId)
@@ -101,6 +105,7 @@ export class TraceRecorder {
     entry.route = undefined
     entry.data.attempts++
     this.note(event, 'started')
+    return entry.ticket?.session
   }
 
   note(key: WorldEvent | string, code: TraceCode, fields: Fields = {}): void {
@@ -130,6 +135,7 @@ export class TraceRecorder {
         }
       } catch { /* retain the event without a snapshot */ }
     }
+    if (code === 'selected' && entry.ticket) this.recap?.selected(entry.ticket)
     if (code === 'committed') entry.saving = true
     if (data.steps.length === traceStepLimit) {
       data.steps.splice(1, 1) // preserve arrival and the newest tail
@@ -154,6 +160,7 @@ export class TraceRecorder {
     if (!entry) return
     if (entry.data.outcome && outcome !== 'revoked') return
     if (entry.data.outcome === outcome) return
+    if (entry.ticket) this.recap?.finish(entry.ticket, entry.data.kind, outcome)
     entry.data.outcome = outcome
     this.note(key, outcome, { relatedTraceId: related && this.events.get(related) })
   }
