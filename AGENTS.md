@@ -56,13 +56,15 @@ git worktree list
 | 启动参数、桌面连接 | `server/config-source.mjs`、`desktop/cli.mjs`、`desktop/main.mjs` | `tests/desktop-cli.test.ts`、`tests/desktop-auth.test.ts` |
 | 弹幕来源 | `server/DanmakuInputManager.ts`、`server/BliveChatInput.ts`、`workers/bili.py`、`workers/blivechat.py` | `tests/blivechat.test.ts`、`tests/blivechat_bridge_test.py`、`tests/bili_cookie_test.py` |
 | 选题、付费顺序、撤回 | `server/DanmakuClient.ts`、`server/Window.ts`、`server/ReplyQueue.ts` | `tests/danmaku.test.ts`、`tests/turn-queue.test.ts`、`tests/turn-revocation.test.ts`、`tests/memory-and-revocation.test.ts` |
-| 生成、打断、记忆 | `server/TurnCoordinator.ts`、`server/ContextManager.ts` | `tests/turn.test.ts`、`tests/turn-preemption.test.ts`、`tests/turn-provider.test.ts`、`tests/context.test.ts` |
+| 调度、生成、打断与试听 | `server/TurnCoordinator.ts`、`server/turn/LiveReply.ts`、`server/turn/LocalSpeech.ts`、`server/turn/types.ts` | `tests/turn.test.ts`、`tests/turn-preemption.test.ts`、`tests/turn-provider.test.ts`、`tests/turn-local.test.ts`、`tests/trace.test.ts` |
+| 历史、观众画像、提示词 | `server/ContextManager.ts`、`server/memory/ViewerProfiles.ts`、`server/memory/prompt.ts` | `tests/context.test.ts`、`tests/memory-and-revocation.test.ts` |
 | 模型请求、工具续轮、超时 | `server/LLMStreamWorker.ts`、`server/TurnWatchdog.ts` | `tests/turn-watchdog.test.ts`、`tests/turn-tools.test.ts`、`tests/turn-stream.test.ts` |
 | 流式正文、表情与过滤 | `server/TurnTextStream.ts`、`server/ContentSafety.ts`、`server/SentenceStream.ts` | `tests/turn-emotion.test.ts`、`tests/turn-safety.test.ts`、`tests/sentence.test.ts` |
 | 合成、播放回执 | `server/TTSPipeline.ts`、`server/PlaybackSession.ts`、`server/DeviceSink.ts` | `tests/tts.test.ts`、`tests/device.test.ts`、`tests/turn.test.ts` |
-| 操作台命令与持久化 | `server/OperatorCommands.ts`、`server/StandaloneWSServer.ts` | `tests/turn-commands.test.ts`、`tests/memory-and-revocation.test.ts`、`tests/ws.test.ts` |
+| 操作台命令与持久化 | `server/transport/control.ts`、`server/OperatorCommands.ts`、`server/StandaloneWSServer.ts` | `tests/turn-commands.test.ts`、`tests/memory-and-revocation.test.ts`、`tests/ws.test.ts` |
+| HTTP 路由与鉴权 | `server/transport/HttpRoutes.ts`、`server/StandaloneWSServer.ts` | `tests/ws.test.ts`、`tests/desktop-auth.test.ts`、`tests/static.test.ts` |
 | 舞台与 OBS | `server/StandaloneWSServer.ts`、`web/src/stageController.ts`、`web/src/Live2DHost.ts` | `tests/ws.test.ts`、`tests/stage-sync.test.ts`、`tests/stage-transitions.test.ts` |
-| 本地插件 | `contracts/plugin.ts`、`server/PluginHost.ts`、`server/PluginRPC.ts` | `tests/plugin-host.test.ts`、`tests/plugin-hooks.test.ts` |
+| 本地插件 | `contracts/plugin.ts`、`server/PluginHost.ts`、`server/plugins/config.ts`、`server/PluginRPC.ts` | `tests/plugin-host.test.ts`、`tests/plugin-hooks.test.ts` |
 
 内核从 [server/main.ts](server/main.ts) 组装各模块。跨进程改动先顺着[一条弹幕的处理路径](ARCHITECTURE.zh-CN.md)找到两端。
 音频提交要同时看 `server/DeviceSink.ts` 和 `workers/device.py`。
