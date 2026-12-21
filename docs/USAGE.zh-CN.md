@@ -108,7 +108,7 @@ powershell -NoProfile -File tools/build-loopback.ps1
 - 若合成持续跟不上播放，可将 `cosyDiffusionSteps` 从 `10` 试降到 `8`，用相同音色和台词对比耗时与音质。音质下降或速度无改善就恢复默认值。
 
 1. 修改 `config.local.json`，核对 `python`、`ttsExecutable`、`device`，以及[上一步准备的模型和音色](#准备语音权重和参考音色)对应的 `ttsModel`、`ttsSha256` 与 `cosyPrompt`。
-2. 按需填写 `room`、`mentions`、`modelUrl`、`llmUrl` 和 `llmModel`。模型协议和凭据见下方的模型接口配置。Web 弹幕使用房间号与登录凭据。通过本机环境变量或项目根目录的 `.env` 提供凭据，已有环境变量优先。网页端不提供密钥输入框。
+2. 按需填写 `room`、`mentions`、`keywords`、`modelUrl`、`llmUrl` 和 `llmModel`。`mentions` 和 `keywords` 会忽略空字符串及纯空白项。模型协议和凭据见下方的模型接口配置。Web 弹幕使用房间号与登录凭据。通过本机环境变量或项目根目录的 `.env` 提供凭据，已有环境变量优先。网页端不提供密钥输入框。
 
 ```env
 # 在本机填写需要的值。未接入相关服务时留空。

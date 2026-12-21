@@ -326,6 +326,7 @@ export async function loadConfig(localPath?: string, portOverride?: number): Pro
   for (const key of ['mentions', 'keywords', 'fillerFiles', 'blockedWords', 'idleTopics'] as const)
     if (!Array.isArray(c[key]) || c[key].some(x => typeof x !== 'string'))
       throw new Error(`config.${key} invalid`)
+  for (const key of ['mentions', 'keywords'] as const) c[key] = c[key].filter(word => word.trim())
   c.idleTopics = c.idleTopics.map(topic => topic.trim()).filter(Boolean)
   if (c.blockedWordsFile !== undefined && typeof c.blockedWordsFile !== 'string')
     throw new Error('config.blockedWordsFile must be string')
