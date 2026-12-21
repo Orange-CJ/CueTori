@@ -6,12 +6,13 @@ type Action = 'scan' | 'cuda' | 'model' | 'voice' | 'downloadCuda' | 'downloadMo
   | 'maker' | 'wav' | 'extract' | 'importTools' | 'downloadTools' | 'modelPage' | 'reveal'
 type Item = 'python' | 'worker' | 'cuda' | 'model' | 'voice'
 type Scan = {
+  created?: string
   checks: Record<Item, { state: 'found' | 'attention' | 'missing'; detail: string; name?: string }>
   outputs: { name: string; index: number; default: boolean }[]
 }
 type Wav = { name: string; seconds: string }
 type Result = Partial<Scan> & { error?: string; verified?: string; played?: boolean; saved?: boolean
-  prepared?: boolean; unavailable?: boolean; created?: string; wav?: Wav }
+  prepared?: boolean; unavailable?: boolean; wav?: Wav }
 export type SetupRequest = (action: Action, value?: number | string | null) => Promise<Result>
 const labels = { python: 'Python 音频组件', worker: 'Cosy 语音组件', cuda: 'CUDA 12.8', model: '语音权重', voice: '参考音色' }
 const pages = ['检查环境', '准备音色', '试听并保存']
@@ -27,9 +28,10 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
   const [prepared, setPrepared] = useState(false)
   const [unavailable, setUnavailable] = useState(false)
   const [progress, setProgress] = useState(0)
-  const [created, setCreated] = useState('')
+  const [standaloneVoice, setStandaloneVoice] = useState('')
   const [step, setStep] = useState(0)
   const [scan, setScan] = useState<Scan>()
+  const created = making ? standaloneVoice : scan?.created
   const [device, setDevice] = useState<number | null>(null)
   const [busy, setBusy] = useState<Action | 'studio'>()
   const [error, setError] = useState('')
@@ -53,13 +55,20 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
     }
   }
 
+  function resetRecording(next?: Wav) {
+    setWav(next)
+    setConsent(false)
+    setText('')
+  }
+
   async function run(action: Action) {
     if (busy) return
     setBusy(action)
     setProgress(0)
     if (action === 'maker') {
       setMaking(true)
-      setCreated('')
+      setStandaloneVoice('')
+      resetRecording()
     }
     cancelled.current = false
     setError('')
@@ -70,18 +79,14 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
         setPrepared(result.prepared)
         setUnavailable(!!result.unavailable)
       }
-      if (result.wav || (action === 'wav' && result.error) || result.created) {
-        setWav(result.wav)
-        setConsent(false)
-        setText('')
+      if (action === 'wav' && (result.wav || result.error)) resetRecording(result.wav)
+      if (action === 'extract' && result.created) {
+        resetRecording()
+        if (standalone) setStandaloneVoice(result.created)
+        else setMaking(false)
       }
-      if (result.created) {
-        setCreated(result.created)
-        setMaking(standalone)
-      }
-      if (action === 'voice') setCreated('')
       if (result.checks && result.outputs) {
-        setScan({ checks: result.checks, outputs: result.outputs })
+        setScan({ checks: result.checks, outputs: result.outputs, created: result.created })
         if (device !== null && !result.outputs.some(d => d.index === device &&
           d.name === scan?.outputs.find(item => item.index === device)?.name)) {
           setDevice(null)

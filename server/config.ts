@@ -1,4 +1,3 @@
-import { statSync } from 'node:fs'
 import { decodeStageModelPath } from '../contracts/modelAssets.mjs'
 import { readFile, mkdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { once } from 'node:events'
@@ -8,7 +7,7 @@ import { randomBytes } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { emotionTags, initial, llmUrl as defaultLlmUrl, modelId as defaultModelId } from '../contracts/index'
 import type { EmotionTag, LiveDanmakuSource, Settings, KernelTuning, StageSync } from '../contracts/index'
-import { cudaDirectories, parsePort, portableDataDir, readConfigSource, resolveBlivechatPort } from './config-source.mjs'
+import { findCudaDirectory, parsePort, portableDataDir, readConfigSource, resolveBlivechatPort } from './config-source.mjs'
 import { DEFAULT_EMOTION_GAIN_DB, DEFAULT_TARGET_RMS_DBFS } from './LoudnessNormalizer'
 import { llmKeyEnv, type ChatProfile } from './LlmEndpoint'
 
@@ -358,18 +357,11 @@ export async function loadConfig(localPath?: string, portOverride?: number): Pro
     throw new Error('config.device invalid')
   return c
 }
-function isDirectorySafe(directory: string): boolean {
-  try {
-    return statSync(directory).isDirectory()
-  } catch {
-    return false
-  }
-}
 
 export function ttsWorkerPath(config: Config, ...libraryDirectories: string[]): string {
-  const cudaBin = cudaDirectories(config.cudaBin)
-    .map(directory => resolve(directory))
-    .find(isDirectorySafe)
+  const { directory, blocked } = findCudaDirectory(config.cudaBin, !!portableDataDir)
+  if (blocked) throw new Error('CUDA 目录不可访问，请使用本地实际路径，避开目录联接和符号链接。')
+  const cudaBin = directory && resolve(directory)
   return [...libraryDirectories, cudaBin, process.env.PATH].filter(Boolean).join(delimiter)
 }
 

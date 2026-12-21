@@ -24,6 +24,9 @@ const rehearsal = cli.rehearsal || firstVisit || setupRequested
 app.setName('CueTori')
 app.setPath('userData', rehearsal ? resolve(cli.runtimeDir, 'rehearsal-profile') : cli.userDataDir)
 
+let shuttingDown = false
+let stopRehearsal
+
 // Only offline windows sharing this profile compete for the lock.
 const mode = makerOnly ? 'maker' : firstVisit || setupRequested ? 'setup' : 'rehearsal'
 const owner = !rehearsal || app.requestSingleInstanceLock({ mode })
@@ -55,7 +58,6 @@ if (rehearsal && owner) {
     }
   })
 }
-let stopRehearsal
 const existingConfig = {
   type: 'info', message: '已检测到本地配置，首次语音配置不会覆盖它。',
   detail: '如需加载已有配置，请退出后重新打开 CueTori。',
@@ -77,7 +79,6 @@ const configSource = rehearsal ? null : await readConfigSource(configPath)
 
 let managedKernel = null
 let kernelLogClosed = Promise.resolve()
-let shuttingDown = false
 
 async function forceStop(child) {
   if (process.platform === 'win32') {
@@ -445,6 +446,7 @@ if (owner) app.whenReady().then(async () => {
   })
   const onStageClose = () => { void exitApp(0) }
   stage.once('closed', onStageClose)
+  let promptingSetup = false
   const appMenu = Menu.buildFromTemplate([
     {
       label: '窗口',
@@ -502,15 +504,22 @@ if (owner) app.whenReady().then(async () => {
         ...(portableDataDir && !cli.configPath && !existsSync(defaultConfigPath) && managedKernel ? [{
           label: '重启并配置语音…',
           click: async () => {
-            if (existsSync(defaultConfigPath)) return dialog.showMessageBox(control, existingConfig)
-            const { response } = await dialog.showMessageBox(control, {
-              type: 'question', message: '退出当前控制台并打开首次语音配置？',
-              detail: '这会停止本次内核和播报。', buttons: ['取消', '重启'], defaultId: 0, cancelId: 0,
-            })
-            if (response === 1 && !shuttingDown) {
-              if (existsSync(defaultConfigPath)) return dialog.showMessageBox(control, existingConfig)
+            if (promptingSetup || shuttingDown) return
+            promptingSetup = true
+            try {
+              if (existsSync(defaultConfigPath)) return await dialog.showMessageBox(control, existingConfig)
+              const { response } = await dialog.showMessageBox(control, {
+                type: 'question', message: '退出当前控制台并打开首次语音配置？',
+                detail: '这会停止本次内核和播报。', buttons: ['取消', '重启'], defaultId: 0, cancelId: 0,
+              })
+              if (response !== 1 || shuttingDown) return
+              if (existsSync(defaultConfigPath)) return await dialog.showMessageBox(control, existingConfig)
               app.relaunch({ args: ['--voice-setup', ...args] })
               await exitApp(0)
+            } catch (error) {
+              console.error('desktop.voice-setup', String(error))
+            } finally {
+              promptingSetup = false
             }
           },
         }] : []),

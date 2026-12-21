@@ -16,7 +16,7 @@ const models = [
 const total = models.reduce((sum, [, bytes]) => sum + bytes, 0)
 const bin = resolve('build/cosy-native/bin')
 const exe = join(bin, 'cuetori-extract.exe')
-const invalid = '请选择 3–30 秒、单声道或立体声的普通 PCM 或浮点 WAV，最大 48 MB。'
+const invalid = '请选择 3–30 秒、单声道或立体声的普通 PCM 或浮点 WAV，最大 48 MB。文件头或长度异常时，请重新导出标准 PCM WAV。'
 
 async function localFile(file) {
   const state = await probe(file)
@@ -76,7 +76,12 @@ async function valid(path, [, bytes, digest], signal) {
 
 async function prepare(dir, local, fetchModel, progress, signal) {
   if (await probe(dir, true) === 'missing') await mkdir(dir)
-  if (await probe(dir, true) !== 'found') throw Error('Invalid model directory')
+  const invalidPath = () => Object.assign(Error('Invalid model path'), { code: 'MODEL_PATH' })
+  if (await probe(dir, true) !== 'found') throw invalidPath()
+  // Check both destinations before transferring either file.
+  for (const [name] of models) {
+    if (await probe(join(dir, name)) === 'attention') throw invalidPath()
+  }
   let done = 0, last = -1
   for (const model of models) {
     const [name, bytes, digest] = model
@@ -131,17 +136,18 @@ export function createVoiceMaker(choose, fetchModel, progress) {
   }
   return async (action, value, options) => {
     const { signal } = options
+    if (action === 'maker') wav = undefined
     if (await probe(exe) !== 'found' || await probe(join(bin, 'onnxruntime.dll')) !== 'found')
       return { unavailable: true, prepared: false, error: '缺少音色提取工具，请将新版 Cosy 包与主包解压到同一目录。' }
     if (action === 'maker') return { prepared: await ready(signal) }
     if (action === 'downloadTools' || action === 'importTools') {
-      const local = action === 'importTools' ? await choose('onnx') : undefined
+      const local = action === 'importTools' ? await choose('onnx', signal) : undefined
       if (action === 'importTools' && !local) return {}
       await prepare(dir, local, fetchModel, progress, AbortSignal.any([signal, AbortSignal.timeout(30 * 60_000)]))
       return { prepared: true }
     }
     if (action === 'wav') {
-      const file = await choose('wav')
+      const file = await choose('wav', signal)
       if (!file) return {}
       wav = undefined
       const info = await wavInfo(file)

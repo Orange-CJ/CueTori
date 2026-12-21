@@ -1,8 +1,8 @@
 // @ts-check
 import { lstat, open } from 'node:fs/promises'
 import { hasGgufHeader } from '../server/gguf.mjs'
-import { dirname, join, parse, resolve, sep } from 'node:path'
-import { cudaDirectories, defaultConfigPath, portableDataDir, readConfigSource } from '../server/config-source.mjs'
+import { dirname, join } from 'node:path'
+import { defaultConfigPath, findCudaDirectory, localPathParts, portableDataDir, readConfigSource } from '../server/config-source.mjs'
 
 const ids = /** @type {const} */ (['config', 'python', 'worker', 'cuda', 'model', 'voice', 'device'])
 /** @typedef {typeof ids[number]} Id */
@@ -17,18 +17,15 @@ function item(id, state, detail) {
 // Do not follow junctions to shares, search PATH or execute a configured program.
 /** @param {unknown} path @param {boolean} [directory] @returns {Promise<State>} */
 export async function probe(path, directory = false) {
-  if (typeof path !== 'string' || !path.trim() || /^[\\/]{2}|[\x00-\x1f]/u.test(path)) return 'attention'
-  const target = resolve(path)
-  const { root } = parse(target)
-  if (/^[\\/]{2}/u.test(root) || target.slice(root.length).includes(':')) return 'attention'
-  let current = root
+  const parts = localPathParts(path)
+  if (!parts) return 'attention'
   try {
-    for (const segment of target.slice(root.length).split(sep)) {
-      current = join(current, segment)
-      const info = await lstat(current)
+    let info
+    for (const current of parts) {
+      info = await lstat(current)
       if (info.isSymbolicLink()) return 'attention'
-      if (current === target) return (directory ? info.isDirectory() : info.isFile()) ? 'found' : 'attention'
     }
+    if (directory ? info?.isDirectory() : info?.isFile()) return 'found'
   } catch (error) {
     if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') return 'missing'
   }
@@ -46,20 +43,14 @@ async function libraries(id, dir, names, hint) {
 
 /** @param {string | undefined} cudaBin */
 export async function locateCuda(cudaBin) {
-  // Match ttsWorkerPath's first existing directory. Never send paths to the renderer.
-  for (const dir of cudaDirectories(cudaBin)) {
-    const state = await probe(dir, true)
-    const override = dir === process.env.LIVE2D_CUDA_BIN
-    const prefix = override ? '环境变量 LIVE2D_CUDA_BIN 优先于手选目录。' : ''
-    if (state === 'attention') return { check: item('cuda', state,
-      prefix + '请选择有读取权限的本地实际目录，避开网络路径、目录联接和符号链接。') }
-    if (state === 'found') {
-      const check = await libraries('cuda', dir, ['cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll'], '请核对 CUDA 12.8 安装目录。')
-      if (override) check.detail = prefix + (check.state === 'found' ? check.detail : '请更新或移除该变量并重启。' + check.detail)
-      return { check, directory: dir }
-    }
-  }
-  return { check: item('cuda', 'missing', '未找到 CUDA 12.8，请安装或选择包含运行库的 bin 目录。') }
+  const { directory, override, blocked } = findCudaDirectory(cudaBin, true)
+  const prefix = override ? '环境变量 LIVE2D_CUDA_BIN 优先于手选目录。' : ''
+  if (blocked) return { check: item('cuda', 'attention',
+    prefix + '请选择有读取权限的本地实际目录，避开网络路径、目录联接和符号链接。') }
+  if (!directory) return { check: item('cuda', 'missing', '未找到 CUDA 12.8，请安装或选择包含运行库的 bin 目录。') }
+  const check = await libraries('cuda', directory, ['cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll'], '请核对 CUDA 12.8 安装目录。')
+  if (override) check.detail = prefix + (check.state === 'found' ? check.detail : '请更新或移除该变量并重启。' + check.detail)
+  return { check, directory, override }
 }
 
 /** @param {unknown} cudaBin */
