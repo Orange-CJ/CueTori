@@ -1029,7 +1029,7 @@ test('desktop CLI validates and forwards --plugins-config to the managed kernel'
   assert.ok(!buildManagedKernelArgs(parseDesktopArgs([]), 8787).includes('--plugins-config'))
 })
 
-test('event observers and filters get projected input, never raw UID or mutable paid metadata', async t => {
+test('event observers and filters get projected input, never raw UID or mutable paid metadata', { timeout: 10_000 }, async t => {
   const { host, frames, metrics } = await hostFixture(t, ['event.read', 'event.filter'], [
     sendReady,
     `if (frame.type === 'event.filter') {
@@ -1039,6 +1039,8 @@ test('event observers and filters get projected input, never raw UID or mutable 
   ])
   host.start()
   await until(() => host.status().plugins[0].state === 'ready')
+  // Keep real worker I/O, but don't spend the hook deadline on process scheduling or fixture logging.
+  t.mock.timers.enable({ apis: ['setTimeout'] })
   const config = makeDummyConfig()
   const chat = makeEvent()
   assert.deepEqual(await host.beforeEvent(chat, config), {
@@ -1051,6 +1053,8 @@ test('event observers and filters get projected input, never raw UID or mutable 
   assert.equal(await host.beforeEvent(makeEvent({ text: 'skip' }), config), null)
   assert.equal(metrics.counters.get('drop.plugin_filter'), 1)
   assert.equal(metrics.counters.get('plugin.fixture.event.filter.ignored'), 3)
+  assert.equal(metrics.counters.has('plugin.fixture.event.filter.timeout'), false)
+  t.mock.timers.reset()
   assert.equal(host.beforeEvent(makeEvent({ text: 'replay' }), config, true), undefined)
   await until(async () => (await frames()).filter(f => f.type === 'event.received').length === 6)
   const seen = await frames()
@@ -1063,26 +1067,44 @@ test('event observers and filters get projected input, never raw UID or mutable 
   assert.deepEqual(host.modelTools(), [])
 })
 
-test('hooks have a bounded wait, reject wrong/late replies and release pending calls on stop', async t => {
+test('hooks have a bounded wait, reject wrong/late replies and release pending calls on stop', { timeout: 10_000 }, async t => {
   const { host, frames, metrics } = await hostFixture(t, ['event.filter', 'context.provide'], [
     sendReady,
     `if (frame.type === 'context.request') {
       send({type:'event.result', requestId:frame.requestId, action:'drop'})
       if (frame.text === 'bad') send({type:'context.result', requestId:frame.requestId, entries:[123]})
       if (frame.text === 'hit') send({type:'context.result', requestId:frame.requestId, entries:['  abc  ', 'abc', 'x'.repeat(300)]})
-      if (frame.text === 'late') setTimeout(() => send({type:'context.result',requestId:frame.requestId, entries:['stale']}), 120)
+      // Deliver the expired reply while the next lookup is pending, before its valid reply.
+      if (frame.text === 'late') input.prependOnceListener('line', () => {
+        send({type:'context.result', requestId:frame.requestId, entries:['stale']})
+      })
     }`,
   ])
   host.start()
   await until(() => host.status().plugins[0].state === 'ready')
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const expire = (hook: 'event.filter' | 'context.request') => {
+    const counter = 'plugin.fixture.' + hook + '.timeout'
+    t.mock.timers.tick(39)
+    assert.equal(metrics.counters.has(counter), false)
+    t.mock.timers.tick(1)
+    assert.equal(metrics.counters.get(counter), 1)
+  }
   const event = makeEvent()
-  assert.deepEqual(await host.beforeEvent(event, config), event)
-  assert.equal(metrics.counters.get('plugin.fixture.event.filter.timeout'), 1)
+  const filter = host.beforeEvent(event, config)
+  expire('event.filter')
+  assert.deepEqual(await filter, event)
   const lookup = (text: string) => host.references(makeEvent({ text }), new AbortController().signal)
   assert.deepEqual(await lookup('bad'), [])
-  assert.deepEqual(await lookup('late'), [])
+  assert.equal(metrics.counters.get('plugin.fixture.context.request.invalid'), 1)
+  const late = lookup('late')
+  // Both wrong-type replies must arrive before expiring the second request.
+  await until(() => metrics.counters.get('plugin.fixture.reply.unmatched') === 2)
+  expire('context.request')
+  assert.deepEqual(await late, [])
   assert.deepEqual(await lookup('hit'), ['abc', 'x'.repeat(160)])
-  await until(() => (metrics.counters.get('plugin.fixture.reply.unmatched') ?? 0) >= 4)
+  assert.equal(metrics.counters.get('plugin.fixture.reply.unmatched'), 4)
+  t.mock.timers.reset()
   const abort = new AbortController()
   const pending = host.references(event, abort.signal)
   abort.abort()
@@ -1090,6 +1112,7 @@ test('hooks have a bounded wait, reject wrong/late replies and release pending c
   const stop = lookup('stop')
   await host.control('fixture', 'stop')
   assert.deepEqual(await stop, [])
+  assert.equal(metrics.counters.get('plugin.fixture.context.request.timeout'), 1)
   assert.equal(host.beforeEvent(event, config), undefined)
   for (const frame of await frames()) {
     if (frame.type === 'context.request')
