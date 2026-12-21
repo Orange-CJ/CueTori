@@ -266,8 +266,11 @@ for await (const line of createInterface({input:process.stdin})) {
     }
     send(pcm)
     if (id === 'queued') { send(pcm); send(pcm); send(pcm); send({type:'full'}) }
-    if (id === 'ended') { send(end); send({type:'flushed'}) }
+    if (id === 'ended') send(end)
     if (id === 'bad-end') send({...end,samples:999})
+  } else if (type === 'flush') {
+    send(end)
+    send({type:'flushed'})
   } else if (type === 'cancel') {
     cancelling = true
     send({type:'cancelling'})
@@ -306,9 +309,8 @@ for (const reason of ['abort', 'abort-during-end', 'abort-after-end', 'exit']) {
   test(`a suspended Cosy iterator cannot detach its successor after ${reason}`, { timeout: 6000 }, async t => {
     const { engine, workerEvent } = await startFlowWorker(t)
     const old = new AbortController()
-    const flushed = reason.includes('end') ? workerEvent('flushed') : null
-    if (reason === 'abort-during-end') void workerEvent('end').then(() => old.abort())
-    const first = engine.synthesize(sentenceFor(flushed ? 'ended' : 'old'), old.signal)
+    const sentence = sentenceFor('old')
+    const first = engine.synthesize(sentence, old.signal)
     assert.equal((await first.next()).done, false)
     const pid = engine.pid
     if (reason === 'exit') {
@@ -316,7 +318,11 @@ for (const reason of ['abort', 'abort-during-end', 'abort-after-end', 'exit']) {
       engine['worker']!.child.kill()
       await ready
       assert.notEqual(engine.pid, pid)
-    } else if (flushed) {
+    } else if (reason.includes('end')) {
+      // Only release end once the iterator is suspended at its first PCM yield.
+      const flushed = workerEvent('flushed')
+      if (reason === 'abort-during-end') void workerEvent('end').then(() => old.abort())
+      await engine['worker']!.send({ type: 'flush', id: sentence.id, index: sentence.index })
       await flushed
       if (reason === 'abort-after-end') old.abort()
       assert.equal(old.signal.aborted, true)
