@@ -6,9 +6,9 @@ import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { isDeepStrictEqual } from 'node:util'
 import vm from 'node:vm'
-import { decodeModelPath, MAX_MODEL_JSON_BYTES, parseModelReferences, relativeAsset } from '../contracts/modelAssets.mjs'
+import { decodeModelPath, MAX_MODEL_JSON_BYTES, modelAssetMime, parseModelReferences, relativeAsset } from '../contracts/modelAssets.mjs'
 import { MAX_EMOTION_CONFIG_BYTES, parseEmotionConfig } from '../contracts/emotions-core.mjs'
-import { parseConfigJson, parseOptions } from '../server/config-source.mjs'
+import { modelImportLock, parseConfigJson, parseOptions } from '../server/config-source.mjs'
 
 export const EXTENDED_SIGNATURE_PARAMS = /** @type {const} */ ([
   'ParamBlush',
@@ -507,6 +507,7 @@ async function stageModel(candidate, prepared, explicitMap, manifest) {
       const dest = resolve(to, entry.name)
       if (entry.isDirectory()) await copyModelTree(child, dest)
       else if (entry.isFile()) {
+        if (!modelAssetMime(entry.name)) continue
         if (protectedMapPath && samePath(dest, mapFile)) {
           // Reserve the original entry in copy order, before Windows allocates another file's 8.3 alias.
           if (pendingMap && !(await checkOutput(dest))) {
@@ -541,6 +542,7 @@ async function stageModel(candidate, prepared, explicitMap, manifest) {
   if (result.relativePath !== null) {
     const file = resolve(candidate, relativeAsset(result.relativePath))
     actualMap = await realpath(file)
+    if (!modelAssetMime(actualMap)) throw new Error('不支持的表情映射文件类型')
     if (actualMap === actualModel || !samePath(mapFile, actualMap)) throw new Error('表情映射路径与模型资产冲突')
     const map = await readEmotionMapFile(file)
     const expected = explicitMap?.bytes ?? (protectedMapPath && await readFile(protectedMapPath))
@@ -655,6 +657,7 @@ async function prepareInputs(rootDir, options) {
     for (const asset of references.required) {
       const path = resolve(source, asset)
       if (!path.startsWith(source + sep) || !(await stat(path)).isFile()) throw new Error(`缺少模型资产：${asset}`)
+      if (!modelAssetMime(await realpath(path))) throw new Error('不支持的模型资产类型：' + asset)
     }
     const sourceMocFile = resolve(source, references.moc)
     const declaredRel = json.FileReferences.EmotionMap ?? null
@@ -751,7 +754,7 @@ export async function runPrepareAssets(argv = process.argv.slice(2), runOptions 
   const options = parseOptions(argv, ['--core', '--license', '--emotion-map', '--ref', '--model-dir'])
   const rootDir = await realpath(runOptions.rootDir ?? process.cwd())
   // Acquire before reading the current deployment. Never take over another writer's recovery files.
-  const work = join(rootDir, '.prepare-assets-lock')
+  const work = join(rootDir, modelImportLock)
   try {
     await mkdir(work, { mode: 0o700 })
   } catch (error) {

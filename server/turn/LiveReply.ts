@@ -26,7 +26,10 @@ export interface ActiveTurn {
   playback: PlaybackSession
   filteredWithoutReply?: boolean
   revoked?: boolean
+  // Edits affect prompts that could still be resent. Revocations also cover playback and commit.
   promptSources?: PromptSources
+  promptSealed?: boolean
+  sourceRevoked?: boolean
   retryUnplayedPaid?: boolean
 }
 
@@ -296,10 +299,10 @@ export class LiveReply {
           continuing = true
         } else if (event.type === 'response_headers' && (!tools.length || continuing)) {
           // Only tool selection can still issue a new request after receiving headers.
-          turn.promptSources = undefined
+          turn.promptSealed = true
         } else if (event.type === 'content_finished') {
           turn.tailAbort = modelAbort
-          turn.promptSources = undefined
+          turn.promptSealed = true
           watchdog.stop()
         }
         this.deps.observe('llm', { ...event, id: decision.id, elapsedMs: Math.round(now - turn.started) })
@@ -337,7 +340,7 @@ export class LiveReply {
           // Visible text belongs to the final answer. No prompt can be resent.
           if (event.type === 'text' && watchdog.firstText === null) {
             traces.note(decision.id, 'first_text')
-            turn.promptSources = undefined
+            turn.promptSealed = true
           }
           watchdog.token(event.type)
           if (event.type === 'reasoning') {
@@ -389,7 +392,7 @@ export class LiveReply {
     } finally {
       try {
         this.requestPhase = 'idle'
-        turn.promptSources = undefined
+        turn.promptSealed = true
         watchdog.stop()
         const deviceEndedOk = await (audioFinished ?? finishAudio(ending === 'done'))
         if (text.clamped) {
@@ -416,7 +419,7 @@ export class LiveReply {
         const captionOnly = !ok && !turn.abort.signal.aborted && playback.firstAccepted === null &&
           !text.blocked && hasCaption
         paidOutcome = text.blocked ? 'filtered' : ok ? 'replied' : ending === 'interrupted' ? 'interrupted' : 'failed'
-        if (!text.blocked && !turn.revoked && !requeuePaid && hasCaption) {
+        if (!text.blocked && !turn.revoked && !turn.sourceRevoked && !requeuePaid && hasCaption) {
           const delivery = said ? (playback.ended && !pipeline.hasSentenceFailure ? 'spoken' : 'partial')
             : captionOnly ? 'caption_only' : 'unconfirmed'
           this.deps.context.commit(
@@ -436,7 +439,7 @@ export class LiveReply {
           )
           traces.note(decision.id, 'committed', { memory: delivery })
         } else {
-          const memory = turn.revoked ? 'revoked' : text.blocked ? 'blocked' : requeuePaid ? 'retry' : 'no_caption'
+          const memory = turn.revoked || turn.sourceRevoked ? 'revoked' : text.blocked ? 'blocked' : requeuePaid ? 'retry' : 'no_caption'
           traces.note(decision.id, 'skipped', { memory })
         }
         if (!decision.proactive && !turn.revoked && !requeuePaid && ((ok && said) || text.blocked)) {

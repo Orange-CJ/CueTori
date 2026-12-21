@@ -77,7 +77,7 @@ export class TurnCoordinator {
       preview: voice => this.playLocal(randomUUID(), '你好，这是当前音色的试听。', voice, 'neutral'),
       memoryChanged: op => {
         this.deps.replyProvider?.invalidate()
-        if (this.active?.promptSources?.invalidatedBy(op)) this.invalidatePrompt()
+        if (!this.active?.promptSealed && this.active?.promptSources?.invalidatedBy(op)) this.invalidatePrompt()
       },
       settingsChanged: () => {
         this.deps.replyProvider?.invalidate()
@@ -543,9 +543,13 @@ export class TurnCoordinator {
       this.active.revoked = true
       if (!this.active.abort.signal.aborted) activeRemoved = 1
       this.interrupt('operator')
-    } else if (this.active !== null && stale && !this.active.abort.signal.aborted) {
-      this.invalidatePrompt()
-      activeRemoved = 1
+    } else if (this.active !== null && stale) {
+      // Even an already interrupted reply can still commit its confirmed, partial audio.
+      this.active.sourceRevoked = true
+      if (!this.active.abort.signal.aborted) {
+        this.invalidatePrompt()
+        activeRemoved = 1
+      }
     }
     const removed = windowRemoved + queueRemoved + activeRemoved
     const counted = removed > 0 ? removed : historyRemoved > 0 ? 1 : 0

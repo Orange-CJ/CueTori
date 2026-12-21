@@ -5,7 +5,8 @@ import { mkdir, readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { shutdownMs } from '../contracts/shutdown.mjs'
-import { defaultConfigPath, portableDataDir, readConfigSource, resolveBlivechatPort } from '../server/config-source.mjs'
+import { voiceSetupBase } from './setupCheck.mjs'
+import { portableDataDir, readConfigSource, resolveBlivechatPort } from '../server/config-source.mjs'
 import { controlExternalUrl, createOperatorHeaderFilter, exchangeVerifiedSession, probeKernelHealth } from './auth.mjs'
 import { buildManagedKernelArgs, desktopAppArgs, parseDesktopArgs } from './cli.mjs'
 import { desktopExitCode, stopManagedKernel } from './shutdown.mjs'
@@ -18,7 +19,7 @@ const studioArgs = setupRequested ? args.slice(1) : args
 const cli = parseDesktopArgs(makerOnly ? ['--rehearsal'] : studioArgs)
 if (setupRequested && (cli.configPath || cli.noKernel || cli.rehearsal))
   throw Error('--voice-setup requires a managed desktop with the default config')
-const firstVisit = Boolean(portableDataDir && !existsSync(defaultConfigPath) &&
+const firstVisit = Boolean(portableDataDir && voiceSetupBase() &&
   (setupRequested || (!args.length && !existsSync(cli.userDataDir))))
 const rehearsal = cli.rehearsal || firstVisit || setupRequested
 app.setName('CueTori')
@@ -217,7 +218,7 @@ app.on('before-quit', event => {
 
 if (owner) app.whenReady().then(async () => {
   if (configSource === null) {
-    if (setupRequested && (!firstVisit || existsSync(defaultConfigPath))) {
+    if (setupRequested && (!firstVisit || !voiceSetupBase())) {
       await dialog.showMessageBox(existingConfig)
       return exitApp()
     }
@@ -416,7 +417,13 @@ if (owner) app.whenReady().then(async () => {
     port,
     getSessionToken: () => operatorSessionToken,
   }))
-  for (const window of [stage, control, subtitle]) {
+  const demoQuery = demo ? '&demo=1' : ''
+  const pages = [
+    [stage, `${origin}/?mode=obs&desktop=1${demoQuery}`],
+    [control, `${origin}/operator?mode=operator&desktop=1${demoQuery}`],
+    [subtitle, `${origin}/subtitle?mode=subtitle&desktop=1`],
+  ]
+  for (const [window, page] of pages) {
     window.on('page-title-updated', event => event.preventDefault())
     window.webContents.setWindowOpenHandler(
       window === control
@@ -427,12 +434,12 @@ if (owner) app.whenReady().then(async () => {
           }
         : () => ({ action: 'deny' })
     )
-    const restrictOrigin = event => {
-      if (URL.parse(event.url)?.origin !== origin) event.preventDefault()
+    const restrictPage = event => {
+      if (event.url !== page) event.preventDefault()
     }
-    window.webContents.on('will-navigate', restrictOrigin)
-    window.webContents.on('will-frame-navigate', restrictOrigin)
-    window.webContents.on('will-redirect', restrictOrigin)
+    window.webContents.on('will-navigate', restrictPage)
+    window.webContents.on('will-frame-navigate', restrictPage)
+    window.webContents.on('will-redirect', restrictPage)
   }
   control.on('close', event => {
     if (shuttingDown) return
@@ -501,19 +508,19 @@ if (owner) app.whenReady().then(async () => {
           },
         },
         { type: 'separator' },
-        ...(portableDataDir && !cli.configPath && !existsSync(defaultConfigPath) && managedKernel ? [{
+        ...(portableDataDir && !cli.configPath && voiceSetupBase() && managedKernel ? [{
           label: '重启并配置语音…',
           click: async () => {
             if (promptingSetup || shuttingDown) return
             promptingSetup = true
             try {
-              if (existsSync(defaultConfigPath)) return await dialog.showMessageBox(control, existingConfig)
+              if (!voiceSetupBase()) return await dialog.showMessageBox(control, existingConfig)
               const { response } = await dialog.showMessageBox(control, {
                 type: 'question', message: '退出当前控制台并打开首次语音配置？',
                 detail: '这会停止本次内核和播报。', buttons: ['取消', '重启'], defaultId: 0, cancelId: 0,
               })
               if (response !== 1 || shuttingDown) return
-              if (existsSync(defaultConfigPath)) return await dialog.showMessageBox(control, existingConfig)
+              if (!voiceSetupBase()) return await dialog.showMessageBox(control, existingConfig)
               app.relaunch({ args: ['--voice-setup', ...args] })
               await exitApp(0)
             } catch (error) {
@@ -541,14 +548,9 @@ if (owner) app.whenReady().then(async () => {
     const item = appMenu.getMenuItemById('toggle-subtitle')
     if (item) item.checked = false
   })
-  const demoQuery = demo ? '&demo=1' : ''
   // Closing the stage can reject loadURL before Electron emits 'closed'.
   stage.once('close', onStageClose)
-  await Promise.all([
-    stage.loadURL(`${origin}/?mode=obs&desktop=1${demoQuery}`),
-    control.loadURL(`${origin}/operator?mode=operator&desktop=1${demoQuery}`),
-    subtitle.loadURL(`${origin}/subtitle?mode=subtitle&desktop=1`),
-  ])
+  await Promise.all(pages.map(([window, page]) => window.loadURL(page)))
   if (shuttingDown) return
   stage.off('close', onStageClose)
   if (!control.isDestroyed() && !control.isVisible()) control.show()

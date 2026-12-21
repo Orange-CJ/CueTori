@@ -11,6 +11,50 @@ import { baseSettings, makeDummyConfig, makeEvent } from './fixtures'
 import { saveMemory } from '../server/config'
 import { writeDelta, finishStream } from './fixtures/sse'
 import { setupCoordinator } from './fixtures/coordinator'
+import { firstSentence, setupTurn } from './fixtures/turn'
+
+for (const phase of ['headers', 'first text', 'device end', 'unrelated']) {
+  test('revocation tracks SC prompt sources through ' + phase, async t => {
+    const revoke = () => turn.coordinator.revokeEvents([phase === 'unrelated' ? 'other' : 'old-sc'])
+    let accepted = 0, requests = 0, referenced = false
+    const turn = await setupTurn(t, async (req, res) => {
+      let body = ''
+      for await (const chunk of req) body += chunk
+      referenced = body.includes('old-marker')
+      requests++
+      writeDelta(res, firstSentence)
+      finishStream(res)
+    }, {
+      observe(source, event) {
+        if (source === 'llm' && event.type === 'response_headers' && phase === 'headers') revoke()
+      },
+      replyProvider: phase === 'first text' ? {
+        ready: true, firstClauseChars: 7, invalidate() {}, recover: () => Infinity,
+        async *stream(prompt) {
+          referenced = JSON.stringify(prompt).includes('old-marker')
+          yield { type: 'text', delta: firstSentence.slice(0, 1) }
+          revoke()
+          yield { type: 'text', delta: firstSentence.slice(1) }
+          yield { type: 'done', finishReason: 'stop' }
+        },
+      } : undefined,
+      device: {
+        ready: true, pid: 0, filler: () => false, async cutoff() {},
+        async submit() { accepted++ },
+        async end() { revoke() },
+      },
+    })
+    turn.context.commit({ id: 'old', eventId: 'old-sc', ask: 'old-marker', said: 'reply', ending: 'done' })
+    const result = await turn.start(makeEvent({ id: 'current', tags: phase === 'device end' ? ['sc'] : ['chat'] }))
+    await turn.coordinator.waitForActiveTurn()
+    assert.equal(referenced, true)
+    assert.equal(requests, phase === 'first text' ? 0 : 1)
+    assert.equal(result.cancelled, phase !== 'unrelated')
+    assert.equal(accepted, phase === 'device end' || phase === 'unrelated' ? 1 : 0)
+    assert.deepEqual(turn.context.getMemorySnapshot().pairs.map(p => p.eventId),
+      phase === 'unrelated' ? ['old-sc', 'current'] : [])
+  })
+}
 
 test('ContextManager persists recent history and the failed summary batch separately', async () => {
   let summaryCalls = 0

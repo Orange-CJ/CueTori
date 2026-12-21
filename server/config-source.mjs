@@ -10,6 +10,7 @@ export const portableDataDir = process.versions.electron &&
   relative(join(bin, 'resources', 'app'), fileURLToPath(new URL('..', import.meta.url))) === ''
   ? join(bin, 'data') : undefined
 export const defaultConfigPath = join(portableDataDir ?? '', 'config.local.json')
+export const modelImportLock = '.prepare-assets-lock'
 
 /** @param {string | undefined} configured */
 export function cudaDirectories(configured) {
