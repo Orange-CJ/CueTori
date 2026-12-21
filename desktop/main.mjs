@@ -100,10 +100,28 @@ async function forceStop(child) {
   }
 }
 
+async function waitForClose(pending, name, timeoutMs) {
+  let timer
+  try {
+    await Promise.race([pending, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(Error('close timeout after ' + timeoutMs + ' ms')), timeoutMs)
+    })])
+    return true
+  } catch (error) {
+    console.error(name, String(error))
+    return false
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 async function exitApp(code = 0, failure = null) {
   if (shuttingDown) return
   shuttingDown = true
-  if (stopRehearsal) await stopRehearsal()
+  if (stopRehearsal) {
+    const drained = await waitForClose(stopRehearsal(), 'desktop.rehearsal', 5000)
+    if (!drained) code ||= 1
+  }
   const child = managedKernel
   managedKernel = null
   const started = performance.now()
@@ -111,17 +129,7 @@ async function exitApp(code = 0, failure = null) {
   const stopped = performance.now()
   if (result !== null && result.code !== 0) console.error('desktop.kernel.shutdown', result)
   // Child exit can precede the last pipe reads and the log file's close event.
-  let timer
-  try {
-    await Promise.race([kernelLogClosed, new Promise(done => {
-      timer = setTimeout(() => {
-        console.error('desktop.log close timeout')
-        done()
-      }, 2000)
-    })])
-  } finally {
-    clearTimeout(timer)
-  }
+  await waitForClose(kernelLogClosed, 'desktop.log', 2000)
   const exitCode = desktopExitCode(code, result)
   if (child !== null) console.log(JSON.stringify({
     type: 'desktop.stopped', kernelMs: Math.round(stopped - started),
@@ -197,7 +205,7 @@ async function startManagedKernel(port) {
 
 app.on('before-quit', event => {
   // Closing the last window can request quit twice. Only exitApp may
-  // finish shutdown, after the pending voice job has released its files.
+  // finish shutdown after the voice job drains or reaches its deadline.
   event.preventDefault()
   void exitApp(0)
 })
