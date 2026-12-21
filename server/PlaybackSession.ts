@@ -1,4 +1,5 @@
 import type { AudioChunk, Sentence } from '../contracts/index'
+import type { TraceRecorder } from './TraceRecorder'
 import type { DeviceSink } from './DeviceSink'
 import type { TTSPipeline } from './TTSPipeline'
 
@@ -21,21 +22,26 @@ export class PlaybackSession {
     private readonly id: string,
     private readonly device: PlaybackDevice,
     private readonly onStopped?: () => void,
+    private readonly traces?: TraceRecorder,
   ) {}
 
   get stopped(): boolean { return this.stopping !== null }
 
   cutoff(): Promise<void> {
-    if (!this.stopping) this.cutoffAt = performance.now()
+    if (!this.stopping) {
+      this.cutoffAt = performance.now()
+      this.traces?.note(this.id, 'cutoff')
+    }
     return this.stopping ??= this.device.cutoff(this.id).then(this.onStopped)
   }
 
   played(ts: number, index?: number): void {
     const now = performance.now()
-    this.firstAccepted ??= now
+    this.accepted(now)
     // Device timestamps include the DAC delay and the frame's offset in the output buffer.
     const at = now + (ts - Date.now())
     this.firstPlayout ??= at
+    this.traces?.note(this.id, 'playout', { segmentIndex: index, delayMs: Math.max(0, at - now) })
     if (index !== undefined && !this.starts.has(index)) this.starts.set(index, at)
   }
 
@@ -49,7 +55,11 @@ export class PlaybackSession {
     return pipeline.synthesizedBefore(before)
   }
 
-  private accepted = () => { this.firstAccepted ??= performance.now() }
+  private accepted = (now?: number) => {
+    if (this.firstAccepted !== null) return
+    this.firstAccepted = now ?? performance.now()
+    this.traces?.note(this.id, 'accepted')
+  }
 
   async pump(
     pipeline: TTSPipeline,
@@ -65,6 +75,7 @@ export class PlaybackSession {
       if (!chunk.samples.length) continue
       if (this.firstPcm === null) {
         this.firstPcm = performance.now()
+        this.traces?.note(this.id, 'submit', { segmentIndex: chunk.sentence.index })
         onFirstPcm?.(this.firstPcm)
       }
       const accepted = await this.device.submit(chunk, chunk.sentence, pipeline.playbackSignal, this.accepted)
@@ -79,6 +90,9 @@ export class PlaybackSession {
   async finish(pipeline: TTSPipeline): Promise<boolean> {
     this.ended = !this.stopped && this.firstPcm !== null && !pipeline.playbackSignal.aborted &&
       (await this.device.end(this.id)) !== false
+    if (this.ended) this.traces?.note(this.id, 'ended')
+    else if (!this.stopped && this.firstPcm !== null && !pipeline.playbackSignal.aborted)
+      this.traces?.note(this.id, 'end_failed')
     // Callers must check for a cutoff again in the same tick that publishes the result.
     return this.ended && !this.stopped && !pipeline.playbackSignal.aborted && !pipeline.hasSentenceFailure && this.device.ready
   }

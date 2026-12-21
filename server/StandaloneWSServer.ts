@@ -1,3 +1,4 @@
+import { traceFilters, traceIdPattern } from '../contracts/trace'
 import { serveStatic } from './static'
 import { Live2DComponents } from './live2dComponents'
 import { validSummary } from '../contracts/summary'
@@ -624,6 +625,17 @@ export class StandaloneWSServer {
         return
       }
       res.setHeader('Content-Type', 'application/json')
+      const id = url.searchParams.get('trace')
+      const filter = url.searchParams.get('traces')
+      if (id !== null || filter !== null) {
+        const { traces } = this.options.metrics
+        const view = traceFilters.find(name => name === filter)
+        if (id !== null && filter === null && traceIdPattern.test(id))
+          res.end(JSON.stringify({ trace: traces.read(id) }))
+        else if (id === null && view) res.end(JSON.stringify({ traces: traces.list(view) }))
+        else { res.writeHead(400); res.end() }
+        return
+      }
       if (url.searchParams.get('diagnostics') === '1' && this.options.getDiagnostics) {
         const diagnostics: OperatorDiagnostics = {
           ...this.options.getDiagnostics(),

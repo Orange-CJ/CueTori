@@ -41,8 +41,10 @@ export class ReplyQueue {
   }
 
   settle(event: WorldEvent, outcome: PaidOutcome): void {
-    if (priority(event) < 3) return
+    if (priority(event) < 3) return this.metrics.traces.finish(event, outcome)
     const row = { ...describe(event, randomUUID()), outcome, at: Date.now() }
+    this.metrics.traces.link(event, row.id)
+    this.metrics.traces.finish(event, outcome)
     if (outcome === 'revoked') row.nickname = row.text = ''
     this.recent.unshift({ eventId: normalizeEventId(event.id), row })
     if (this.recent.length > replyLimits.history) this.recent.pop()
@@ -67,7 +69,14 @@ export class ReplyQueue {
   find(id: string): Decision | undefined { return this.items.find(item => item.id === id) }
   isPinned(item: Decision): boolean { return this.pinned === item }
 
+  setPaused(paused: boolean): void {
+    if (paused !== this.paused)
+      for (const item of this.items) this.metrics.traces.note(item.selected, paused ? 'paused' : 'resumed')
+    this.paused = paused
+  }
+
   pin(item: Decision, enabled: boolean): void {
+    this.metrics.traces.note(item.selected, enabled ? 'pin' : 'unpin')
     if (enabled) this.pinned = item
     else if (this.pinned === item) this.pinned = null
     this.sort()
@@ -86,14 +95,20 @@ export class ReplyQueue {
   }
 
   private recordDiscard(item: Decision, reason: DiscardReason): void {
+    if (item.priority < 3) this.metrics.traces.finish(item.selected, reason === 'operator' ? 'cancelled' : reason)
+    else this.metrics.traces.note(item.selected, reason)
     this.metrics.count('drop.' + reason)
     this.metrics.count('queue.discarded_inputs', 1 + item.others.length)
+    if (item.priority < 3) return
     this.settle(item.selected, reason === 'pending_expired' ? 'expired' : reason === 'operator' ? 'cancelled'
       : reason === 'llm_auth' ? 'failed' : 'overflow')
   }
 
   clear(reason: 'operator' | 'llm_auth'): void {
-    for (const item of this.items.slice()) this.discard(item, reason)
+    for (const item of this.items.slice()) {
+      if (reason === 'operator') this.metrics.traces.note(item.selected, 'clear')
+      this.discard(item, reason)
+    }
   }
 
   expire(now: number): void {
@@ -103,6 +118,7 @@ export class ReplyQueue {
   revoke(ids: Set<string>): number {
     for (const { eventId, row } of this.recent) {
       if (!ids.has(eventId)) continue
+      this.metrics.traces.finish(row.id, 'revoked')
       row.outcome = 'revoked'
       row.text = row.nickname = ''
     }
@@ -140,6 +156,7 @@ export class ReplyQueue {
         if (!merged) continue
         const first = this.comparePaid(decision, item) < 0 ? incoming : queued
         this.paidOrder.set(merged, this.paidOrder.get(first)!)
+        this.metrics.traces.merge(queued, incoming, merged)
         item.selected = merged
         item.firstArrived = Math.min(firstArrival(item), firstArrival(decision))
         if (decision.arrived >= item.arrived) {
@@ -157,12 +174,14 @@ export class ReplyQueue {
         (incoming.uid !== null && item.selected.uid === incoming.uid))
       if (conflicts.some(item => item === this.pinned || rank(item) > rank(decision)) ||
           (rank(decision) === recentViewerRank && chats.some(item => rank(item) >= 0))) {
-        this.metrics.count('drop.pending_lower_priority')
-        this.metrics.count('queue.discarded_inputs', 1 + decision.others.length)
+        this.recordDiscard(decision, 'pending_lower_priority')
         return false
       }
       for (const item of conflicts) this.discard(item, 'pending_replaced')
     }
+    this.metrics.traces.link(incoming, decision.id)
+    this.metrics.traces.note(incoming, 'queued')
+    if (this.paused) this.metrics.traces.note(incoming, 'paused')
     this.items.push(decision)
     this.sort()
     if (this.items.length > replyLimits.pending ||

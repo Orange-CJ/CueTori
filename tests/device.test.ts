@@ -1,4 +1,6 @@
 import test from 'node:test'
+import { randomUUID } from 'node:crypto'
+import { PlaybackSession } from '../server/PlaybackSession'
 import assert from 'node:assert/strict'
 import { EventEmitter, once } from 'node:events'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
@@ -11,7 +13,7 @@ import { Window } from '../server/Window'
 import { Metrics } from '../server/Metrics'
 import { DeviceSink } from '../server/DeviceSink'
 import { WorkerProcess } from '../server/WorkerProcess'
-import { baseSettings, makeDummyConfig, waitForWorker } from './fixtures'
+import { baseSettings, makeDummyConfig, makeEvent, waitForWorker } from './fixtures'
 import { setTimeout as delay } from 'node:timers/promises'
 
 test('DeviceSink rejects fractional credit and non-finite device clocks', async () => {
@@ -27,6 +29,40 @@ test('DeviceSink rejects fractional credit and non-finite device clocks', async 
       await assert.rejects(sink['receive'](worker, { type, id: 'x', frames: [0], ts: 1, latencyMs: 0, [field]: Infinity }), /invalid/)
     }
   }
+})
+
+test('tracing includes same-emotion playout and only acknowledges a real cutoff frame', async () => {
+  const metrics = new Metrics()
+  const event = makeEvent()
+  const id = randomUUID()
+  metrics.traces.receive(event, false)
+  metrics.traces.start(event, id)
+  let transitions = 0
+  const sink = new DeviceSink(makeDummyConfig(), metrics, frame => {
+    if (frame.type === 'playback_start') {
+      transitions++
+      playback.played(frame.ts, frame.index)
+    }
+  }, undefined, null, { onSameEmotionStart: (_id, index, ts) => playback.played(ts, index) })
+  const playback = new PlaybackSession(id, sink, undefined, metrics.traces)
+  const worker = Object.create(WorkerProcess.prototype)
+  worker.send = async () => {}
+  sink['worker'] = worker
+  await sink['receive'](worker, { type: 'ready' })
+  await sink['receive'](worker, { type: 'capacity', samples: 2 })
+  for (const index of [0, 1]) {
+    await sink.submit({ samples: Float32Array.of(0.5), sampleRate: 48000 },
+      { id, index, text: '测试', emotion: 'neutral' }, AbortSignal.timeout(1000))
+    await sink['receive'](worker, { type: 'played', id, index, ts: Date.now(), latencyMs: 0 })
+  }
+  assert.equal(transitions, 1)
+  const steps = metrics.traces.read(id)!.steps
+  assert.deepEqual(steps.filter(s => s.code === 'playout').map(s => s.segmentIndex), [0, 1])
+  const done = playback.cutoff()
+  assert.equal(steps.at(-1)?.code, 'cutoff')
+  await sink['receive'](worker, { type: 'cutoff_done', id })
+  await done
+  assert.equal(steps.at(-1)?.code, 'cutoff_done')
 })
 
 test('concurrent cutoffs share one acknowledgement and revoke pending submits', async () => {

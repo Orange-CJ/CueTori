@@ -88,22 +88,26 @@ export class Window {
   }
   accept(event: WorldEvent): void {
     if (event.tags.includes('sc') && this.isEventRevoked(event.id)) {
+      this.metrics.traces.receive(event, priority(event) >= 3, 'revoked')
       this.metrics.count('drop.revoked')
       return
     }
     const id = normalizeEventId(event.id)
     if (this.ids.has(id)) {
       this.rememberId(id)
+      this.metrics.traces.receive(event, false, 'duplicate')
       this.metrics.count('drop.duplicate_id')
       return
     }
     this.rememberId(id)
+    this.metrics.traces.receive(event, priority(event) >= 3)
     const arrived = performance.now()
     if (!this.beforeEvent) return this.admit(event, arrived)
 
     // Dispatch concurrently but admit in input order. Bound the queue even during bursts.
     if (this.filtering.length >= 64) {
       this.metrics.count('plugin.filter.overflow')
+      this.metrics.traces.note(this.filtering[0].original, 'filter_overflow')
       this.filtering[0].abort.abort()
       this.filtering[0].result = this.filtering[0].original
       this.drainFilters()
@@ -111,6 +115,7 @@ export class Window {
     const abort = new AbortController()
     const check = this.beforeEvent(event, abort.signal)
     if (!check && this.filtering.length === 0) return this.admit(event, arrived)
+    if (check) this.metrics.traces.note(event, 'filter_start')
     const slot: PendingInput = { original: event, arrived, abort }
     this.filtering.push(slot)
     const finish = (result: WorldEvent | null) => {
@@ -120,7 +125,10 @@ export class Window {
       if (!this.hasCandidates) this.filtersEmpty?.()
     }
     if (check) void check.then(finish, error => {
-      if (!abort.signal.aborted) console.error('plugin.filter', String(error))
+      if (!abort.signal.aborted) {
+        this.metrics.traces.note(event, 'filter_error')
+        console.error('plugin.filter', String(error))
+      }
       finish(event)
     })
     else finish(event)
@@ -128,9 +136,17 @@ export class Window {
   private drainFilters(): void {
     while (this.filtering[0]?.result !== undefined) {
       const { result, original, arrived } = this.filtering.shift()!
-      if (result) this.admit(result, arrived)
-      else this.onRemoved?.(original, 'filtered')
+      if (result) {
+        this.metrics.traces.adopt(original, result)
+        this.metrics.traces.note(result, 'filter_pass')
+        this.admit(result, arrived)
+      } else this.removed(original, 'filtered')
     }
+  }
+  private removed(event: WorldEvent, reason: 'cancelled' | 'revoked' | 'filtered'): void {
+    if (reason === 'cancelled') this.metrics.traces.note(event, 'clear')
+    this.metrics.traces.finish(event, reason)
+    this.onRemoved?.(event, reason)
   }
   private admit(event: WorldEvent, arrived: number): void {
     const now = performance.now()
@@ -140,6 +156,7 @@ export class Window {
       eventPrio === 0 &&
       now - (this.replied.get(event.uid) ?? -Infinity) < initial.viewerCooldownMs
     ) {
+      this.metrics.traces.finish(event, 'recent_viewer')
       this.metrics.count('drop.recent_viewer')
       return
     }
@@ -148,12 +165,14 @@ export class Window {
       for (const slot of this.candidates) {
         const merged = mergeGiftEvent(slot[0], event)
         if (!merged) continue
+        this.metrics.traces.merge(slot[0], event, merged)
         slot[0] = merged
         this.metrics.count('window.gift_merged')
         this.metrics.count('window.compressed')
         return
       }
     } else if (event.uid !== null && this.candidates.some(([x]) => x.uid === event.uid && priority(x) >= 3)) {
+      this.metrics.traces.finish(event, 'compressed')
       this.metrics.count('window.compressed')
       return
     }
@@ -164,10 +183,12 @@ export class Window {
         const previous = slot.findIndex(x => x.uid === event.uid)
         if (previous === -1) continue
         if (selectionRank(slot[previous]) > selectionRank(event, eventPrio)) {
+          this.metrics.traces.finish(event, 'compressed', slot[previous])
           this.metrics.count('window.compressed')
           return
         }
         // One vote per known viewer, including retries of the exact same text.
+        this.metrics.traces.finish(slot[previous], 'compressed', event)
         slot.splice(previous, 1)
         if (slot.length || slot === same) break
         if (same) {
@@ -188,7 +209,7 @@ export class Window {
     if (same) {
       same.unshift(event)
       same.sort((a, b) => selectionRank(b) - selectionRank(a))
-      if (same.length > initial.windowSize) same.pop()
+      if (same.length > initial.windowSize) this.metrics.traces.finish(same.pop()!, 'compressed', same[0])
       this.metrics.count('window.compressed')
       return
     }
@@ -217,14 +238,14 @@ export class Window {
     this.filtering = this.filtering.filter(slot => {
       if (!idSet.has(normalizeEventId(slot.original.id))) return true
       slot.abort.abort()
-      this.onRemoved?.(slot.original, 'revoked')
+      this.removed(slot.original, 'revoked')
       return false
     })
     let removed = before - this.filtering.length
     this.candidates = this.candidates.map(slot => slot.filter(candidate => {
       if (!idSet.has(normalizeEventId(candidate.id))) return true
       removed++
-      this.onRemoved?.(candidate, 'revoked')
+      this.removed(candidate, 'revoked')
       return false
     })).filter(slot => slot.length > 0)
     if (this.candidates.length === 0 && this.timer !== null) {
@@ -270,6 +291,14 @@ export class Window {
       ([a], [b]) => this.effectivePriority(b, now) - this.effectivePriority(a, now)
     )
     this.candidates = []
+    const traces = this.metrics.traces
+    traces.note(winner[0], 'selected')
+    for (const peer of winner.slice(1)) traces.finish(peer, 'compressed', winner[0])
+    for (const [first, ...same] of others) {
+      if (priority(first) >= 3) traces.note(first, 'selected')
+      else traces.finish(first, 'peer', winner[0])
+      for (const peer of same) traces.finish(peer, 'compressed', first)
+    }
     this.metrics.sample('arrivalToDecision', now - this.arrived)
     this.decide({
       id: this.id,
@@ -293,10 +322,10 @@ export class Window {
   discard(): string | null {
     for (const slot of this.filtering) {
       slot.abort.abort()
-      this.onRemoved?.(slot.original, 'cancelled')
+      this.removed(slot.original, 'cancelled')
     }
     for (const slot of this.candidates)
-      for (const candidate of slot) this.onRemoved?.(candidate, 'cancelled')
+      for (const candidate of slot) this.removed(candidate, 'cancelled')
     this.filtering = []
     if (this.timer !== null) {
       clearTimeout(this.timer)

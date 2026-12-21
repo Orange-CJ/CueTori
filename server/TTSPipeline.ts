@@ -1,4 +1,5 @@
 import { addAbortListener } from 'node:events'
+import type { TraceRecorder } from './TraceRecorder'
 import { audioFormat, initial, type AudioChunk, type EmotionTag, type Sentence } from '../contracts/index'
 import { Channel, type SentenceEngine, type Submit } from './types'
 import type { Config } from './config'
@@ -68,7 +69,8 @@ export class TTSPipeline {
     private readonly playback: PlaybackConfig,
     private readonly observe: (event: Record<string, unknown>) => void = () => {},
     private readonly firstBufferSec = engine.firstBufferSec ?? 0,
-    private readonly speechSafety?: { filter: ContentSafetyFilter; onBlock: () => void }
+    private readonly speechSafety?: { filter: ContentSafetyFilter; onBlock: () => void },
+    private readonly traces?: TraceRecorder,
   ) {
     // Stop producers and device waits on failure without cancelling the caption stream.
     this.playbackSignal = AbortSignal.any([signal, this.failure])
@@ -164,15 +166,21 @@ export class TTSPipeline {
       return true
     })
     this.synthesisStartedAt ??= performance.now()
+    this.traces?.note(sentence.id, 'synthesis', { segmentIndex: sentence.index })
     for await (const chunk of this.engine.synthesize(sentence, signal, () => { failed = true }, this.fail, allowSpeech)) {
-      if (chunk.samples.length) this.firstRawPcmAt ??= performance.now()
+      if (chunk.samples.length && !samples) {
+        this.firstRawPcmAt ??= performance.now()
+        this.traces?.note(sentence.id, 'raw_pcm', { segmentIndex: sentence.index })
+      }
       samples += chunk.samples.length
       yield chunk
     }
     if (signal.aborted) return
     if (samples > 0) this.speechTail = nextTail
-    if (failed || samples === 0) this.incomplete = true
-    else this.synthesized.set(sentence.index, sentence.text)
+    if (failed || samples === 0) {
+      this.incomplete = true
+      this.traces?.note(sentence.id, 'synthesis_failed', { segmentIndex: sentence.index })
+    } else this.synthesized.set(sentence.index, sentence.text)
   }
   private async *adaptive(sentence: Sentence): AsyncGenerator<AudioChunk> {
     if (this.signal.aborted) return

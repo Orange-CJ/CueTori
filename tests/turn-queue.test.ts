@@ -109,6 +109,9 @@ test('an expired SC retry cannot displace a fresh paid reply from a full queue',
   const { waiting, recentPaid } = c.operatorStatus
   assert.deepEqual(waiting.map(row => row.text), fresh)
   assert.deepEqual(recentPaid.map(row => [row.text, row.outcome]), [['旧留言', 'expired']])
+  const trace = turn.metrics.traces.read(recentPaid[0].id)!
+  assert.equal(trace.attempts, 1)
+  assert.deepEqual(trace.steps.slice(-3).map(s => s.code), ['retry', 'pending_expired', 'expired'])
   assert.equal(turn.metrics.counters.get('drop.pending_expired'), 1)
   assert.equal(turn.metrics.counters.get('queue.discarded_inputs'), 1)
 })

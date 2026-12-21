@@ -3,7 +3,8 @@ import { Activity, Timer } from 'lucide-react'
 import { timingStages, type OperatorDiagnostics, type TimingStage } from '../../../contracts/diagnostics'
 import type { StageModel } from '../bus'
 import { inputStateLabel, llmLabels, watchDiagnostics } from '../state/diagnostics'
-import { StatusPill, StudioCard, StudioSelect } from '../ui/primitives'
+import { TracePanel } from './TracePanel'
+import { StatusPill, StudioButton, StudioCard, StudioSelect } from '../ui/primitives'
 import type { PanelContext } from './shared'
 
 const stages: Record<TimingStage, string> = {
@@ -30,10 +31,10 @@ function ms(value: number | null) {
   return value === null ? '—' : value > 0 && value < 1 ? '<1' : String(Math.round(value))
 }
 
-type Selection = { pin: string; setPin: (id: string) => void }
+type Selection = { setTrace?: (id: string) => void; pin: string; setPin: (id: string) => void }
 type Snapshot = { data: OperatorDiagnostics; notice?: string }
 
-export function DiagnosticsReadout({ data, stage, pin, setPin, notice }: Snapshot & Selection & { stage: StageModel | null }) {
+export function DiagnosticsReadout({ data, stage, pin, setPin, notice, setTrace }: Snapshot & Selection & { stage: StageModel | null }) {
   const { timing: { turns, percentiles }, input, tts, device, memory } = data
   const latest = turns.at(-1)
   const pinned = turns.find(turn => turn.id === pin)
@@ -53,6 +54,10 @@ export function DiagnosticsReadout({ data, stage, pin, setPin, notice }: Snapsho
       <StudioCard title="首声耗时" icon={<Timer />} badge={
         notice ? <StatusPill label={notice} tone="warn" /> : <StatusPill label={`最近 ${turns.length} / 100 轮`} />
       }>
+        {setTrace && <div className="queue-actions">
+          <StudioButton size="sm" onClick={() => setTrace('recent')}>事件追踪</StudioButton>
+          {turn && <StudioButton size="sm" onClick={() => setTrace(turn.id)}>查看本轮追踪</StudioButton>}
+        </div>}
         {turn && latest ? (
           <>
             <StudioSelect aria-label="查看轮次" title={turn.id} value={pinned?.id ?? ''} onChange={e => setPin(e.currentTarget.value)}>
@@ -90,7 +95,7 @@ export function DiagnosticsReadout({ data, stage, pin, setPin, notice }: Snapsho
         ) : <p className="m-0 text-slate-400">等待首轮对话结束。</p>}
       </StudioCard>
 
-      <StudioCard title="运行状态" icon={<Activity />} badge={
+      <StudioCard title="实时运行状态" icon={<Activity />} badge={
         notice ? <StatusPill label="上次数据" tone="warn" /> : <StatusPill label="内核已连接" tone="ok" />
       }>
         <dl className="diagnostic-status">
@@ -114,7 +119,14 @@ export function DiagnosticsReadout({ data, stage, pin, setPin, notice }: Snapsho
   )
 }
 
-export function DiagnosticsPanel({ ctx, ...selection }: { ctx: PanelContext } & Selection) {
+export function DiagnosticsPanel({ ctx, trace, setTrace, ...selection }: {
+  ctx: PanelContext; trace?: string
+} & Selection) {
+  return trace && setTrace ? <TracePanel key={trace} ctx={ctx} view={trace} change={setTrace} />
+    : <LiveDiagnostics ctx={ctx} {...selection} setTrace={setTrace} />
+}
+
+function LiveDiagnostics({ ctx, ...selection }: { ctx: PanelContext } & Selection) {
   const [state, setState] = useState<Snapshot | keyof typeof messages>(ctx.connected ? 'loading' : 'offline')
   const [stage, setStage] = useState(ctx.stageModel ?? null)
   useEffect(() => watchDiagnostics(ctx, next => {

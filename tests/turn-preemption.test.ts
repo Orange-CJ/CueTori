@@ -60,6 +60,10 @@ test('a paid turn waiting for first device credit can still be preempted and rep
   }
   assert.deepEqual(turn.coordinator.operatorStatus.recentPaid.map(r => [r.kind, r.outcome]),
     [['gift', 'replied'], ['sc', 'replied']])
+  const [gift, sc] = turn.coordinator.operatorStatus.recentPaid.map(row => turn.metrics.traces.read(row.id)!)
+  assert.equal(gift.attempts, 2)
+  assert.equal(gift.steps.find(s => s.code === 'priority')?.relatedTraceId, sc.traceId)
+  assert.equal(sc.steps.find(s => s.code === 'preempt')?.relatedTraceId, gift.traceId)
 })
 
 test('a gift with a partially written PCM chunk finishes before the waiting SC', async t => {

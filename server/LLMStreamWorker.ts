@@ -17,7 +17,7 @@ import { ToolRound, sumUsage, type CompletionMessage, type ModelTool } from './P
 export type RequestTrace =
   | { type: 'request'; attempt: number }
   | { type: 'socket'; reused: boolean }
-  | { type: 'tls_ready' | 'request_flushed' | 'first_bytes' | 'response_progress' | 'tool_tail' | 'content_finished' }
+  | { type: 'tls_ready' | 'request_flushed' | 'first_bytes' | 'response_progress' | 'tool_tail' | 'tools_start' | 'tools_done' | 'content_finished' }
   | { type: 'response_headers'; status: number | undefined }
   | { type: 'transport_error'; code: string }
 type TraceRequest = (event: RequestTrace) => void
@@ -328,7 +328,9 @@ export class LLMStreamWorker implements StreamEngine {
       if (this.signal.aborted) return
       let continuation: CompletionMessage[]
       try {
+        this.trace({ type: 'tools_start' })
         continuation = await round.continue(messages, this.signal)
+        this.trace({ type: 'tools_done' })
       } catch {
         if (!this.signal.aborted) yield invalidToolRound()
         return
