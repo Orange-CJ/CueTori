@@ -18,6 +18,7 @@ import { Window } from '../server/Window'
 import { TraceTimeline } from '../web/src/panels/TracePanel'
 import { isTracePage, traceJsonl } from '../web/src/state/trace'
 import { makeEvent } from './fixtures'
+import { fixtureDir } from './fixtures/workspace'
 import { firstSentence, setupTurn } from './fixtures/turn'
 import { writeDelta, finishStream } from './fixtures/sse'
 
@@ -151,6 +152,31 @@ test('recap reports a failed device end without credit for the caption', async t
   assert.equal(session.counts.spoken, 0)
   assert.equal(session.counts.failed, 1)
 })
+
+for (const recover of [false, true]) {
+  test(recover ? 'recap retries a failed live save on exit' : 'recap rejects a failed final save after tolerating live errors', async t => {
+    const { recap } = new Metrics()
+    const dir = join(await fixtureDir(t), 'runtime')
+    await recap.open(dir, false)
+    await writeFile(dir, 'block directory creation')
+    assert.ok(await recap.command({ action: 'start', id: null }))
+    assert.equal(recap.page().storage, 'failed')
+    recap.receive('chat', false, false)
+    assert.equal(recap.page().sessions[0].counts.chat, 1)
+
+    if (!recover) {
+      await assert.rejects(recap.close(), /Final recap save failed/)
+      await recap.close()
+      return
+    }
+    await rm(dir)
+    await recap.close()
+    assert.equal(recap.page().storage, 'ok')
+    const [saved] = JSON.parse(await readFile(join(dir, 'recaps.json'), 'utf8'))
+    assert.equal(saved.status, 'exit')
+    assert.equal(saved.counts.chat, 1)
+  })
+}
 
 test('a corrupt recap is isolated from the operator and never overwritten', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'cuetori-bad-recap-'))

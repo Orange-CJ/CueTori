@@ -254,8 +254,10 @@ export class StreamRecap {
   }
 
   async close() {
+    if (!this.directory) return
     if (this.active) this.end('exit')
     if (this.sessions.length && !this.automatic) await this.save()
     this.directory = undefined
+    if (this.storage === 'failed') throw new Error('Final recap save failed')
   }
 }
