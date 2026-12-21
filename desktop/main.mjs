@@ -25,14 +25,36 @@ app.setName('CueTori')
 app.setPath('userData', rehearsal ? resolve(cli.runtimeDir, 'rehearsal-profile') : cli.userDataDir)
 
 // Only offline windows sharing this profile compete for the lock.
-const owner = !rehearsal || app.requestSingleInstanceLock()
+const mode = makerOnly ? 'maker' : firstVisit || setupRequested ? 'setup' : 'rehearsal'
+const owner = !rehearsal || app.requestSingleInstanceLock({ mode })
 if (!owner) app.exit(0)
-if (rehearsal && owner) app.on('second-instance', () => {
-  const [window] = BrowserWindow.getAllWindows()
-  if (!window) return
-  if (window.isMinimized()) window.restore()
-  window.focus()
-})
+if (rehearsal && owner) {
+  const labels = { maker: '制作音色', setup: '首次语音配置', rehearsal: '离线试播' }
+  let notifying = false
+  app.on('second-instance', async (_event, _argv, _cwd, data) => {
+    if (shuttingDown) return
+    const [window] = BrowserWindow.getAllWindows()
+    if (window?.isMinimized()) window.restore()
+    window?.focus()
+    // The second launch can explain a conflict, never change this window's IPC access.
+    if (data?.mode === mode || notifying) return
+    const notice = {
+      type: 'info', message: '当前已打开「' + labels[mode] + '」。',
+      detail: data?.mode === 'setup'
+        ? '请先关闭当前窗口，再打开 CueTori。可在试播页选择「首次语音配置」，或在控制台的「窗口」菜单选择「重启并配置语音」。'
+        : '请先关闭当前窗口，再重新打开需要的功能。',
+    }
+    notifying = true
+    try {
+      if (window) await dialog.showMessageBox(window, notice)
+      else await dialog.showMessageBox(notice)
+    } catch (error) {
+      console.error('desktop.second-instance', String(error))
+    } finally {
+      notifying = false
+    }
+  })
+}
 let stopRehearsal
 
 const {
