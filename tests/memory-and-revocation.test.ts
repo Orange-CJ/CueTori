@@ -840,7 +840,7 @@ test('shutdown retries an in-flight failure and waits for a revoke arriving duri
   assert.deepEqual(writes.at(-1)?.revokedEventIds, ['A', 'B'])
 })
 
-test('SC revocation removes matching window, paid queue and chat entries while another viewer finishes', async t => {
+test('queued revocations spare a playing gift, but revoking its prompt history cuts it off without replay', async t => {
   const context = new ContextManager(async () => '', undefined, contextOptions)
   context.commit(pair('sc-in-history'))
   context.commit(pair('unrelated-history'))
@@ -849,6 +849,7 @@ test('SC revocation removes matching window, paid queue and chat entries while a
   t.after(finishFirst.release)
   const selectedTexts: string[] = []
   const turn = setupCoordinator(t, context, async function* (prompt) {
+    assert.equal(JSON.stringify(prompt).includes('sc-in-history'), selectedTexts.length === 0)
     selectedTexts.push(JSON.parse(prompt.at(-1)!.content).selected.text)
     yield { type: 'text', delta: '欢迎来到直播间，感谢大家的支持！' }
     if (selectedTexts.length === 1) await finishFirst.promise
@@ -870,8 +871,10 @@ test('SC revocation removes matching window, paid queue and chat entries while a
   turn.window.flush()
   turn.window.accept(makeEvent({ id: 'chat-queued-remove', uid: '15' }))
   turn.window.flush()
-  turn.coordinator.revokeEvents(['sc-queued-remove', 'chat-queued-remove', 'sc-in-history'])
+  turn.coordinator.revokeEvents(['sc-queued-remove', 'chat-queued-remove'])
   assert.equal(turn.events.some(event => event.type === 'BARGE_IN'), false)
+  turn.coordinator.revokeEvents(['sc-in-history'])
+  assert.equal(turn.events.filter(event => event.type === 'BARGE_IN').length, 1)
   assert.deepEqual(context.exportState().history?.map(item => item.id), ['unrelated-history'])
 
   finishFirst.release()
@@ -880,10 +883,12 @@ test('SC revocation removes matching window, paid queue and chat entries while a
   assert.deepEqual(selectedTexts, ['送出 小心心 ×1', 'sc-queued-keep'])
   assert.deepEqual(
     turn.events.filter(event => event.type === 'speak_done').map(event => [event.ok, event.cancelled]),
-    [[true, false], [true, false]],
+    [[false, true], [true, false]],
   )
-  assert.deepEqual(context.exportState().history?.map(item => item.eventId), [
-    'unrelated-history', 'other-viewer', 'sc-queued-keep',
+  const restored = new ContextManager(null, undefined, contextOptions)
+  restored.importState(JSON.parse(JSON.stringify(context.exportState())))
+  assert.deepEqual(restored.exportState().history?.map(item => item.eventId), [
+    'unrelated-history', 'sc-queued-keep',
   ])
 })
 
