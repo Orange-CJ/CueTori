@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { isRecapPage, recapLimits } from '../contracts/recap'
 import { timingStages, type TurnTiming } from '../contracts/diagnostics'
+import { RecapReadout } from '../web/src/panels/RecapPanel'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { traceStepLimit, type EventTrace } from '../contracts/trace'
@@ -71,6 +72,10 @@ test('recap spans trace expiry and the diagnostic window, keeps bookmarks and se
   assert.equal(page.sessions[0].status, 'exit')
   assert.equal(page.sessions[0].timeline.filter(m => m.kind === 'manual').length, 1)
   assert.ok(page.sessions[0].counts.omitted > 0)
+  const html = renderToStaticMarkup(createElement(RecapReadout, { session: page.sessions[0] }))
+  assert.match(html, /高光时间线/)
+  assert.match(html, /手动高光/)
+  assert.match(html, /122 个有效样本/)
   await next.recap.close()
 })
 

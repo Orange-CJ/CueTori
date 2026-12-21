@@ -68,7 +68,7 @@ test('operator can interrupt before status and handles overlapping queue acknowl
   assert.equal(sent.length, 5)
 })
 
-test('operator renders nine panels and isolates operator tools from viewers and sandbox controls', t => {
+test('operator renders ten panels and isolates operator tools from viewers and sandbox controls', t => {
   const bus = new Bus()
   const cfg = defaultCalibration('default')
   const client = { connected: false, operator: true } as PanelContext['client']
@@ -80,7 +80,8 @@ test('operator renders nine panels and isolates operator tools from viewers and 
   t.after(() => stores.dispose())
   const props = { bus, client, stores, ctx, operator: true, sandbox: false, desktopControl: true, demo: false }
   const desktop = renderToStaticMarkup(createElement(OperatorApp, props))
-  assert.equal(desktop.match(/role="tab"/g)?.length, 9)
+  assert.equal(desktop.match(/role="tab"/g)?.length, 10)
+  assert.match(desktop, /id="tab-recap"/)
   assert.match(desktop, /id="tab-queue"/)
   assert.match(desktop, /id="tab-plugins"/)
   assert.match(desktop, /id="tab-diagnostics"/)
@@ -134,7 +135,7 @@ test('operator renders nine panels and isolates operator tools from viewers and 
   const sandbox = renderToStaticMarkup(createElement(OperatorApp, {
     ...props, stores: viewerStores, sandbox: true, operator: false, desktopControl: false,
   }))
-  assert.doesNotMatch(sandbox, /tab-diagnostics|tab-plugins|tab-queue/)
+  assert.doesNotMatch(sandbox, /tab-diagnostics|tab-plugins|tab-queue|tab-recap/)
   const modelPanel = (url: string) => {
     stores.model.setModelUrl(url)
     return renderToStaticMarkup(createElement(ModelPanel, { store: stores.model, client }))

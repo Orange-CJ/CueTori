@@ -7,7 +7,7 @@ import { TracePanel } from './TracePanel'
 import { StatusPill, StudioButton, StudioCard, StudioSelect } from '../ui/primitives'
 import type { PanelContext } from './shared'
 
-const stages: Record<TimingStage, string> = {
+export const stages: Record<TimingStage, string> = {
   window: '弹幕窗口', queue: '轮次排队', request: '发送请求', token: '首 Token', reasoning: '首正文',
   sentence: '首句准备', synthesis: '首个 PCM', buffer: '音频缓冲', submit: '提交设备', device: '等待起播', total: '总计',
 }

@@ -1,5 +1,5 @@
 import { Component, lazy, Suspense, useEffect, useRef, useState, type ComponentType } from 'react'
-import { Activity, PanelRightClose, Brain, Database, Frame, ListOrdered, Puzzle, Radio, SlidersHorizontal, UserRound } from 'lucide-react'
+import { Activity, History, PanelRightClose, Brain, Database, Frame, ListOrdered, Puzzle, Radio, SlidersHorizontal, UserRound } from 'lucide-react'
 import { QueuePanel } from '../panels/QueuePanel'
 import type { OperatorStores } from '../operatorEntry'
 import type { PanelContext } from '../panels/shared'
@@ -26,11 +26,12 @@ function lazyPanel<P extends object>(load: () => Promise<{ default: ComponentTyp
 }
 
 const LazyMemoryPanel = lazyPanel(async () => ({ default: (await import('../panels/MemoryPanel')).MemoryPanel }))
+const LazyRecapPanel = lazyPanel(async () => ({ default: (await import('../panels/RecapPanel')).RecapPanel }))
 const LazyDiagnosticsPanel = lazyPanel(async () => ({ default: (await import('../panels/DiagnosticsPanel')).DiagnosticsPanel }))
 const LazyPluginsPanel = lazyPanel(async () => ({ default: (await import('../panels/PluginsPanel')).PluginsPanel }))
 const LazyAstraVision = lazyPanel(async () => ({ default: (await import('../panels/PluginsPanel')).AstraVisionPanel }))
 
-type TabId = 'viewport' | 'queue' | 'model' | 'routing' | 'calibration' | 'thinking' | 'memory' | 'plugins' | 'diagnostics'
+type TabId = 'viewport' | 'queue' | 'model' | 'routing' | 'calibration' | 'thinking' | 'memory' | 'plugins' | 'diagnostics' | 'recap'
 
 interface TabDef {
   id: TabId
@@ -67,6 +68,7 @@ export function ControlCenter({
     ...(operatorTools ? [
       { id: 'plugins' as const, title: '插件', icon: <Puzzle className="w-5 h-5" /> },
       { id: 'diagnostics' as const, title: '诊断', icon: <Activity className="w-5 h-5" /> },
+      { id: 'recap' as const, title: '复盘', icon: <History className="w-5 h-5" /> },
     ] : []),
   ]
 
@@ -187,6 +189,7 @@ export function ControlCenter({
             <LazyPluginsPanel ctx={ctx} active={active === 'plugins' && !collapsed} />
           </div>
         )}
+        {active === 'recap' && operatorTools && !collapsed && <LazyRecapPanel ctx={ctx} />}
         {active === 'diagnostics' && operatorTools && !collapsed && (
           <LazyDiagnosticsPanel ctx={ctx} trace={trace} setTrace={setTrace} pin={diagnosticPin} setPin={setDiagnosticPin} />
         )}
