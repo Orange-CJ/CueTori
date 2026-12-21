@@ -6,6 +6,7 @@ import { copyFile, mkdir, readFile, realpath, rename, writeFile } from 'node:fs/
 import { createRequire } from 'node:module'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { portableVersion } from './portable-release.mjs'
 import { checkedFile, runtimeFiles, runtimeSources, supportFiles } from '../server/runtimeFiles.mjs'
 
 const [component, destination, source, inventory] = process.argv.slice(2)
@@ -45,6 +46,8 @@ async function copy(base, key, dest) {
 
 async function desktop() {
   const pkg = await json(join(root, 'package.json'))
+  const lock = await json(join(root, 'package-lock.json'))
+  const version = portableVersion(pkg, lock)
   const archive = 'electron-v' + pkg.devDependencies.electron + '-win32-x64.zip'
   const hashes = await json(join(root, 'node_modules/electron/checksums.json'))
   if (sha(await readFile(input)) !== hashes[archive]) throw Error('Invalid Electron archive: ' + archive)
@@ -76,17 +79,19 @@ async function desktop() {
     return `](https://github.com/Orange-CJ/CueTori/${kind}/${revision}/${path})`
   })
   await writeFile(join(app, notice), portableText, { flag: 'wx' })
-  await copy(root, 'docs/PORTABLE.zh-CN.md', join(top, 'README.zh-CN.md'))
+  const guide = 'docs/PORTABLE.zh-CN.md'
+  check(guide)
+  const instructions = await readFile(await checkedFile(root, guide), 'utf8')
+  await writeFile(join(top, 'README.zh-CN.md'), 'CueTori v' + version + ' · Git ' + revision + '\n\n' + instructions, { flag: 'wx' })
   await copy(root, 'tools/Import-Model.cmd', join(top, 'Import-Model.cmd'))
   await copy(root, 'tools/Make-Voice.cmd', join(top, 'Make-Voice.cmd'))
   await mkdir(join(top, 'data'))
   const example = await json(join(root, 'config.example.json'))
   for (const key of ['ttsModel', 'cosyPrompt']) example[key] = '../../data/' + example[key]
   await writeFile(join(top, 'data/config.example.json'), JSON.stringify(example, null, 2) + '\n', { flag: 'wx' })
-  const manifest = { name: pkg.name, productName: pkg.productName, type: 'module', version: '0.0.0-local.' + revision.slice(0, 12),
+  const manifest = { name: pkg.name, productName: pkg.productName, type: 'module', version,
     main: 'desktop/main.mjs', private: true, revision }
   await writeFile(join(app, 'package.json'), JSON.stringify(manifest, null, 2) + '\n')
-  const lock = await json(join(root, 'package-lock.json'))
   for (const name of ['ws', 'tsx', 'esbuild', '@esbuild/win32-x64', 'get-tsconfig', 'resolve-pkg-maps']) {
     const dir = 'node_modules/' + name
     const installed = await json(join(root, dir, 'package.json'))

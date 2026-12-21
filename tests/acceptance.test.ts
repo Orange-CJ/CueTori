@@ -19,6 +19,35 @@ import { measureLoopback, summarizeWarmLoopback } from '../server/acceptanceLoop
 import { cacheStability, recordCacheUsage } from '../server/acceptanceSoak'
 import { isLoopbackEndpoint, runDoctor } from '../server/acceptanceRuntime'
 import { snapshotRuntime, verifyRuntime } from '../server/acceptanceManifest'
+import { checkZipMembers, portableVersion } from '../tools/portable-release.mjs'
+
+test('portable version must be safe in tags and filenames and match both lockfile entries', async () => {
+  const pkg = JSON.parse(await readFile('package.json', 'utf8'))
+  const lock = JSON.parse(await readFile('package-lock.json', 'utf8'))
+  assert.equal(portableVersion(pkg, lock), pkg.version)
+  for (const version of ['1.0.0', '0.1.0-beta.1', '1.0.0-rc.2']) {
+    const pinned = { version, packages: { '': { version } } }
+    assert.equal(portableVersion({ version }, pinned), version)
+    assert.throws(() => portableVersion({ version }, { ...pinned, version: '2.0.1' }), /package-lock/)
+    assert.throws(() => portableVersion({ version }, { ...pinned, packages: {} }), /package-lock/)
+  }
+  for (const version of [null, 'v1.0.0', '0.0.0', '1.02.3', '1.0.0-rc.01', '1.0.0\n', '../1.0.0'])
+    assert.throws(() => portableVersion({ version }, lock), /release version/)
+})
+
+test('portable ZIP inventory rejects unexpected, duplicate, missing and encrypted members', () => {
+  const entry = (name: string, folder = '-') =>
+    'Path = ' + name + '\r\nFolder = ' + folder + '\r\nEncrypted = -\r\n\r\n'
+  const files = ['CueTori.exe', 'data/config.example.json']
+  const first = entry('CueTori\\CueTori.exe')
+  const good = first + entry('CueTori/data', '+') + entry('CueTori/data/config.example.json')
+  checkZipMembers(good, files)
+  assert.throws(() => checkZipMembers(first, files), /Missing ZIP/)
+  for (const extra of [first, entry('CueTori/cuetori.exe'), entry('CueTori/data/.env'),
+    entry('CueTori/runtime', '+'), entry('extra.txt')])
+    assert.throws(() => checkZipMembers(good + extra, files), /ZIP entry/)
+  assert.throws(() => checkZipMembers(good.replace('Encrypted = -', 'Encrypted = +'), files), /encrypted/)
+})
 
 test('cold and preemption target opens cannot compensate for a short warm turn', async t => {
   const run = TTSPipeline.prototype.run

@@ -190,7 +190,7 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
           <b>{step > i ? <Check /> : i + 1}</b>{page}</span>)}</div>
         <div className="guide-body">
           {step < 2 ? <>
-            <p>{step === 0 ? '无需直播间、API 密钥或 Live2D。把 Python 和 Cosy 包解压到与主包相同的父目录，然后重新检查。'
+            <p>{step === 0 ? '无需直播间、API 密钥或 Live2D。完整 ZIP 已含 Python 和 Cosy。使用分包时，请解压到同一父目录再检查。'
               : '选择语音权重，再导入现成的 GGUF 音色或用自己的 WAV 录音制作。选好的文件请勿移动。'}</p>
             <ol>{files[step].map(id => {
               const item = scan?.checks[id]

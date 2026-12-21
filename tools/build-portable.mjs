@@ -2,9 +2,10 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { constants, createReadStream } from 'node:fs'
-import { copyFile, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
+import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { parseArgs } from 'node:util'
+import { checkZipMembers, portableVersion } from './portable-release.mjs'
 import { runtimeFiles, runtimeSources, supportFiles } from '../server/runtimeFiles.mjs'
 
 const { positionals, values } = parseArgs({
@@ -12,15 +13,19 @@ const { positionals, values } = parseArgs({
   options: {
     cosy: { type: 'string' }, 'cosy-sha256': { type: 'string' },
     python: { type: 'string' }, 'python-inventory': { type: 'string' }, 'python-sha256': { type: 'string' },
-    zip: { type: 'boolean' },
+    zip: { type: 'boolean' }, release: { type: 'boolean' }, 'check-release': { type: 'boolean' },
   },
 })
 const [destination, electron, source] = positionals
+const checking = values['check-release']
+const full = values.release || checking
+if (full && ((checking && values.release) || values.zip || !values.cosy || !values.python || !values['python-inventory']))
+  throw Error('Choose --release or --check-release with --cosy, --python and --python-inventory, without --zip')
 if (positionals.length !== 3 || [...positionals, ...Object.values(values)].some(v => v === '') ||
     !!values.python !== !!values['python-inventory'] || ['cosy', 'python'].some(k =>
       values[k + '-sha256'] && (!values[k] || !/^[a-f0-9]{64}$/iu.test(values[k + '-sha256']))))
   throw Error('build-portable.mjs OUT ELECTRON_ZIP FFMPEG_SOURCE_ZIP [--cosy DIR [--cosy-sha256 HASH]] ' +
-    '[--python DIR --python-inventory FILE [--python-sha256 HASH]] [--zip]')
+    '[--python DIR --python-inventory FILE [--python-sha256 HASH]] [--zip | --release | --check-release]')
 if (process.platform !== 'win32' || process.arch !== 'x64') throw Error('Requires Windows x64')
 
 const root = await realpath(new URL('..', import.meta.url))
@@ -134,9 +139,23 @@ async function verify(restore, expected, prefix = 'archive/CueTori/') {
   if (pending.size) throw Error('Archive missing: ' + [...pending.keys()].join(', '))
 }
 
+async function checkReleaseDirectory(dir, zip) {
+  const entries = await readdir(dir, { withFileTypes: true })
+  if (entries.length !== 3 || entries.some(e => !e.isFile() || ![zip, ffmpeg, 'SHA256SUMS.txt'].includes(e.name)))
+    throw Error('Expected only the release ZIP, FFmpeg source and SHA256SUMS.txt')
+}
+
 const head = await revision()
 const pkg = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'))
 expect(pkg.devDependencies.electron, '44.9.1', 'Electron version')
+const version = portableVersion(pkg, JSON.parse(await readFile(join(root, 'package-lock.json'), 'utf8')))
+const tag = 'v' + version
+const bundle = 'CueTori-' + tag + '-win-x64.zip'
+if (full) {
+  expect(pkg.name, 'cuetori', 'package name')
+  expect(pkg.productName, 'CueTori', 'product name')
+  if (git('tag', '--list', tag)) expect(git('rev-parse', 'refs/tags/' + tag + '^{commit}'), head, tag)
+}
 const parent = await realpath(dirname(resolve(destination)))
 const out = join(parent, basename(resolve(destination)))
 const inputs = { desktop: electron }
@@ -145,20 +164,52 @@ for (const dir of [root, ...Object.values(inputs)]) {
   const rel = relative(await realpath(dir), out)
   if (!isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep)) throw Error('Output overlaps sources')
 }
-if (await lstat(out).catch(error => { if (error.code !== 'ENOENT') throw error })) throw Error('Output already exists')
+const existing = await lstat(out).catch(error => { if (error.code !== 'ENOENT') throw error })
+if (checking) {
+  if (!existing?.isDirectory()) throw Error('Expected an existing release directory, not a link')
+  await checkReleaseDirectory(out, bundle)
+} else if (existing) throw Error('Output already exists')
 expect(await digest(source), sourceHash, ffmpeg)
 for (const [name, input] of Object.entries(inputs)) if (name !== 'desktop') await checkInput(name, input)
 
 const scratch = await mkdtemp(join(parent, '.cuetori-'))
-const ready = join(scratch, 'ready')
+const ready = checking ? out : join(scratch, 'ready')
+const combined = join(scratch, 'combined')
+const members = new Map()
 const hashes = new Map()
 const installed = new Set()
 try {
-  await mkdir(ready)
-  await copyFile(source, join(ready, ffmpeg), constants.COPYFILE_EXCL)
+  if (!checking) {
+    await mkdir(ready)
+    await copyFile(source, join(ready, ffmpeg), constants.COPYFILE_EXCL)
+  }
   expect(await digest(join(ready, ffmpeg)), sourceHash, 'copied FFmpeg source')
   archive(['t', join(ready, ffmpeg)], scratch)
   hashes.set(ffmpeg, sourceHash)
+  if (checking) {
+    hashes.set(bundle, await digest(join(ready, bundle)))
+    expect(await readFile(join(ready, 'SHA256SUMS.txt'), 'utf8'), lines(hashes), 'SHA256SUMS.txt')
+  }
+
+  // Both modes stage fresh components. Never use a ZIP's own manifests as the source of truth.
+  async function pack(stage, name, format, files) {
+    const filename = full ? bundle : 'CueTori-' + name + '-win-x64-' + head.slice(0, 7) + '.' + format
+    const path = join(ready, filename)
+    if (!checking) {
+      archive(['a', '-t' + format, '-mx=7', '-mmt=4', '-mtm=off', '-mta=off', '-mtc=off', path, 'CueTori'], stage)
+      hashes.set(filename, await digest(path))
+    }
+    if (full) {
+      const listing = execFileSync(seven, ['l', '-tzip', '-slt', '-ba', '-sccUTF-8', path],
+        { encoding: 'utf8', windowsHide: true, maxBuffer: 4 * 1024 * 1024 })
+      checkZipMembers(listing, files.keys())
+    }
+    const restore = join(scratch, 'check-' + name + '-' + format)
+    await mkdir(restore)
+    archive(['x', '-t' + format, '-o' + restore, path], scratch)
+    await verify(restore, files)
+  }
+
   for (const [name, input] of Object.entries(inputs)) {
     const stage = join(scratch, name)
     const args = [join(root, 'tools/stage-portable.mjs'), name, stage, input]
@@ -169,6 +220,9 @@ try {
     const files = new Map(text.trimEnd().split('\n').map(line => [line.slice(66), line.slice(0, 64)]))
     expect(lines(files), text, manifest)
     if (name === 'desktop') {
+      const packaged = JSON.parse(await readFile(join(stage, 'CueTori', app, 'package.json'), 'utf8'))
+      expect(packaged.version, version, 'packaged version')
+      expect(packaged.revision, head, 'packaged revision')
       await checkDesktop(files)
       await checkPages(join(stage, 'CueTori'), files)
     } else expect(sha(text), approved[name], manifest)
@@ -176,25 +230,32 @@ try {
     for (const key of files.keys()) {
       if (installed.has(key.toLowerCase())) throw Error('Component collision: ' + key)
       installed.add(key.toLowerCase())
+      if (full) {
+        members.set(key, files.get(key))
+        if (!checking) {
+          const dest = join(combined, 'CueTori', key)
+          await mkdir(dirname(dest), { recursive: true })
+          await rename(join(stage, 'CueTori', key), dest)
+        }
+      }
     }
-    for (const format of values.zip ? ['7z', 'zip'] : ['7z']) {
-      const filename = 'CueTori-' + name + '-win-x64-' + head.slice(0, 7) + '.' + format
-      const path = join(ready, filename)
-      archive(['a', '-t' + format, '-mx=7', '-mmt=4', '-mtm=off', '-mta=off', '-mtc=off', path, 'CueTori'], stage)
-      const restore = join(scratch, 'check-' + name + '-' + format)
-      await mkdir(restore)
-      archive(['x', '-o' + restore, path], scratch)
-      await verify(restore, files)
-      hashes.set(filename, await digest(path))
+    if (!full) {
+      for (const format of values.zip ? ['7z', 'zip'] : ['7z']) await pack(stage, name, format, files)
     }
   }
-  await verify(ready, hashes, 'archive/')
+  if (full) await pack(combined, 'full', 'zip', members)
+  const sums = lines(hashes)
+  if (!checking) await writeFile(join(ready, 'SHA256SUMS.txt'), sums, { flag: 'wx' })
+  if (full) await checkReleaseDirectory(ready, bundle)
+  await verify(ready, new Map(hashes).set('SHA256SUMS.txt', sha(sums)), 'archive/')
   expect(await revision(), head, 'source revision')
-  await writeFile(join(ready, 'SHA256SUMS.txt'), lines(hashes), { flag: 'wx' })
-  await rename(ready, out)
+  if (!checking) await rename(ready, out)
 } finally {
   // Never remove user-specified paths, prior builds, or a replacement junction.
   if (dirname(scratch) !== parent || await realpath(scratch) !== scratch) throw Error('Temporary directory changed')
   await rm(scratch, { recursive: true, maxRetries: 3 })
 }
-console.log(JSON.stringify({ revision: head, directory: out, hashes: Object.fromEntries(hashes) }))
+console.log(JSON.stringify({
+  version, revision: head, directory: out, mode: checking ? 'check' : full ? 'release' : 'components',
+  files: installed.size, hashes: Object.fromEntries(hashes),
+}))

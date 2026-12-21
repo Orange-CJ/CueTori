@@ -2,9 +2,48 @@
 
 仅在没有个人资料的公开版干净检出上构建。Windows x64、Node 24、Git、7-Zip。只安装锁定依赖，禁用安装脚本。构建账户不配置模型密钥、弹幕登录信息或 Vite 私有变量。每个输出目录必须尚不存在，三个组件分别校验，均不包含 CUDA 运行库。
 
+## 构建完整发行候选
+
+从干净的公开版提交构建。先按[组件输入说明](#逐个组件准备输入)备好原始归档、已审阅的 Python 和 Cosy 组件、Python 清单。使用同一套 Node、npm、7-Zip 和已锁定的依赖复核。命令只操作本地文件，不创建标签或上传附件。
+
+```powershell
+npm ci --ignore-scripts --no-audit --no-fund
+if ($LASTEXITCODE) { throw 'npm ci failed' }
+$inputs = @(
+  'D:/out/candidate'
+  'D:/in/electron-v44.9.1-win32-x64.zip'
+  'D:/in/CueTori-ffmpeg-source-electron-44.9.1-2b68d2ba.zip'
+  '--cosy', 'D:/in/cosy'
+  '--python', 'D:/in/python'
+  '--python-inventory', 'D:/in/python-inventory.json'
+)
+npm run release:build -- @inputs
+if ($LASTEXITCODE) { throw 'build failed' }
+npm run release:check -- @inputs
+if ($LASTEXITCODE) { throw 'release check failed' }
+```
+
+构建时请确保输出目录尚不存在，父目录可写并位于源码和所有组件目录之外。两个命令均需要三组件输入，不使用分包选项 `--zip`。完整输出仅含下列三个文件。
+
+| 文件 | 用途 |
+|---|---|
+| `CueTori-v<版本>-win-x64.zip` | 普通用户下载。含 Desktop、Python、Cosy 及三份组件清单，解压后只有一个 `CueTori/` 根目录。 |
+| `CueTori-ffmpeg-source-electron-44.9.1-2b68d2ba.zip` | 随主程序在同一位置提供的对应源码。 |
+| `SHA256SUMS.txt` | 两个 ZIP 的 SHA-256，每行以两个空格分隔摘要和文件名。 |
+
+版本取自根目录 `package.json`，须与 `package-lock.json` 顶层和根包版本一致。使用 `X.Y.Z` 或附加 `-alpha.N`、`-beta.N`、`-rc.N`，例如 `0.1.0-beta.1`。更新时可以使用 `npm version 0.1.0-beta.2 --no-git-tag-version`，复核并提交版本差异后重新构建。若已有同名本地标签 `v<版本>`，须指向当前提交。包内 `README.zh-CN.md` 和 `resources/app/package.json` 均记录版本及完整 Git 提交号。
+
+**复核已有候选。** 第二条 npm 脚本只读输出目录，在同级临时目录重新准备组件。它验证附件名、清单、来源版本、ZIP 目录和重复项，解压后对照独立生成的组件清单逐文件核验，缺失或多余的文件都会报错。只对自己构建的候选运行，不把第三方提供的 ZIP 或清单当作可信输入。保留最后一行 JSON 和试验记录，放在交付目录之外。
+
+### 发行前人工核对
+
+- 确认提交已按发布计划审查，CI 通过，远端标签无冲突。检查签名状态、授权、第三方许可和 FFmpeg 对应源码。SHA-256 可用于比对文件，不能证明发布者身份。
+- 从候选 ZIP 解压到新的可写目录，检查[试播、首次配置和 WAV 制音](PORTABLE.zh-CN.md)，再验收声卡、OBS、复盘保存、正常退出、旧版升级与回退。记录 Windows、显卡、驱动和未验证范围。
+- 仅交付上述三个文件。不要回收运行过的目录。对最终候选再次执行 `release:check`，确保待发布字节与验收时记录的摘要一致。代码、依赖、签名或附件有改动时重新核验。
+
 ## 一次组装并验证
 
-先按[下方说明](#逐个组件准备输入)准备干净输入，确保输出目录的父目录已存在，且位于检出目录和各组件目录之外。命令从当前公开源码提交构建，已跟踪文件有改动或存在未忽略的新文件时会退出。请使用独立检出，保留原有运行目录。
+如需内部测试用的独立组件包，使用以下命令。先按[下方说明](#逐个组件准备输入)准备干净输入，确保输出目录的父目录已存在，且位于检出目录和各组件目录之外。命令从当前公开源码提交构建，已跟踪文件有改动或存在未忽略的新文件时会退出。请使用独立检出，保留原有运行目录。
 
 ```powershell
 npm ci --ignore-scripts --no-audit --no-fund
