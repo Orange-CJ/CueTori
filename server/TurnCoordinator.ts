@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { initial, budgetMs, promptCacheRate, timing } from '../contracts/index'
+import { initial } from '../contracts/index'
 import type {
   ClientFrame,
   DemoReply,
@@ -14,87 +14,25 @@ import type {
   ServerPayloads,
   Settings,
   StageSync,
-  StreamEvent,
-  TurnMetrics,
 } from '../contracts/index'
-import type { Config } from './config'
-import { OperatorCommands, type OperatorDeps } from './OperatorCommands'
-import type { Metrics } from './Metrics'
-import type { ContextManager, PromptSources } from './ContextManager'
-import { LLMStreamWorker, type LlmEndpoint, type RequestTrace } from './LLMStreamWorker'
-import { makeLlmEndpoint, llmToolsEnabled, llmApiKey } from './LlmEndpoint'
-import { ContentSafetyFilter } from './ContentSafety'
-import { SentenceStream } from './SentenceStream'
-import { TurnWatchdog } from './TurnWatchdog'
-import { TurnTextStream } from './TurnTextStream'
-import { TTSPipeline } from './TTSPipeline'
-import { PlaybackSession, type PlaybackDevice } from './PlaybackSession'
+import { OperatorCommands } from './OperatorCommands'
+import { llmApiKey } from './LlmEndpoint'
+import { LiveReply, type ActiveTurn } from './turn/LiveReply'
+import { LocalSpeech } from './turn/LocalSpeech'
+import type { CoordinatorDeps, PlaybackHost } from './turn/types'
+import { PlaybackSession } from './PlaybackSession'
 import { priority, type Decision, type Window } from './Window'
 import { ReplyQueue } from './ReplyQueue'
 import type { StandaloneWSServer } from './StandaloneWSServer'
-import type { PluginHost } from './PluginHost'
-import type { Prompt, SentenceEngine, StreamEngine } from './types'
-import { normalizeEventId, viewerKind } from './types'
+import { normalizeEventId } from './types'
 
 export { parseRetryAfterMs } from './retryAfter'
+export type { CoordinatorDeps } from './turn/types'
 
-type TtsWorker = SentenceEngine & { ready: boolean; voice: string }
 const ROOM_PREEMPT_COOLDOWN_MS = 8_000
 const VIEWER_PREEMPT_COOLDOWN_MS = 30_000
-function elapsed(start: number | null | undefined, end: number | null | undefined): number | null {
-  return start != null && end != null && end >= start ? Math.round(end - start) : null
-}
 
-interface ActiveTurn {
-  decision: Decision
-  abort: AbortController
-  tailAbort?: AbortController
-  started: number
-  playback: PlaybackSession
-  filteredWithoutReply?: boolean
-  revoked?: boolean
-  promptSources?: PromptSources
-  retryUnplayedPaid?: boolean
-}
-
-interface LocalPlayback {
-  id: string
-  abort: AbortController
-  playback: PlaybackSession
-  readonly demoText: string | null
-  captionSent: boolean
-  emotion: EmotionTag
-}
-
-// External reply providers get text-only fallback, without model tool grants.
-interface ReplyProvider {
-  readonly firstClauseChars: number
-  readonly ready: boolean
-  recover(persona: string): number
-  invalidate(): void
-  stream(prompt: Prompt, selectedText: string | undefined, signal: AbortSignal,
-    trace: (event: RequestTrace) => void, fallback: StreamEngine, tail: (reason: string) => void): AsyncIterable<StreamEvent>
-}
-
-export interface CoordinatorDeps extends OperatorDeps {
-  getAstraStatus?: () => OperatorStatus['astra']
-  replyProvider?: ReplyProvider
-  config: Config
-  metrics: Metrics
-  context: ContextManager
-  plugins?: Pick<PluginHost, 'references' | 'modelTools'> | null
-  tts: TtsWorker
-  device: PlaybackDevice
-  shutdownSignal: AbortSignal
-  observe: (source: string, raw: Record<string, unknown>) => void
-  auditDirectory: string | null
-  getLlmKey?: () => string | undefined
-  onProviderUsage?: LlmEndpoint['onProviderUsage']
-  requestBudget?: LlmEndpoint['budget']
-  idleIntervalOverrideMs?: number
-}
-
-/** Coordinates turn scheduling, mood decay, LLM->TTS->Device streaming, operator commands, and demo mode. */
+/** Owns admission, preemption and queue settlement across live replies, previews and demos. */
 export class TurnCoordinator {
   private readonly commands: OperatorCommands
   private hub!: Pick<StandaloneWSServer, 'publish' | 'updateSettings' | 'updateStageState'>
@@ -104,15 +42,9 @@ export class TurnCoordinator {
   private viewerPriorityInterrupts = new Map<string, number>()
   private active: ActiveTurn | null = null
   private activeRun: Promise<void> | null = null
-  private activeLocalRun: Promise<void> | null = null
-  private preview = false
-  private localPlayback: LocalPlayback | null = null
+  private readonly local: LocalSpeech
   private mutedUntil = 0
   private httpAuthBlocked = false
-  private llmFailure: 'timeout' | 'error' | null = null
-  private lastReplyAt: number | null = null
-  private replyFailures = 0
-  private requestPhase: 'idle' | 'requesting' | 'receiving' = 'idle'
   private lastFillerId: string | null = null
   private pendingCutoff: Promise<void> | null = null
   private pendingTimer: ReturnType<typeof setTimeout> | null = null
@@ -122,20 +54,13 @@ export class TurnCoordinator {
   private idleTopicIndex = 0
   private mood: Mood
   private moodAt = performance.now()
-  private readonly llmEndpoint: LlmEndpoint
+  private readonly live: LiveReply
   private readonly getLlmKey: () => string | undefined
-  private readonly safety: ContentSafetyFilter
 
   constructor(private readonly deps: CoordinatorDeps) {
     this.queue = new ReplyQueue(deps.metrics)
     this.mood = { ...deps.initialSettings.mood_baseline }
     this.getLlmKey = deps.getLlmKey ?? (() => llmApiKey(deps.config))
-    this.llmEndpoint = {
-      ...makeLlmEndpoint(deps.config),
-      onProviderUsage: deps.onProviderUsage,
-      budget: deps.requestBudget,
-    }
-    this.safety = new ContentSafetyFilter(deps.config?.blockedWords ?? [])
     this.commands = new OperatorCommands(deps, {
       emit: (event, audience) => this.emit(event, audience),
       updateSettings: settings => this.hub.updateSettings(settings),
@@ -147,7 +72,7 @@ export class TurnCoordinator {
         if (error !== null) this.publishOperatorStatus()
         return error
       },
-      canPreview: voice => this.active === null && !this.preview &&
+      canPreview: voice => this.active === null && !this.local.busy &&
         deps.tts.ready && deps.device.ready && deps.voices.includes(voice),
       preview: voice => this.playLocal(randomUUID(), '你好，这是当前音色的试听。', voice, 'neutral'),
       memoryChanged: op => {
@@ -159,6 +84,50 @@ export class TurnCoordinator {
         this.lastActivityAt = performance.now()
         this.resetIdleTimer()
       },
+    })
+    const playback: PlaybackHost = {
+      emit: (event, audience) => this.emit(event, audience),
+      emitSpeakDone: result => this.emitSpeakDone(result),
+      getMood: priority => this.getMood(priority),
+      pendingCutoff: () => this.pendingCutoff,
+    }
+    this.local = new LocalSpeech(deps, this.commands, {
+      ...playback,
+      shuttingDown: () => this.shuttingDown,
+      stopFiller: () => {
+        if (this.lastFillerId !== null) this.stopFiller(this.lastFillerId, 'operator')
+      },
+      publishStatus: () => this.publishOperatorStatus(),
+      settled: () => {
+        this.lastActivityAt = performance.now()
+        this.scheduleNextPending()
+      },
+    })
+    this.live = new LiveReply(deps, this.commands, {
+      ...playback,
+      requestKey: () => {
+        if (this.httpAuthBlocked || performance.now() < this.mutedUntil) return
+        const key = this.getLlmKey()
+        if (!key && !this.deps.replyProvider) this.deps.metrics.faults.add('llm_http')
+        return key
+      },
+      authFailed: turn => {
+        this.httpAuthBlocked = true
+        if (this.llmAuthBlocked) {
+          this.queue.clear('llm_auth')
+          if (this.pendingTimer !== null) {
+            clearTimeout(this.pendingTimer)
+            this.pendingTimer = null
+          }
+        }
+        if (this.lastFillerId !== turn.decision.id) return null
+        this.lastFillerId = null
+        return turn.playback.cutoff()
+      },
+      backoff: until => { this.mutedUntil = until },
+      canRetryPaid: () => !this.shuttingDown && !this.llmAuthBlocked,
+      hasFiller: id => this.lastFillerId === id,
+      settled: (turn, outcome, requeue) => this.settle(turn, outcome, requeue),
     })
   }
 
@@ -188,7 +157,7 @@ export class TurnCoordinator {
       this.deps.metrics.count('idle.preempted')
       this.interrupt('priority')
     }
-    return !this.active && !this.preview && !this.pending && !this.pendingCutoff &&
+    return !this.active && !this.local.busy && !this.pending && !this.pendingCutoff &&
       !this.queue.paused && !this.llmAuthBlocked && this.lastActivityAt >= this.resumeAt
   }
 
@@ -230,7 +199,7 @@ export class TurnCoordinator {
     if (!this.hasReplySource) return 'no_key'
     if (resumeAt === Infinity) return this.httpAuthBlocked ? 'auth_failed' : 'no_key'
     if (performance.now() < resumeAt) return 'cooldown'
-    return this.requestPhase === 'idle' ? this.llmFailure ?? 'idle' : this.requestPhase
+    return this.live.state
   }
 
   get operatorStatus(): OperatorStatus {
@@ -241,9 +210,9 @@ export class TurnCoordinator {
       llm: this.llmState,
       ...(this.deps.getAstraStatus && { astra: this.deps.getAstraStatus() }),
       cooldownMs: Number.isFinite(resumeAt) ? Math.max(0, Math.ceil(resumeAt - performance.now())) : 0,
-      lastReplyAt: this.lastReplyAt,
-      failures: this.replyFailures,
-      ...this.queue.snapshot(current, !!this.active || this.preview),
+      lastReplyAt: this.live.lastReplyAt,
+      failures: this.live.replyFailures,
+      ...this.queue.snapshot(current, !!this.active || this.local.busy),
     }
   }
 
@@ -265,27 +234,7 @@ export class TurnCoordinator {
     if (event.type === 'playback_start') this.notePlayback(event.id, event.ts, event.index)
     this.hub.publish(event, audience)
     this.deps.observe('hub', { ...event })
-    if (
-      event.type === 'playback_start' &&
-      this.localPlayback !== null &&
-      this.localPlayback.id === event.id &&
-      !this.localPlayback.abort.signal.aborted &&
-      this.localPlayback.demoText !== null &&
-      !this.localPlayback.captionSent
-    ) {
-      const { id, demoText, emotion } = this.localPlayback
-      this.localPlayback.captionSent = true
-      this.emit({
-        type: 'control',
-        id,
-        ...this.getMood(),
-        mood_baseline: this.currentSettings.mood_baseline,
-        emotion_tag: emotion,
-        gaze_target: 'camera',
-        half_life_ms: initial.halfLifeMs,
-        text_chunk: demoText,
-      })
-    }
+    if (event.type === 'playback_start') this.local.onPlaybackStart(event.id)
   }
 
   canTriggerFiller = (id: string): boolean => {
@@ -293,7 +242,7 @@ export class TurnCoordinator {
       this.hasReplySource &&
       !this.queue.paused &&
       !this.llmAuthBlocked &&
-      !this.preview &&
+      !this.local.busy &&
       this.pendingCutoff === null &&
       (this.active === null || this.active.decision.id === id) &&
       this.pending === null &&
@@ -303,7 +252,7 @@ export class TurnCoordinator {
     return triggered
   }
 
-  private getMood(): Mood {
+  private getMood(priority = 0): Mood {
     const now = performance.now()
     const q = Math.exp((-Math.LN2 * (now - this.moodAt)) / initial.halfLifeMs)
     const base = this.currentSettings.mood_baseline
@@ -312,6 +261,10 @@ export class TurnCoordinator {
       arousal: base.arousal + (this.mood.arousal - base.arousal) * q,
     }
     this.moodAt = now
+    if (priority > 0) {
+      this.mood.arousal = Math.min(1, this.mood.arousal + 0.12)
+      this.mood.valence = Math.min(1, Math.max(-1, this.mood.valence + (priority >= 3 ? 0.08 : 0.05)))
+    }
     return this.mood
   }
 
@@ -319,13 +272,7 @@ export class TurnCoordinator {
     if (reason === 'operator' && this.active !== null) {
       this.active.retryUnplayedPaid = false
     }
-    if (this.localPlayback !== null) {
-      if (this.localPlayback.abort.signal.aborted) return
-      this.localPlayback.abort.abort()
-      void this.localPlayback.playback.cutoff()
-      this.emit({ type: 'BARGE_IN', id: this.localPlayback.id, reason })
-      return
-    }
+    if (this.local.busy) return this.local.interrupt(reason)
     if (this.active !== null) {
       if (this.active.abort.signal.aborted) {
         this.active.tailAbort?.abort()
@@ -371,7 +318,7 @@ export class TurnCoordinator {
       this.queue.setPaused(action.op === 'pause')
       if (this.queue.paused) {
         this.clearIdleTimer()
-        if (!this.active && !this.preview) this.interrupt('operator')
+        if (!this.active && !this.local.busy) this.interrupt('operator')
       }
       this.lastActivityAt = performance.now()
       this.scheduleNextPending()
@@ -381,7 +328,7 @@ export class TurnCoordinator {
     const item = this.queue.find(action.id)
     if (!item) return '该条已处理或已过期'
     if (action.op === 'reply') {
-      if (this.active || this.preview) return '请等当前播报结束'
+      if (this.active || this.local.busy) return '请等当前播报结束'
       if (this.llmAuthBlocked || !this.hasReplySource || performance.now() < this.resumeAt)
         return '模型暂不可用'
       this.deps.metrics.traces.note(item.selected, 'reply')
@@ -404,22 +351,15 @@ export class TurnCoordinator {
     }
   }
 
+  private canStartIdleTurn(): boolean {
+    return this.currentSettings.idleTalkEnabled === true && !this.queue.paused && !this.shuttingDown &&
+      !this.llmAuthBlocked && this.active === null && !this.local.busy && this.pending === null &&
+      !!this.hub && !!this.window && this.window.hasCandidates !== true
+  }
+
   resetIdleTimer(): void {
     this.clearIdleTimer()
-    if (
-      this.currentSettings.idleTalkEnabled !== true ||
-      this.queue.paused ||
-      this.shuttingDown ||
-      this.llmAuthBlocked ||
-      this.active !== null ||
-      this.preview ||
-      this.pending !== null ||
-      !this.hub ||
-      !this.window ||
-      this.window.hasCandidates === true
-    ) {
-      return
-    }
+    if (!this.canStartIdleTurn()) return
     const intervalMs =
       this.deps.idleIntervalOverrideMs ??
       Math.max(30, Math.min(600, this.currentSettings.idleTalkIntervalSec ?? 75)) * 1000
@@ -437,20 +377,7 @@ export class TurnCoordinator {
   }
 
   private triggerIdleTurn(): void {
-    if (
-      this.currentSettings.idleTalkEnabled !== true ||
-      this.queue.paused ||
-      this.shuttingDown ||
-      this.llmAuthBlocked ||
-      this.active !== null ||
-      this.preview ||
-      this.pending !== null ||
-      !this.hub ||
-      !this.window ||
-      this.window.hasCandidates === true
-    ) {
-      return
-    }
+    if (!this.canStartIdleTurn()) return
     if (!this.deps.tts?.ready || !this.deps.device?.ready || !this.hasReplySource) {
       this.lastActivityAt = performance.now()
       this.resetIdleTimer()
@@ -542,7 +469,7 @@ export class TurnCoordinator {
     }
     const now = performance.now()
     this.queue.expire(now)
-    if (this.active !== null || this.preview || this.queue.paused || now < this.resumeAt || this.pending !== null) {
+    if (this.active !== null || this.local.busy || this.queue.paused || now < this.resumeAt || this.pending !== null) {
       // The device and stage reject stopped playback IDs. Keep the original event for revocation.
       if (this.stopFiller(decision.id, 'priority')) decision = { ...decision, id: randomUUID() }
       const admitted = this.queue.enqueue(decision)
@@ -640,7 +567,7 @@ export class TurnCoordinator {
     this.queue.expire(now)
     if (this.llmAuthBlocked) this.queue.clear('llm_auth')
     while (this.pending !== null) {
-      const blocked = this.active !== null || this.preview || this.queue.paused
+      const blocked = this.active !== null || this.local.busy || this.queue.paused
       const resumeAt = this.resumeAt
       if (blocked || resumeAt > now) {
         const retryAt = blocked ? Infinity : this.deps.replyProvider?.recover(this.currentSettings.persona) ?? Infinity
@@ -667,93 +594,16 @@ export class TurnCoordinator {
     return this.closed || this.deps.shutdownSignal.aborted
   }
 
-  async playLocal(id: string, text: string, voice: string, emotion: EmotionTag, demo = false): Promise<boolean> {
-    if (this.shuttingDown) return false
-    if (this.lastFillerId !== null) this.stopFiller(this.lastFillerId, 'operator')
-    let settleLocalRun!: () => void
-    const localRun = new Promise<void>(resolve => {
-      settleLocalRun = resolve
-    })
-    this.activeLocalRun = localRun
-    const turn: LocalPlayback = {
-      id,
-      abort: new AbortController(),
-      playback: new PlaybackSession(id, this.deps.device),
-      demoText: demo ? text : null,
-      captionSent: false,
-      emotion,
-    }
-    this.preview = true
-    this.localPlayback = turn
-    this.deps.tts.voice = voice
-    this.publishOperatorStatus()
-
-    const sentence = { id, index: 0, text, emotion }
-    const input = async function* () {
-      yield sentence
-    }
-    this.emit({
-      type: 'control',
-      id,
-      ...this.getMood(),
-      mood_baseline: this.currentSettings.mood_baseline,
-      emotion_tag: emotion,
-      gaze_target: 'camera',
-      half_life_ms: initial.halfLifeMs,
-      ...(demo ? {} : { text_chunk: text }),
-    })
-
-    const chars = Array.from(text).length
-    const bufferSec = demo
-      ? Math.min(this.deps.config.cosyBufferSeconds, chars <= 32 ? 3 : chars <= 64 ? 3.5 : 4)
-      : undefined
-    const pipeline = new TTSPipeline(
-      this.deps.tts,
-      turn.abort.signal,
-      this.emit,
-      this.deps.config,
-      event => this.deps.observe('pipeline', event),
-      bufferSec
-    )
-
-    pipeline.failure.addEventListener('abort', () => { void turn.playback.cutoff() }, { once: true })
-    let succeeded = false
-    try {
-      if (this.pendingCutoff !== null) await this.pendingCutoff
-      const submitted = await turn.playback.pump(pipeline, input(), () => this.pendingCutoff)
-      if (!submitted) void turn.playback.cutoff()
-      const ended = await turn.playback.finish(pipeline)
-      if (turn.playback.stopped) await turn.playback.cutoff()
-      succeeded = ended && !turn.playback.stopped
-      return succeeded
-    } catch (error) {
-      await turn.playback.cutoff()
-      throw error
-    } finally {
-      this.emitSpeakDone({
-        id,
-        ok: succeeded,
-        cancelled: turn.abort.signal.aborted,
-        firstAudioMs: null,
-      })
-      this.preview = false
-      this.localPlayback = null
-      this.lastActivityAt = performance.now()
-      this.scheduleNextPending()
-      if (this.activeLocalRun === localRun) this.activeLocalRun = null
-      settleLocalRun()
-    }
+  playLocal(id: string, text: string, voice: string, emotion: EmotionTag, demo = false): Promise<boolean> {
+    return this.local.play(id, text, voice, emotion, demo)
   }
 
-  private async run(decision: Decision): Promise<void> {
-    const traces = this.deps.metrics.traces
-    traces.start(decision.selected, decision.id)
-    const observeRequest = traces.requestObserver(decision.selected)
+  private run(decision: Decision): Promise<void> {
     const abort = new AbortController()
     const playback = new PlaybackSession(decision.id, this.deps.device, () => {
       // Cutoff suppresses the device's speech_end. Keep captions alive until speak_done.
       if (!abort.signal.aborted) this.emit({ type: 'speech_end', id: decision.id, ts: Date.now() })
-    }, traces)
+    }, this.deps.metrics.traces)
     const turn: ActiveTurn = {
       decision, abort, playback,
       started: performance.now(),
@@ -761,414 +611,22 @@ export class TurnCoordinator {
       retryUnplayedPaid: false,
     }
     this.active = turn
-    const emotion = decision.priority >= 3 ? 'happy' : 'neutral'
-    const fastFirstClause = Boolean(this.deps.tts.segmentText) && this.deps.config.ttsPlaybackMode !== 'sentence'
-    const shortOpening = fastFirstClause ? this.deps.replyProvider?.firstClauseChars : undefined
-    const sentences = new SentenceStream(
-      decision.id,
-      emotion,
-      shortOpening ?? initial.minSentenceChars,
-      initial.maxSentenceChars,
-      false,
-      {
-        firstClauseWeakCut: fastFirstClause,
-        firstClauseWeakMinChars: shortOpening,
-        firstSentenceGraceMs: fastFirstClause && this.deps.config.ttsPlaybackMode === 'adaptive'
-          ? initial.firstSentenceGraceMs : undefined,
-      }
-    )
-    const modelAbort = new AbortController()
-    const text = new TurnTextStream(emotion, {
-      sentences,
-      signal: turn.abort.signal,
-      modelAbort,
-      safety: this.safety,
-      blockedReply: this.deps.config.blockedReply,
-      emitText: visible => this.emit({ type: 'control', ...control(), text_chunk: visible }),
-      onBlocked: () => {
-        traces.note(decision.id, 'blocked')
-        this.deps.metrics.count('safety.blocked')
-        this.deps.observe('safety', { type: 'blocked', id: decision.id })
-        if (!turn.tailAbort) modelAbort.abort()
-      },
-      onCutoff: () => {
-        turn.abort.abort()
-        void turn.playback.cutoff()
-        // Clear captions and reconnect snapshots before waiting for the provider tail.
-        this.emit({ type: 'BARGE_IN', id: decision.id, reason: 'safety' })
-      },
-    })
-    const cancelModel = () => {
-      // A safety cutoff after finish_reason still owes the provider's error/usage tail.
-      if (!text.midTurnBlocked || !turn.tailAbort) modelAbort.abort()
-      sentences.cancel()
-    }
-    turn.abort.signal.addEventListener('abort', cancelModel, { once: true })
+    return this.live.run(turn, this.window)
+  }
 
-    const snapshot: Settings = structuredClone(this.currentSettings)
-    // A queue pause or plugin filter can span a topic change. Still answer the
-    // selected message, but don't seed the new discussion with the old window.
-    const currentWindow = decision.arrived >= this.commands.discussionStartedAt
-    const others = currentWindow ? decision.others : []
-    if (
-      snapshot.longQuestionLow &&
-      snapshot.thinking === 'disabled' &&
-      Array.from(decision.selected.text).length >= 80 &&
-      /为什么|推导|算一下/u.test(decision.selected.text)
-    ) {
-      snapshot.thinking = 'low'
-    }
-
-    const state = this.getMood()
-    if (decision.priority > 0) {
-      this.mood.arousal = Math.min(1, state.arousal + 0.12)
-      this.mood.valence = Math.min(1, Math.max(-1, state.valence + (decision.priority >= 3 ? 0.08 : 0.05)))
-    }
-
-    const control = () => ({
-      id: decision.id,
-      ...this.getMood(),
-      emotion_tag: text.emotion,
-      mood_baseline: snapshot.mood_baseline,
-      // Keep reading through reasoning, emotion tags and held text. Face the
-      // audience as soon as the first visible reply reaches the stage.
-      gaze_target: decision.proactive || /\S/u.test(text.caption) ? ('camera' as const) : ('danmaku_box' as const),
-      half_life_ms: initial.halfLifeMs,
-    })
-
-    this.emit({ type: 'STATE_THINKING', id: decision.id })
-    this.emit({ type: 'control', ...control() })
-
-    // Local previews and demos keep their own playback path without the live word list.
-    this.deps.tts.voice = snapshot.voice
-    const pipeline = new TTSPipeline(
-      this.deps.tts,
-      turn.abort.signal,
-      this.emit,
-      this.deps.config,
-      event => this.deps.observe('pipeline', event),
-      undefined,
-      this.safety.active ? { filter: this.safety, onBlock: text.block } : undefined,
-      traces,
-    )
-
-    let thinkingEnded = false
-    let ending: 'done' | 'truncated' | 'interrupted' = 'truncated'
-    let paidOutcome: PaidOutcome = 'failed'
-    const retryPaid = () => turn.retryUnplayedPaid && !this.shuttingDown && !this.llmAuthBlocked &&
-      !turn.revoked && !text.blocked && decision.priority >= 3 && playback.firstAccepted === null
-    let usedFallback = false
-    let retryIfUndelivered = false
-    let usage: TurnMetrics['usage'] = null
-    let audioError: unknown = null
-
-    const endThinking = () => {
-      if (!thinkingEnded) {
-        thinkingEnded = true
-        this.emit({ type: 'THINKING_END', id: decision.id })
-      }
-    }
-
-    const failAudio = (error: unknown) => {
-      if (audioError !== null) return
-      traces.note(decision.id, 'audio_error')
-      audioError = error
-      console.error('audio.pipeline', String(error))
-      if (playback.firstPcm !== null || this.lastFillerId === decision.id) void turn.playback.cutoff()
-      sentences.cancel()
-    }
-    pipeline.failure.addEventListener('abort', () => failAudio(pipeline.failure.reason), { once: true })
-    const watchdog = new TurnWatchdog({
-      started: turn.started,
-      modelAbort,
-      metrics: this.deps.metrics,
-      backpressureMs: now => sentences.backpressureMs(now),
-      onSlow: decision.proactive ? undefined : () => this.window.tryFiller(decision.id),
-      onTimeout: (reason, elapsedMs) => {
-        this.llmFailure = 'timeout'
-        traces.note(decision.id, reason === 'first_token' ? 'timeout_token' : reason === 'first_text' ? 'timeout_text' : reason)
-        this.deps.observe('llm', { type: 'watchdog_abort', id: decision.id, reason, elapsedMs })
-      },
-    })
-    const audio = playback.pump(pipeline, sentences, () => this.pendingCutoff, at => {
-      if (watchdog.firstToken !== null) this.deps.metrics.sample('firstTokenToPcm', at - watchdog.firstToken)
-    }).then(submitted => {
-      if (!submitted) failAudio(new Error('device lost during audio submission'))
-    }).catch(failAudio)
-
-    let audioFinished: Promise<boolean> | undefined
-    const finishAudio = async (complete: boolean) => {
-      endThinking()
-      if (!turn.abort.signal.aborted) {
-        await text.finish(complete)
-        // No caption after the final safety check means no fallback was queued for synthesis.
-        turn.filteredWithoutReply = text.blocked && !text.caption
-      }
-      if (playback.stopped || audioError !== null) sentences.cancel()
-      else await sentences.end()
-      await audio
-      return playback.finish(pipeline)
-    }
-
-    try {
-      const { replyProvider } = this.deps
-      const httpBlocked = this.httpAuthBlocked || performance.now() < this.mutedUntil
-      const key = httpBlocked ? undefined : this.getLlmKey()
-      if (!key && !httpBlocked && !replyProvider) this.deps.metrics.faults.add('llm_http')
-      if (!key && !replyProvider) return traces.note(decision.id, 'no_key')
-      const plugins = decision.proactive ? null : this.deps.plugins
-      if (plugins) traces.note(decision.id, 'references')
-      const references = plugins ? await plugins.references(decision.selected, modelAbort.signal) : undefined
-      if (modelAbort.signal.aborted) return
-      if (plugins) traces.note(decision.id, 'references_done')
-      const tools = !replyProvider && plugins && llmToolsEnabled(this.llmEndpoint, snapshot.thinking) ? plugins.modelTools() : []
-      const prompt = this.deps.context.assemble(
-        decision.selected,
-        others,
-        snapshot,
-        {
-          proactiveTopic: decision.proactive ? decision.idleTopic ?? decision.selected.text : undefined,
-          references, hasTools: tools.length > 0,
-          trackSources: sources => { turn.promptSources = sources },
-        }
-      )
-      let continuing = false
-      const trace = (event: RequestTrace) => {
-        const now = performance.now()
-        watchdog.trace(event, now)
-        if (event.type === 'response_progress') return
-        observeRequest(event)
-        if (event.type === 'tool_tail') {
-          continuing = true
-        } else if (event.type === 'response_headers' && (!tools.length || continuing)) {
-          // Only tool selection can still issue a new request after receiving headers.
-          turn.promptSources = undefined
-        } else if (event.type === 'content_finished') {
-          turn.tailAbort = modelAbort
-          turn.promptSources = undefined
-          watchdog.stop()
-        }
-        this.deps.observe('llm', { ...event, id: decision.id, elapsedMs: Math.round(now - turn.started) })
-      }
-      const worker = key ? new LLMStreamWorker(key, snapshot, modelAbort.signal, this.llmEndpoint, trace, tools) : null
-      this.requestPhase = 'requesting'
-      // Drain audio while the provider sends usage or an error. Only the terminal
-      // stream result can commit history, award reply credit or publish speak_done.
-      const tail = (reason: string) => {
-        audioFinished = finishAudio(reason === 'stop').catch(error => {
-          failAudio(error)
-          return false
-        })
-      }
-      const selectedText = replyProvider && !decision.proactive && ['chat', 'sc'].includes(viewerKind(decision.selected))
-        ? decision.selected.text : undefined
-      traces.note(decision.id, replyProvider ? 'astra' : 'http')
-      const stream = replyProvider ? replyProvider.stream(prompt, selectedText, modelAbort.signal, trace, {
-        async *stream(messages, onTail) {
-          traces.note(decision.id, 'fallback')
-          usedFallback = true
-          if (worker) yield* worker.stream(messages, onTail)
-          else if (!replyProvider.ready) retryIfUndelivered = true
-          // A ready provider declined this input. Requeueing would immediately pick the same route.
-          else yield { type: 'error', status: null, code: 'fallback_unavailable', message: 'no HTTP fallback', retriable: false }
-        },
-      }, tail) : worker!.stream(prompt, tail)
-      for await (const event of stream) {
-        if (modelAbort.signal.aborted) break
-        if (event.type === 'text' || event.type === 'reasoning') {
-          if (watchdog.firstToken === null) {
-            traces.note(decision.id, 'first_token')
-            this.requestPhase = 'receiving'
-          }
-          // Visible text belongs to the final answer. No prompt can be resent.
-          if (event.type === 'text' && watchdog.firstText === null) {
-            traces.note(decision.id, 'first_text')
-            turn.promptSources = undefined
-          }
-          watchdog.token(event.type)
-          if (event.type === 'reasoning') {
-            this.emit({ type: 'control', ...control(), reasoning_chunk: event.delta }, 'operator')
-          } else {
-            endThinking()
-            watchdog.beginAppend()
-            try {
-              await text.append(event.delta)
-            } finally {
-              watchdog.endAppend()
-            }
-          }
-        } else if (event.type === 'done') {
-          this.llmFailure = event.finishReason === 'stop' ? null : 'error'
-          usage = event.usage ?? null
-          this.deps.metrics.faults.delete('llm_http')
-          if (event.finishReason === 'stop') {
-            if (!text.clamped) ending = 'done'
-            this.deps.metrics.faults.delete('llm_cut')
-          } else {
-            this.deps.metrics.faults.add('llm_cut')
-            traces.note(decision.id, 'incomplete')
-            this.deps.metrics.count('llm.incomplete')
-            this.deps.observe('llm', { type: 'incomplete', id: decision.id, finishReason: event.finishReason })
-          }
-        } else {
-          this.deps.metrics.count(`llm.error.${event.code}`)
-          this.llmFailure = event.status === 408 || event.status === 504 ? 'timeout' : 'error'
-          this.deps.metrics.faults.add(event.code === 'llm_cut' ? 'llm_cut' : 'llm_http')
-          traces.note(decision.id, 'llm_error', { status: event.status ?? undefined })
-          const http = !replyProvider || usedFallback
-          const auth = http && (event.status === 401 || event.status === 403)
-          const limited = http && (event.status === 429 || (event.retriable && event.retryAfterMs !== undefined))
-          // Only a fallback auth error has another route. Never replay a completed stream or spin on a zero delay.
-          retryIfUndelivered = !turn.tailAbort && (auth ? usedFallback : limited && event.retryAfterMs !== 0)
-          if (auth) {
-            this.httpAuthBlocked = true
-            if (this.llmAuthBlocked) {
-              this.queue.clear('llm_auth')
-              if (this.pendingTimer !== null) {
-                clearTimeout(this.pendingTimer)
-                this.pendingTimer = null
-              }
-            }
-            if (this.lastFillerId === decision.id) {
-              this.lastFillerId = null
-              await turn.playback.cutoff()
-            }
-          } else if (limited) {
-            const delayMs = event.retryAfterMs ?? timing.llmRateLimitBackoffMs
-            this.mutedUntil = performance.now() + delayMs
-            traces.note(decision.id, 'cooldown', { delayMs })
-          }
-          console.error(JSON.stringify({ type: 'llm.error', id: decision.id, code: event.code, status: event.status }))
-          break
-        }
-      }
-    } finally {
-      try {
-        this.requestPhase = 'idle'
-        turn.promptSources = undefined
-        watchdog.stop()
-        const deviceEndedOk = await (audioFinished ?? finishAudio(ending === 'done'))
-        if (text.clamped) {
-          traces.note(decision.id, 'clamped')
-          ending = 'truncated'
-        }
-        if (playback.stopped) await playback.cutoff()
-        if (turn.abort.signal.aborted) {
-          ending = text.midTurnBlocked ? 'truncated' : 'interrupted'
-        } else if (text.blocked && !text.midTurnBlocked && text.caption) {
-          ending = 'done'
-        }
-        const completed = ending === 'done' || text.clamped
-        const ok = completed && !playback.stopped && !text.midTurnBlocked && audioError === null && deviceEndedOk
-        // A backup failure has no Astra conversation to discard. Invalidating it
-        // would also retire an unrelated warmup before it can take the queue.
-        if (!usedFallback && (!ok || text.blocked || turn.revoked || text.clamped)) this.deps.replyProvider?.invalidate()
-        if (!ok && ending === 'done') ending = 'truncated'
-        // finishAudio may have published a final caption held by the safety filter.
-        const hasCaption = !!text.caption.trim()
-        if (retryIfUndelivered && !turn.abort.signal.aborted && !hasCaption) turn.retryUnplayedPaid = true
-        const requeuePaid = retryPaid()
-        const said = playback.confirmedText(pipeline)
-        const captionOnly = !ok && !turn.abort.signal.aborted && playback.firstAccepted === null &&
-          !text.blocked && hasCaption
-        paidOutcome = text.blocked ? 'filtered' : ok ? 'replied' : ending === 'interrupted' ? 'interrupted' : 'failed'
-        if (!text.blocked && !turn.revoked && !requeuePaid && hasCaption) {
-          const delivery = said ? (playback.ended && !pipeline.hasSentenceFailure ? 'spoken' : 'partial')
-            : captionOnly ? 'caption_only' : 'unconfirmed'
-          this.deps.context.commit(
-            {
-              id: decision.id,
-              eventId: decision.selected.id,
-              kind: decision.proactive ? 'idle' : viewerKind(decision.selected),
-              ask: decision.proactive ? '（直播间安静暖场）' : decision.selected.text,
-              nickname: decision.proactive ? '暖场' : decision.selected.nickname,
-              said,
-              delivery,
-              captionChars: Array.from(text.caption).length,
-              ending,
-            },
-            !decision.proactive && ok && decision.selected.tags.includes('chat') ? decision.selected.uid : null,
-            currentWindow ? { settings: snapshot, others } : undefined
-          )
-          traces.note(decision.id, 'committed', { memory: delivery })
-        } else {
-          const memory = turn.revoked ? 'revoked' : text.blocked ? 'blocked' : requeuePaid ? 'retry' : 'no_caption'
-          traces.note(decision.id, 'skipped', { memory })
-        }
-        if (!decision.proactive && !turn.revoked && !requeuePaid && ((ok && said) || text.blocked)) {
-          this.window.markReplied(decision.selected)
-        }
-        const { firstToken, firstText } = watchdog
-        if (!decision.proactive) {
-          if (ok && !turn.revoked) {
-            this.lastReplyAt = Date.now()
-            this.replyFailures = 0
-          } else if (!turn.abort.signal.aborted && !turn.revoked && !text.blocked) {
-            this.replyFailures++
-          }
-          this.deps.metrics.recordTurn({
-            id: decision.id,
-            outcome: ok ? 'ok' : ending === 'interrupted' ? 'interrupted' : 'incomplete',
-            stages: {
-              window: elapsed(decision.arrived, decision.decidedAt),
-              queue: elapsed(decision.decidedAt, turn.started),
-              request: elapsed(turn.started, watchdog.firstRequestFlushedAt),
-              token: elapsed(watchdog.firstRequestFlushedAt, firstToken),
-              reasoning: elapsed(firstToken, firstText),
-              sentence: elapsed(firstText, pipeline.synthesisStartedAt),
-              synthesis: elapsed(pipeline.synthesisStartedAt, pipeline.firstRawPcmAt),
-              buffer: elapsed(pipeline.firstRawPcmAt, playback.firstPcm),
-              submit: elapsed(playback.firstPcm, playback.firstAccepted),
-              device: elapsed(playback.firstAccepted, playback.firstPlayout),
-              total: elapsed(decision.arrived, playback.firstPlayout),
-            },
-          })
-        }
-        this.emit(
-          {
-            type: 'metrics',
-            id: decision.id,
-            firstTokenMs: firstToken === null ? null : firstToken - turn.started,
-            firstTextMs: firstText === null ? null : firstText - turn.started,
-            usage,
-            cacheHitRate: promptCacheRate(usage),
-            p95Ms: Object.fromEntries(
-              Object.keys(budgetMs).map(key => [key, this.deps.metrics.p95(key)])
-            ) as TurnMetrics['p95Ms'],
-          },
-          'operator'
-        )
-        this.emitSpeakDone({
-          id: decision.id,
-          ok,
-          cancelled: ending === 'interrupted',
-          ...(captionOnly ? { captionOnly: true } : {}),
-          firstAudioMs: playback.firstAccepted === null ? null : playback.firstAccepted - turn.started,
-        })
-      } catch (error) {
-        await turn.playback.cutoff()
-        this.emitSpeakDone({
-          id: decision.id,
-          ok: false,
-          cancelled: turn.abort.signal.aborted && !text.midTurnBlocked,
-          firstAudioMs: playback.firstAccepted === null ? null : playback.firstAccepted - turn.started,
-        })
-        throw error
-      } finally {
-        if (this.lastFillerId === decision.id) this.lastFillerId = null
-        turn.abort.signal.removeEventListener('abort', cancelModel)
-        this.active = null
-        this.lastActivityAt = performance.now()
-        if (retryPaid()) {
-          traces.note(decision.id, 'retry')
-          this.queue.requeue({
-            ...decision, id: randomUUID(),
-            others: decision.others.filter(event => !this.deps.context.isEventRevoked(event.id)),
-          }, this.lastActivityAt)
-        } else if (!turn.revoked) this.queue.settle(decision.selected, paidOutcome)
-        this.scheduleNextPending()
-      }
-    }
+  private settle(turn: ActiveTurn, paidOutcome: PaidOutcome, requeue: boolean): void {
+    const { decision } = turn
+    if (this.lastFillerId === decision.id) this.lastFillerId = null
+    this.active = null
+    this.lastActivityAt = performance.now()
+    if (requeue) {
+      this.deps.metrics.traces.note(decision.id, 'retry')
+      this.queue.requeue({
+        ...decision, id: randomUUID(),
+        others: decision.others.filter(event => !this.deps.context.isEventRevoked(event.id)),
+      }, this.lastActivityAt)
+    } else if (!turn.revoked) this.queue.settle(decision.selected, paidOutcome)
+    this.scheduleNextPending()
   }
 
   handleCommand = async (frame: ClientFrame, admittedByHub = false) => {
@@ -1181,7 +639,7 @@ export class TurnCoordinator {
     const reply = (
       ok: boolean,
       message: string,
-      id: string | null = this.localPlayback === null ? null : this.localPlayback.id
+      id: string | null = this.local.id
     ): DemoReply => ({
       ok,
       message,
@@ -1199,16 +657,15 @@ export class TurnCoordinator {
       return reply(true, 'observed')
     }
     if (request.type === 'stop_demo') {
-      const local = this.localPlayback
-      if (!local || local.demoText === null || local.id !== request.id)
+      if (this.local.demoId !== request.id)
         return reply(false, '该演示已结束', null)
-      const target = this.activeLocalRun
+      const target = this.local.activeRun
       this.interrupt('operator')
       await target
       return reply(true, '已打断演示', request.id)
     }
     if (request.type === 'interrupt') {
-      const target = this.activeLocalRun ?? this.activeRun
+      const target = this.local.activeRun ?? this.activeRun
       await this.operatorInterrupt(true)
       await target
       return reply(true, '已打断')
@@ -1217,10 +674,10 @@ export class TurnCoordinator {
     if (request.type === 'status') {
       return reply(
         this.deps.tts.ready && this.deps.device.ready,
-        this.preview || this.active !== null ? '播放中' : '就绪'
+        this.local.busy || this.active !== null ? '播放中' : '就绪'
       )
     }
-    if (!this.deps.tts.ready || !this.deps.device.ready || this.active !== null || this.preview) {
+    if (!this.deps.tts.ready || !this.deps.device.ready || this.active !== null || this.local.busy) {
       return reply(false, '设备未就绪或正在播放')
     }
     const id = randomUUID()
@@ -1249,7 +706,7 @@ export class TurnCoordinator {
   }
 
   async waitForActiveTurn(timeoutMs = 2000): Promise<void> {
-    const runs = [this.activeRun, this.activeLocalRun].filter((run): run is Promise<void> => run !== null)
+    const runs = [this.activeRun, this.local.activeRun].filter((run): run is Promise<void> => run !== null)
     if (runs.length === 0) return
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
