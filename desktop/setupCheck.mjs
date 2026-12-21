@@ -20,11 +20,12 @@ export async function probe(path, directory = false) {
   const parts = localPathParts(path)
   if (!parts) return 'attention'
   try {
+    let info
     for (const current of parts) {
-      const info = await lstat(current)
+      info = await lstat(current)
       if (info.isSymbolicLink()) return 'attention'
-      if (current === parts.at(-1)) return (directory ? info.isDirectory() : info.isFile()) ? 'found' : 'attention'
     }
+    if (directory ? info?.isDirectory() : info?.isFile()) return 'found'
   } catch (error) {
     if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') return 'missing'
   }

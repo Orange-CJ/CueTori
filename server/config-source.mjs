@@ -36,9 +36,19 @@ export function localPathParts(path) {
   if (typeof path !== 'string' || !path.trim() || /^[\\/]{2}|[\x00-\x1f]/u.test(path)) return
   const target = resolve(path)
   const { root } = parse(target)
-  if (/^[\\/]{2}/u.test(root) || target.slice(root.length).includes(':')) return
-  let current = root
-  return target.slice(root.length).split(sep).map(segment => current = join(current, segment))
+  if (/^[\\/]{2}/u.test(root) || target.includes(':', root.length)) return
+  return pathPrefixes(target, root.length)
+}
+
+// resolve() normalized the separators. Only slice a prefix when the caller reaches it.
+/** @param {string} target @param {number} start */
+function* pathPrefixes(target, start) {
+  let end = target.indexOf(sep, start)
+  while (end !== -1) {
+    yield target.slice(0, end)
+    end = target.indexOf(sep, end + 1)
+  }
+  yield target
 }
 
 /** Offline checks and portable launches never follow junctions, including in a parent directory.
@@ -52,7 +62,10 @@ export function findCudaDirectory(configured, localOnly) {
     try {
       if (localOnly) {
         const parts = localPathParts(directory)
-        if (!parts || !parts.every(part => lstatSync(part).isDirectory())) return { override, blocked: true }
+        if (!parts) return { override, blocked: true }
+        for (const part of parts) {
+          if (!lstatSync(part).isDirectory()) return { override, blocked: true }
+        }
       } else if (!statSync(directory).isDirectory()) continue
       return { directory, override }
     } catch (error) {

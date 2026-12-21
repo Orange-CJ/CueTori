@@ -3,16 +3,16 @@ import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, rmdir, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, parse, resolve } from 'node:path'
 import test from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { buildManagedKernelArgs, desktopAppArgs, parseDesktopArgs } from '../desktop/cli.mjs'
-import { checkSetup } from '../desktop/setupCheck.mjs'
+import { checkSetup, probe } from '../desktop/setupCheck.mjs'
 import { runVoiceProcess } from '../desktop/voiceProcess.mjs'
 import { voiceTranscript } from '../contracts/rehearsal.mjs'
 import { loadConfig } from '../server/config'
 import { fixtureDir } from './fixtures/workspace'
-import { parseLaunchArgs, parseSpeakArgs, readConfigSource } from '../server/config-source.mjs'
+import { localPathParts, parseLaunchArgs, parseSpeakArgs, readConfigSource } from '../server/config-source.mjs'
 
 test('only an omitted --config tolerates a missing config.local.json in desktop and kernel', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'vtuber-cli-config-'))
@@ -41,6 +41,21 @@ test('only an omitted --config tolerates a missing config.local.json in desktop 
   } finally {
     process.chdir(original)
   }
+})
+
+test('local path checks walk prefixes on demand and stop at a missing parent', async t => {
+  const dir = await fixtureDir(t)
+  const root = parse(dir).root
+  const parts = localPathParts(join(root, 'first', 'ignored', '..', 'second') + '/a'.repeat(2048))
+  assert.ok(parts)
+  assert.equal(parts.next().value, join(root, 'first'))
+  assert.equal(parts.next().value, join(root, 'first', 'second'))
+  assert.deepEqual([...localPathParts(root)!], [root])
+  assert.equal(await probe(join(dir, 'missing') + '/a'.repeat(2048), true), 'missing')
+  assert.equal(await probe(dir, true), 'found')
+  assert.equal(await probe(dir), 'attention')
+  for (const invalid of ['  ', '//host/share', 'file:stream', 'bad\0path'])
+    assert.equal(localPathParts(invalid), undefined)
 })
 
 test('offline setup reports missing or invalid explicit config without checking defaults or leaking values', async t => {
