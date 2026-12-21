@@ -8,6 +8,8 @@ import test from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { buildManagedKernelArgs, desktopAppArgs, parseDesktopArgs } from '../desktop/cli.mjs'
 import { checkSetup } from '../desktop/setupCheck.mjs'
+import { runVoiceProcess } from '../desktop/voiceProcess.mjs'
+import { voiceTranscript } from '../contracts/rehearsal.mjs'
 import { loadConfig } from '../server/config'
 import { fixtureDir } from './fixtures/workspace'
 import { parseLaunchArgs, parseSpeakArgs, readConfigSource } from '../server/config-source.mjs'
@@ -60,7 +62,24 @@ test('offline setup reports missing or invalid explicit config without checking 
   assert.ok(!JSON.stringify(results).includes('private-host'))
   await writeFile(file, JSON.stringify({ ...config, ttsSha256: 'a'.repeat(64), device: 0 }))
   const ready = await checkSetup(file)
-  for (const id of ['model', 'device']) assert.equal(ready.find(item => item.id === id)?.state, 'found')
+  assert.equal(ready.find(item => item.id === 'model')?.state, 'attention', 'a JSON file is not GGUF')
+  assert.equal(ready.find(item => item.id === 'device')?.state, 'found')
+})
+
+test('voice creation counts normalized Unicode characters and rejects control tags', () => {
+  const line = '𠮷'.repeat(300)
+  assert.equal(voiceTranscript('  ' + line + '\n'), line)
+  assert.equal(voiceTranscript(line + '啊'), '')
+  assert.equal(voiceTranscript('一\n 二'), '一 二')
+  assert.equal(voiceTranscript('<|instruct|>'), '')
+})
+
+test('voice job waits for exit and gives a failed process precedence over a broken input pipe', async () => {
+  const options = { signal: new AbortController().signal, timeout: 10000, env: process.env }
+  await assert.rejects(runVoiceProcess(process.execPath, ['-e', 'process.exit(4)'], options,
+    { input: 'a'.repeat(1024 * 1024) }), { code: 4 })
+  await assert.rejects(runVoiceProcess(process.execPath, ['-e', 'setTimeout(() => {}, 10000)'],
+    { ...options, timeout: 100 }), { name: 'TimeoutError' })
 })
 
 test('CLI preserves isolated desktop options and audit when starting a managed kernel', () => {

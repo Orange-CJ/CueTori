@@ -20,6 +20,9 @@ declare global {
       check(): Promise<Check[]>
       voice(): Promise<Uint8Array[] | null>
       studio?: () => Promise<void>
+      setup?: import('./VoiceSetup').SetupRequest
+      makerOnly?: boolean
+      onProgress?: (callback: (percent: number) => void) => () => void
     }
   }
 }

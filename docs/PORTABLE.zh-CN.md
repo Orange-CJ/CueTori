@@ -6,10 +6,29 @@
 
 全新目录下没有 `data/config.local.json` 和默认桌面用户档案时，无参数双击先打开应声雀试播页。点「开始试播」或选一条虚构弹幕。默认静音，电子鸟鸣和本机中文朗读使用系统默认输出，与正式直播配置的声卡无关。没有可用的 Windows 普通话声音时会退回电子鸟鸣。
 
-- 试播使用预设回复，不启动内核，不访问直播间或远端模型。点击「使用向导 → 检查本机」才读取配置做文件检查，不改设置，也不验证实际硬件。
+- 试播使用预设回复，不启动内核，不访问直播间或远端模型。要用自己的音色说第一句话，请点「首次语音配置」。
 - 选择「进入控制台」并确认后，程序会重新启动并按配置拉起真实内核。已有配置或桌面档案时，双击直接进入正常流程。默认端口为 8787。
 - 随时可运行 `.\CueTori.exe --rehearsal` 单独试播，可用 `--runtime-dir` 指定独立档案目录。手动试播不会自动转入直播。不要与会启动内核的 `--demo` 混用。
 - 只要浏览器试播，可单独打开 `resources/app/web/dist/rehearsal.html`。它提供鸟鸣与静音，不包含本机朗读或文件检查。
+
+## 首次语音配置
+
+有一段自己的 WAV 录音或现成的 CosyVoice3 音色即可开始。以下步骤无需终端、手动编辑配置、API 密钥或 Live2D。
+
+1. 把 Desktop、Python、Cosy 三个组件解压到同一个父目录。双击 `CueTori.exe`，点「首次语音配置」。如已跳过向导但还没有本地配置，在控制台菜单「窗口 → 重启并配置语音」返回，重启会停止当前播报。如果已生成本地配置，向导会提示并保留原文件。
+2. **检查环境**。向导检查组件、列出 Windows WASAPI 声卡，并尝试定位 CUDA 12.8。缺少组件时补齐后点「重新检查」。也可选择从 NVIDIA 安装的 CUDA 12.8 文件夹或其中的 `bin`。手选目录检查失败后，点「重新检查」可恢复自动查找。请只选择可信目录，试听会加载其中的 DLL。
+3. **准备音色**。通过「下载指定 F16 权重」在浏览器中打开文件页，下载并选择 `CosyVoice3-2512_F16.gguf`。点击「从 WAV 制作音色」，或选择已有的 CosyVoice3 `prompt_speech` GGUF。向导记住文件位置，保存后请勿移动。放在 `data/assets/tts/cosy/` 的默认权重和 `reference.gguf` 会被自动识别。
+4. **试听并保存**。调低音量，按名称选择耳机或音箱，点击「检查并试听」。程序核对权重 SHA-256、GGUF 文件头、显卡和音频格式，再通过本机 Cosy 播放一句话。首次预热可能需要几十秒。听不到时可刷新并更换设备，虚拟声卡通常不会直接从扬声器出声。
+5. 确认听到后点「听到了，保存配置」。只新建 `data/config.local.json`，已有配置不会覆盖。点「进入控制台」启动应声雀。以后可在「路由 → 采样参数」再次试听。自动回复仍需单独配置模型接口。
+
+## 从 WAV 制作音色
+
+首次配置时点「从 WAV 制作音色」。单独制作可双击解压目录中的 `Make-Voice.cmd`，不用输入命令。单独制作只需要 Desktop 和新版 Cosy 组件，使用本机 CPU，不启动内核，不改已有配置。同一档案目录下，离线试播、首次语音配置和独立制作共用一个窗口。重复打开同一模式会回到原窗口。切换模式时，请按提示先关闭原窗口，再打开需要的功能。
+
+1. 点「导入 WAV」，选择本人录音或已获语音合成授权的录音。请使用本地实际路径，避开网络共享、目录联接和符号链接。用 3–30 秒、最大 48 MB 的 PCM 或 32 位浮点 WAV，单声道或双声道，采样率 8–192 kHz。建议 5–12 秒清晰单人说话，剪掉音乐、回声和长停顿。
+2. 逐字填入录音原文，保留标点，最多 300 字。无需填写角色设定或提示词。换录音后请重新填写。
+3. 首次点「下载模型」从 Hugging Face 获取约 253 MB 的文件。也可以从[固定版本的模型页](https://huggingface.co/Lourdle/Fun-CosyVoice3-0.5B-2512-GGUF/tree/ab01740bbbfcc059fd748163787554f7c8977e64/frontend-onnx)下载 `campplus.int8.onnx` 和 `speech_tokenizer_v3.int8.onnx`，放进同一文件夹，点「选择本地目录」。校验通过后缓存到 `data/frontend-onnx/`，以后可离线制作。
+4. 确认授权后点「制作音色」。向导自动选中新文件，可继续试听。单独制作时点「打开文件位置」查看新文件。每次生成的 `data/voices/voice-*.gguf` 都包含录音特征和原文，取消后续配置也会保留。录音和原文不会上传，请妥善保管生成的文件。
 
 ## 启动真实内核后的状态
 
@@ -36,8 +55,8 @@
 
 - `CueTori.exe` 是入口，`data/` 保存你的资料。
 - `resources/app/.venv/Scripts/python.exe` 是可移动的 Python 3.12 运行时。保留这个目录名。语音识别、视觉服务和相应权重另备。
-- `resources/app/build/cosy-native/bin/cosy-worker.exe` 应和五个 DLL 在一起。当前构建要求 AVX2，GPU 目标为 `sm_86`、`sm_89`、`sm_120a`，没有覆盖所有显卡。若缺少 MSVC 运行库，请从 Microsoft 安装 x64 Visual C++ Redistributable。
-- Cosy 包不含 NVIDIA 驱动或 CUDA。请安装兼容驱动和 [NVIDIA CUDA 12.8](https://developer.nvidia.com/cuda-12-8-0-download-archive)，将配置里的 `cudaBin` 指向包含 `cudart64_12.dll`、`cublas64_12.dll`、`cublasLt64_12.dll` 的目录，或设置 `LIVE2D_CUDA_BIN`。这个构建即使选 CPU 也需要这些动态库。
+- `resources/app/build/cosy-native/bin/` 应有两个 EXE 和六个 DLL。合成使用 `cosy-worker.exe` 和五个配套 DLL，制作音色还需要 `cuetori-extract.exe` 和 `onnxruntime.dll`。当前构建要求 AVX2，GPU 目标为 `sm_86`、`sm_89`、`sm_120a`，没有覆盖所有显卡。若缺少 MSVC 运行库，请从 Microsoft 安装 x64 Visual C++ Redistributable。
+- Cosy 包不含 NVIDIA 驱动或 CUDA。请安装兼容驱动和 [NVIDIA CUDA 12.8](https://developer.nvidia.com/cuda-12-8-0-download-archive)，将配置里的 `cudaBin` 指向包含 `cudart64_12.dll`、`cublas64_12.dll`、`cublasLt64_12.dll` 的目录，或设置 `LIVE2D_CUDA_BIN`。该环境变量指定的目录存在时会优先于手选目录。如它指向旧版，请更新或移除该变量后重启。这个构建即使选 CPU 也需要这些动态库。
 
 ## 配置和资源
 

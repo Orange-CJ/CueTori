@@ -8,6 +8,7 @@ import { delimiter, dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { isPngModel } from '../contracts/modelAssets.mjs'
+import { hasGgufHeader } from './gguf.mjs'
 import { AuditSession } from './AuditSession'
 import { ContextManager } from './ContextManager'
 import { CosyEngine, sha256File } from './CosyEngine'
@@ -124,16 +125,6 @@ async function checkWindowsWorker(config: Config, issues: string[]) {
       issues.push(name + ' 无法检查。' + String(error))
     }
   }
-}
-
-function hasGgufHeader(header: Buffer, size: number, model: boolean) {
-  // The pinned loader requires GGUF v3. A prompt needs feat, embedding, tokens and text.
-  if (header.length !== 24 || header.toString('latin1', 0, 4) !== 'GGUF' || header.readUInt32LE(4) !== 3) return false
-  const tensors = header.readBigInt64LE(8)
-  const metadata = header.readBigInt64LE(16)
-  // Minimum bytes per tensor descriptor and metadata entry, excluding names and tensor data.
-  return tensors >= (model ? 1n : 4n) && metadata >= (model ? 1n : 0n) &&
-    tensors * 24n + metadata * 13n <= BigInt(size - 24)
 }
 
 async function checkAssets(config: Config, voice: string, loopback: boolean, doctor?: { stage?: boolean }) {

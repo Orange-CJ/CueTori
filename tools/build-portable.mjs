@@ -45,7 +45,7 @@ function expect(actual, expected, name) {
 const ffmpeg = 'CueTori-ffmpeg-source-electron-44.9.1-2b68d2ba.zip'
 const sourceHash = '1e9bafab7268571ca2ee6e2c250d656e0d920b30a582c577f3f6b269fa3ff99e'
 const approved = {
-  cosy: values['cosy-sha256']?.toLowerCase() ?? '76fe17b6c1d39f4d3b85ce616c6e40cf8bcd4ccc9827d31f67a067c0a661b39c',
+  cosy: values['cosy-sha256']?.toLowerCase() ?? '8fc2c0178c31345d9edf5349dc347e6c3a8a66fea828973ee59e6a3529c12295',
   python: values['python-sha256']?.toLowerCase() ?? '5c0a52895e8dc6ac4e35be22d47fd18e17d719c20c1e6e07499b691ba183d3d8',
 }
 const app = 'resources/app/'
@@ -62,7 +62,7 @@ async function checkDesktop(files) {
   for (const entry of files) {
     const [key] = entry
     if (!key.startsWith(app)) {
-      if (!['data/config.example.json', 'README.zh-CN.md', 'Import-Model.cmd'].includes(key)) runtime.push(entry)
+      if (!['data/config.example.json', 'README.zh-CN.md', 'Import-Model.cmd', 'Make-Voice.cmd'].includes(key)) runtime.push(entry)
       continue
     }
     const name = key.slice(app.length)
@@ -71,7 +71,7 @@ async function checkDesktop(files) {
       throw Error('Unexpected application file: ' + name)
   }
   if (required.size) throw Error('Missing application files: ' + [...required].join(', '))
-  for (const key of ['README.zh-CN.md', 'Import-Model.cmd']) if (!files.has(key)) throw Error('Missing ' + key)
+  for (const key of ['README.zh-CN.md', 'Import-Model.cmd', 'Make-Voice.cmd']) if (!files.has(key)) throw Error('Missing ' + key)
   expect(files.get('ffmpeg.dll'), '0b7b23d16bf1ef722fb3c132e1e5a9f0973db0c287630f96122acd6660dc8f27', 'ffmpeg.dll')
   expect(files.get('data/config.example.json'), 'afe0807e84634626e3b0ee944c539dbce659758d6fc8f988eea3fb3bd9a81168', 'public configuration')
   expect(sha(lines(runtime)), '42b0d5b9083e6e834f308faa7d3e04d301e5390d73615450effdcab764442ea2', 'Electron files')

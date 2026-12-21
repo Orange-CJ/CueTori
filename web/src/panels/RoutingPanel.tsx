@@ -271,7 +271,7 @@ export function RoutingPanel({ store, children }: { store: RoutingStore; childre
             </StudioButton>
             <StudioButton disabled={state.previewDisabled} onClick={store.previewVoice}>
               <Volume2 className="w-3.5 h-3.5" />
-              <span>试听当前音色</span>
+              <span>{state.previewWait ?? '试听当前音色'}</span>
             </StudioButton>
           </div>
           <AckBanner ack={state.samplingAck} />

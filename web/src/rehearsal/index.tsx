@@ -10,6 +10,7 @@ import { cues } from '../../../contracts/rehearsal.mjs'
 import type { EmotionTag } from '../../../contracts/index'
 import mark from '../assets/cuetori.svg?inline'
 import { Rehearsal, type Sound } from './player'
+import { VoiceSetup } from './VoiceSetup'
 import './rehearsal.css'
 
 const player = new Rehearsal()
@@ -72,7 +73,7 @@ function Guide({ close }: { close: () => void }) {
       </div>
       <footer>
         <p role="status">{error ? '检查失败，请核对应用目录的读取权限。' : window.rehearsal
-          ? '仅检查配置和文件是否存在，不验证硬件、模型内容或实际出声。不读 .env，不查目录链接和系统 PATH。'
+          ? '检查配置、文件和 GGUF 文件头，不验证硬件或实际出声。不读 .env，不查目录链接和系统 PATH。'
           : '用 CueTori.exe --rehearsal 打开桌面试播，可手动检查本机文件。'}</p>
         {window.rehearsal ? <button className="primary" onClick={() => void inspect()} disabled={checking}>
           <HardDrive />{checking ? '检查中…' : results.length ? '重新检查' : '检查本机'}</button>
@@ -105,7 +106,10 @@ function Stage() {
 }
 
 function Studio() {
-  const [guide, setGuide] = useState(false)
+  const makerOnly = window.rehearsal?.makerOnly
+  const [guide, setGuide] = useState(!!makerOnly)
+  const [configured, setConfigured] = useState(false)
+  const setup = configured ? undefined : window.rehearsal?.setup
   const [leaving, setLeaving] = useState(false)
   const state = useSyncExternalStore(player.subscribe, player.snapshot)
   const { index, phase, sound, notice } = state
@@ -128,7 +132,9 @@ function Studio() {
       <div className="brand"><img src={mark} alt="" />CueTori</div>
       <h1>离线试播</h1>
       <div className="actions">
-        <button className="secondary" onClick={() => { if (running) player.stop(); setGuide(true) }}><BookOpen />使用向导</button>
+        <button className={setup ? 'primary' : 'secondary'} onClick={() => { if (running) player.stop(); setGuide(true) }}>
+          <BookOpen />{makerOnly ? '制作音色' : setup ? '首次语音配置' : '使用向导'}
+        </button>
         {openStudio && <button className="studio" disabled={leaving} onClick={() => {
           if (running) player.stop()
           if (window.confirm('将退出试播，启动真实内核和控制台。程序会按本地配置加载设备与服务。确定进入吗？')) {
@@ -179,7 +185,9 @@ function Studio() {
       <span role="status"><ShieldCheck />{notice || '虚构弹幕与预设回复。开启声音后使用系统默认输出，与直播声卡设置无关。'}</span>
       <span className="keys"><kbd>Space</kbd> 播放 / 打断</span>
     </footer>
-    {guide && <Guide close={() => setGuide(false)} />}
+    {guide && (setup
+      ? <VoiceSetup request={setup} close={saved => { setConfigured(saved); setGuide(false) }} />
+      : <Guide close={() => setGuide(false)} />)}
   </div>
 }
 

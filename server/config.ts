@@ -8,7 +8,7 @@ import { randomBytes } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { emotionTags, initial, llmUrl as defaultLlmUrl, modelId as defaultModelId } from '../contracts/index'
 import type { EmotionTag, LiveDanmakuSource, Settings, KernelTuning, StageSync } from '../contracts/index'
-import { parsePort, portableDataDir, readConfigSource, resolveBlivechatPort } from './config-source.mjs'
+import { cudaDirectories, parsePort, portableDataDir, readConfigSource, resolveBlivechatPort } from './config-source.mjs'
 import { DEFAULT_EMOTION_GAIN_DB, DEFAULT_TARGET_RMS_DBFS } from './LoudnessNormalizer'
 import { llmKeyEnv, type ChatProfile } from './LlmEndpoint'
 
@@ -367,8 +367,7 @@ function isDirectorySafe(directory: string): boolean {
 }
 
 export function ttsWorkerPath(config: Config, ...libraryDirectories: string[]): string {
-  const cudaBin = [process.env.LIVE2D_CUDA_BIN, config.cudaBin, 'dependencies/cuda-12.8/bin']
-    .filter((directory): directory is string => Boolean(directory))
+  const cudaBin = cudaDirectories(config.cudaBin)
     .map(directory => resolve(directory))
     .find(isDirectorySafe)
   return [...libraryDirectories, cudaBin, process.env.PATH].filter(Boolean).join(delimiter)

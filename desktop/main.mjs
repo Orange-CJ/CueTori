@@ -12,11 +12,54 @@ import { desktopExitCode, stopManagedKernel } from './shutdown.mjs'
 
 process.chdir(fileURLToPath(new URL('..', import.meta.url)))
 const args = desktopAppArgs(process.argv, app.isPackaged)
-const cli = parseDesktopArgs(args)
-const firstVisit = Boolean(portableDataDir && !args.length && !existsSync(defaultConfigPath) && !existsSync(cli.userDataDir))
-const rehearsal = cli.rehearsal || firstVisit
+const setupRequested = Boolean(portableDataDir && args[0] === '--voice-setup')
+const makerOnly = Boolean(portableDataDir && args.length === 1 && args[0] === '--make-voice')
+const studioArgs = setupRequested ? args.slice(1) : args
+const cli = parseDesktopArgs(makerOnly ? ['--rehearsal'] : studioArgs)
+if (setupRequested && (cli.configPath || cli.noKernel || cli.rehearsal))
+  throw Error('--voice-setup requires a managed desktop with the default config')
+const firstVisit = Boolean(portableDataDir && !existsSync(defaultConfigPath) &&
+  (setupRequested || (!args.length && !existsSync(cli.userDataDir))))
+const rehearsal = cli.rehearsal || firstVisit || setupRequested
 app.setName('CueTori')
 app.setPath('userData', rehearsal ? resolve(cli.runtimeDir, 'rehearsal-profile') : cli.userDataDir)
+
+// Only offline windows sharing this profile compete for the lock.
+const mode = makerOnly ? 'maker' : firstVisit || setupRequested ? 'setup' : 'rehearsal'
+const owner = !rehearsal || app.requestSingleInstanceLock({ mode })
+if (!owner) app.exit(0)
+if (rehearsal && owner) {
+  const labels = { maker: '制作音色', setup: '首次语音配置', rehearsal: '离线试播' }
+  let notifying = false
+  app.on('second-instance', async (_event, _argv, _cwd, data) => {
+    if (shuttingDown) return
+    const [window] = BrowserWindow.getAllWindows()
+    if (window?.isMinimized()) window.restore()
+    window?.focus()
+    // The second launch can explain a conflict, never change this window's IPC access.
+    if (data?.mode === mode || notifying) return
+    const notice = {
+      type: 'info', message: '当前已打开「' + labels[mode] + '」。',
+      detail: data?.mode === 'setup'
+        ? '请先关闭当前窗口，再打开 CueTori。可在试播页选择「首次语音配置」，或在控制台的「窗口」菜单选择「重启并配置语音」。'
+        : '请先关闭当前窗口，再重新打开需要的功能。',
+    }
+    notifying = true
+    try {
+      if (window) await dialog.showMessageBox(window, notice)
+      else await dialog.showMessageBox(notice)
+    } catch (error) {
+      console.error('desktop.second-instance', String(error))
+    } finally {
+      notifying = false
+    }
+  })
+}
+let stopRehearsal
+const existingConfig = {
+  type: 'info', message: '已检测到本地配置，首次语音配置不会覆盖它。',
+  detail: '如需加载已有配置，请退出后重新打开 CueTori。',
+}
 
 const {
   configPath,
@@ -61,9 +104,28 @@ async function forceStop(child) {
   }
 }
 
+async function waitForClose(pending, name, timeoutMs) {
+  let timer
+  try {
+    await Promise.race([pending, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(Error('close timeout after ' + timeoutMs + ' ms')), timeoutMs)
+    })])
+    return true
+  } catch (error) {
+    console.error(name, String(error))
+    return false
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 async function exitApp(code = 0, failure = null) {
   if (shuttingDown) return
   shuttingDown = true
+  if (stopRehearsal) {
+    const drained = await waitForClose(stopRehearsal(), 'desktop.rehearsal', 5000)
+    if (!drained) code ||= 1
+  }
   const child = managedKernel
   managedKernel = null
   const started = performance.now()
@@ -71,17 +133,7 @@ async function exitApp(code = 0, failure = null) {
   const stopped = performance.now()
   if (result !== null && result.code !== 0) console.error('desktop.kernel.shutdown', result)
   // Child exit can precede the last pipe reads and the log file's close event.
-  let timer
-  try {
-    await Promise.race([kernelLogClosed, new Promise(done => {
-      timer = setTimeout(() => {
-        console.error('desktop.log close timeout')
-        done()
-      }, 2000)
-    })])
-  } finally {
-    clearTimeout(timer)
-  }
+  await waitForClose(kernelLogClosed, 'desktop.log', 2000)
   const exitCode = desktopExitCode(code, result)
   if (child !== null) console.log(JSON.stringify({
     type: 'desktop.stopped', kernelMs: Math.round(stopped - started),
@@ -156,16 +208,24 @@ async function startManagedKernel(port) {
 }
 
 app.on('before-quit', event => {
-  if (!shuttingDown) {
-    event.preventDefault()
-    void exitApp(0)
-  }
+  // Closing the last window can request quit twice. Only exitApp may
+  // finish shutdown after the voice job drains or reaches its deadline.
+  event.preventDefault()
+  void exitApp(0)
 })
 
-app.whenReady().then(async () => {
+if (owner) app.whenReady().then(async () => {
   if (configSource === null) {
+    if (setupRequested && (!firstVisit || existsSync(defaultConfigPath))) {
+      await dialog.showMessageBox(existingConfig)
+      return exitApp()
+    }
     const { openRehearsal } = await import('./rehearsal.mjs')
-    return openRehearsal(cli, firstVisit)
+    if (shuttingDown) return
+    return openRehearsal(cli, {
+      firstVisit, makerOnly, studioArgs,
+      onShutdown: stop => { stopRehearsal = stop },
+    })
   }
   const port = explicitPort === null ? configSource.port : Number(explicitPort)
   const blivechatPort = resolveBlivechatPort(configSource.blivechatPort, port)
@@ -439,6 +499,21 @@ app.whenReady().then(async () => {
           },
         },
         { type: 'separator' },
+        ...(portableDataDir && !cli.configPath && !existsSync(defaultConfigPath) && managedKernel ? [{
+          label: '重启并配置语音…',
+          click: async () => {
+            if (existsSync(defaultConfigPath)) return dialog.showMessageBox(control, existingConfig)
+            const { response } = await dialog.showMessageBox(control, {
+              type: 'question', message: '退出当前控制台并打开首次语音配置？',
+              detail: '这会停止本次内核和播报。', buttons: ['取消', '重启'], defaultId: 0, cancelId: 0,
+            })
+            if (response === 1 && !shuttingDown) {
+              if (existsSync(defaultConfigPath)) return dialog.showMessageBox(control, existingConfig)
+              app.relaunch({ args: ['--voice-setup', ...args] })
+              await exitApp(0)
+            }
+          },
+        }] : []),
         {
           label: '退出',
           click: () => {

@@ -78,6 +78,7 @@ async function desktop() {
   await writeFile(join(app, notice), portableText, { flag: 'wx' })
   await copy(root, 'docs/PORTABLE.zh-CN.md', join(top, 'README.zh-CN.md'))
   await copy(root, 'tools/Import-Model.cmd', join(top, 'Import-Model.cmd'))
+  await copy(root, 'tools/Make-Voice.cmd', join(top, 'Make-Voice.cmd'))
   await mkdir(join(top, 'data'))
   const example = await json(join(root, 'config.example.json'))
   for (const key of ['ttsModel', 'cosyPrompt']) example[key] = '../../data/' + example[key]
@@ -110,9 +111,11 @@ async function desktop() {
 
 if (component === 'desktop') await desktop()
 if (component === 'cosy') {
-  for (const name of ['cosy-worker.exe', 'cosyvoice.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll', 'ggml-cuda.dll'])
+  for (const name of ['cosy-worker.exe', 'cosyvoice.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll', 'ggml-cuda.dll',
+    'cuetori-extract.exe', 'onnxruntime.dll'])
     await copy(input, 'bin/' + name, join(app, 'build/cosy-native/bin', name))
-  for (const name of ['Apache-2.0.txt', 'cosyvoice.cpp-MIT.txt', 'GGML-MIT.txt', 'PCRE2-LICENCE.md', 'YaRN-and-nlohmann-json.txt'])
+  for (const name of ['Apache-2.0.txt', 'cosyvoice.cpp-MIT.txt', 'GGML-MIT.txt', 'PCRE2-LICENCE.md', 'YaRN-and-nlohmann-json.txt',
+    'miniaudio.txt', 'onnxruntime-LICENSE.txt', 'onnxruntime-ThirdPartyNotices.txt', 'onnxruntime-Privacy.md'])
     await copy(input, 'licenses/' + name, join(app, 'LICENSES/cosy', name))
 }
 if (component === 'python') {
