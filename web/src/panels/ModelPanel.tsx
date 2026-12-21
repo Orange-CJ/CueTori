@@ -1,5 +1,6 @@
 import { useState, useSyncExternalStore } from 'react'
 import { FolderOpen, HeartHandshake, Save, Sparkles } from 'lucide-react'
+import { BIRD_MODEL, decodeModelPath } from '../../../contracts/modelAssets.mjs'
 import { Live2DSetup } from './Live2DSetup'
 import type { PanelContext } from './shared'
 import type { ModelStore } from '../state/panelStores'
@@ -18,31 +19,36 @@ export function ModelPanel({ store, client }: { store: ModelStore; client?: Pane
 
   const charPct = Math.min(100, (state.personaChars / 3000) * 100)
   const { kernelModelUrl, stageModel } = state
+  const needsLive2D = Boolean(client && !ready && decodeModelPath(state.modelUrl.trim()) !== null)
   const loadFailed = kernelModelUrl && stageModel?.failedUrl === kernelModelUrl
 
   return (
     <>
-      {client && <Live2DSetup client={client} onReady={setReady} />}
-      {(!client || ready) && <StudioCard
-        title="皮套模型"
+      <StudioCard
+        title="舞台角色"
         icon={<FolderOpen className="w-3.5 h-3.5" />}
-        hint="输入 /models/ 下的 .model3.json 路径。这里显示本机舞台的加载结果，OBS 画面请在 OBS 中确认。"
+        hint="应声雀和 PNG 角色无需 Live2D。自备角色请填 /models/ 下的 .pngtuber.json 或 .model3.json 路径。"
       >
         <div className="flex flex-col gap-2">
           <label className="flex flex-col gap-1.5">
-            <span className="text-[11.5px] font-medium text-slate-300">本地模型目录 URL</span>
+            <span className="text-[11.5px] font-medium text-slate-300">角色路径</span>
             <StudioInput
               type="text"
-              placeholder="/models/模型名/模型.model3.json"
+              placeholder="/models/角色名/角色.pngtuber.json"
               value={state.modelUrl}
               onChange={e => store.setModelUrl(e.currentTarget.value)}
             />
           </label>
           <div className="flex items-center gap-2">
-            <StudioButton variant="primary" disabled={state.loadingModel} onClick={store.loadModel}>
+            <StudioButton variant="primary" disabled={state.loadingModel || !state.modelUrl.trim() || needsLive2D} onClick={store.loadModel}>
               <span>{state.loadingModel ? '正在加载…' : '加载模型'}</span>
             </StudioButton>
+            <StudioButton disabled={state.loadingModel} onClick={() => {
+              store.setModelUrl(BIRD_MODEL)
+              store.loadModel()
+            }}>使用应声雀</StudioButton>
           </div>
+          {needsLive2D && <p className="text-xs text-amber-300">加载 Live2D 模型前，请先安装下方两个组件。</p>}
           <AckBanner ack={state.modelAck} />
           <dl className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-1 text-[11.5px] text-slate-400">
             <dt>内核目标</dt>
@@ -52,7 +58,8 @@ export function ModelPanel({ store, client }: { store: ModelStore; client?: Pane
           </dl>
           {loadFailed && <AckBanner ack={{ tone: 'err', text: '本机舞台加载目标模型失败，请检查资源后重试。' }} />}
         </div>
-      </StudioCard>}
+      </StudioCard>
+      {client && <Live2DSetup client={client} onReady={setReady} />}
 
       <StudioCard
         title="人设与情绪基线"

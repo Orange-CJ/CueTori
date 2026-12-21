@@ -63,6 +63,7 @@ function related(plan: string, quote: string) {
 
 // Keep qualifiers for disambiguation, but don't treat a note or count as the task.
 const quantity = /(?:\d+|[一二两三四五六七八九十百]+)[本件个份瓶张封套箱袋册]/u
+const endQuantity = new RegExp(quantity.source + '$', 'u')
 function planTask(plan: string) {
   const key = summaryMatchKey(planKey(plan))
   const note = key.match(/\(([^()]*)\)$/u)
@@ -82,30 +83,60 @@ function withoutCount(text: string) {
   return amount?.index === 0 ? text.slice(amount[0].length) : text
 }
 
+const taskLabel = /^的(?:计划|约定|任务|承诺)(?:被|我|也|都|全部|顺利|已经?|刚刚?|终于){0,3}/u
+
 // Match the whole item. 苹果手机壳 and 包裹的快递单 do not settle 苹果手机 or 包裹.
 function startsItem(text: string, target: string) {
   const item = withoutCount(text)
   return item.toLowerCase().startsWith(target.toLowerCase()) &&
-    /^(?:$|[了啦喽啊呢和]|的(?:计划|约定|任务|承诺)|已经?|刚|终于|完成|办妥|搞定|取消|作废|改成|改为|签收|收到|交付)/u.test(item.slice(target.length))
+    /^(?:$|[了啦喽啊呢和]|已经?|刚|终于|完成|办妥|搞定|取消|作废|改成|改为|签收|收到|交付)/u.test(item.slice(target.length).replace(taskLabel, ''))
 }
 
-function matchesDelivery(source: string, evidence: string, delivery: string) {
-  // Check name and item boundaries in the original clause, even for a shorter quote.
-  const start = source.indexOf(evidence)
-  if (start < 0) return false
+function someOccurrence(text: string, fragment: string, accept: (offset: number) => boolean) {
+  if (!fragment) return false
+  for (let at = text.indexOf(fragment); at >= 0; at = text.indexOf(fragment, at + 1)) {
+    if (accept(at)) return true
+  }
+  return false
+}
+
+// A short quote starting at 完成 must not turn 请完成 into a statement of fact.
+function resultBefore(left: string, prefix: string) {
+  const result = prefix.match(/(?:完成|搞定|办妥|取消|作废|不用再|不必再)了?$/u)
+  if (!result) return false
+  const before = left + prefix.slice(0, result.index)
+  return !/(?:[不想要请会得]|记得|计划|努力|希望|盼着|建议|禁止|很难|做不到)(?:先|去|再)?$/u.test(before)
+}
+
+// A later match must not borrow the result of a different task earlier in the quote.
+function resultAt(left: string, evidence: string, at: number) {
+  if (at <= 0) return true
+  const prefix = evidence.slice(0, at)
+  const rest = (prefix.match(/(?:已经?|刚刚?|终于)$/u)?.[0] ?? '') + evidence.slice(at)
+  return resultBefore(left, prefix) || superseded.test(rest) || finished(rest)
+}
+
+function matchesDelivery(left: string, evidence: string, right: string, delivery: string) {
   function matches(name: string, verb: string, item: string) {
-    const offset = evidence.indexOf(name)
-    if (!name || !item || offset < 0 || !evidence.toLowerCase().includes(item.toLowerCase())) return false
-    const before = source.slice(0, start + offset)
-    const after = source.slice(start + offset + name.length).split(/[,、]/u, 1)[0]
+    if (!item || !evidence.toLowerCase().includes(item.toLowerCase())) return false
+    return someOccurrence(evidence, name, at => matchesAt(at, name, verb, item))
+  }
+  function matchesAt(offset: number, name: string, verb: string, item: string) {
+    const before = left + evidence.slice(0, offset)
+    const after = evidence.slice(offset + name.length) + right
     const theirItem = after.startsWith('的') && startsItem(after.slice(1), item) &&
       (!verb || after.includes(verb) || /收到|签收|交付/u.test(after) || superseded.test(evidence))
     if (before.endsWith('给')) {
       if (/(?:收到|签收)[^,]*给$/u.test(before)) return false
       if (!after || /^[了啦]/u.test(after)) {
-        const at = before.lastIndexOf(item)
-        return at >= 0 && /^(?:终于|已经|已|刚刚|刚)?(?:[建造做买]好)?(?:交|寄|送|还)给$/u.test(before.slice(at + item.length))
+        // In “把两本书交给甲” the item starts at a boundary, unlike the 书 in 通知书.
+        const at = before.toLowerCase().lastIndexOf(item.toLowerCase())
+        if (at < left.length) return false
+        const prefix = before.slice(0, at).replace(endQuantity, '').replace(/[这那][本件个份瓶张封套箱袋册]?$/u, '')
+        return /(?:^|[:“「]|把|将|的|今天|昨天|刚才|周[一二三四五六日天])$/u.test(prefix) &&
+          /^(?:终于|已经|已|刚刚|刚)?(?:[建造做买]好)?(?:交|寄|送|还)给$/u.test(before.slice(at + item.length))
       }
+      if (!resultAt(left, evidence, offset - 1)) return false
       if (theirItem) return true
       const action = after.replace(/^(?:已经|终于|刚刚|已|刚)/u, '')
       if (!action.startsWith(verb)) return false
@@ -123,31 +154,47 @@ function matchesDelivery(source: string, evidence: string, delivery: string) {
 
   // Neither the first nor the last verb character is necessarily the action
   // (阿发寄包裹, 小明买发卡). Require the same split to explain both name and item.
-  for (const action of delivery.matchAll(/[寄送还借买交带造做写发]/gu)) {
+  const actions = [...delivery.matchAll(/[寄送还借买交带造做写发]/gu)]
+  const amount = delivery.match(quantity)
+  if (!actions.length && !amount) {
+    // For 给猫喂水, require an explicit result next to the complete action.
+    const task = '给' + delivery
+    return someOccurrence(evidence.toLowerCase(), task.toLowerCase(), at => {
+      if (!startsItem(evidence.slice(at) + right, task)) return false
+      const before = evidence.slice(0, at)
+      if (resultBefore(left, before)) return true
+      const after = evidence.slice(at + task.length).replace(taskLabel, '')
+      if (/^改[成为]/u.test(after)) return true
+      const result = after.match(/^(?:已经?|刚刚?|终于)?(?:完成|搞定|办妥|取消|作废)/u)
+      return !!result && /^了?(?:100%|百分之一?百)?[了啦喽啊呢哦]?$/u.test(after.slice(result[0].length) + right)
+    })
+  }
+  for (const action of actions) {
     if (matches(delivery.slice(0, action.index), action[0], withoutCount(delivery.slice(action.index + 1)))) return true
   }
-  const amount = delivery.match(quantity)
   return !!amount && matches(delivery.slice(0, amount.index), '', withoutCount(delivery.slice(amount.index)))
 }
 
-function identifies(tasks: ReturnType<typeof planTask>[], index: number, quote: string, source: string) {
+function identifies(tasks: ReturnType<typeof planTask>[], index: number, quote: string, left: string, right: string) {
   const { note, count, word, target, context, delivery, instruction } = tasks[index]
   const evidence = summaryMatchKey(quote)
+  // A quote can end at 取消 while the original clause continues with 了50%.
+  if (incomplete.test(evidence + right)) return false
   const quotedCount = evidence.match(quantity)?.[0]
   if (!target || (count && quotedCount && quotedCount !== count)) return false
   if (word) {
     const tokens = quote.normalize('NFKC').match(/[a-zA-Z0-9_]+/gu)
     if (!tokens?.some(token => token.toLowerCase() === word.toLowerCase())) return false
   }
-  const at = evidence.toLowerCase().indexOf(target.toLowerCase())
   if (delivery) {
-    if (!matchesDelivery(source, evidence, delivery)) return false
-  } else if (at < 0) {
+    if (!matchesDelivery(left, evidence, right, delivery)) return false
+  } else if (!evidence.toLowerCase().includes(target.toLowerCase())) {
     // 寄书 → 书已经寄出. Require the action, object and original context together.
     const [verb, item, extra] = Array.from(target)
     if (!item || extra || !/[寄送还借买交]/u.test(verb) || !related(context, evidence) ||
         !evidence.replace(/已经|终于|刚刚|已|刚/gu, '').includes(item + verb)) return false
-  } else if (instruction && !startsItem(source.slice(source.indexOf(evidence) + at), target)) return false
+  } else if (instruction && !someOccurrence(evidence.toLowerCase(), target.toLowerCase(),
+    offset => startsItem(evidence.slice(offset) + right, target) && resultAt(left, evidence, offset))) return false
   if (Array.from(context).length >= 6 && !related(context, evidence)) return false
   return tasks.every((peer, i) => {
     if (i === index || peer.target.toLowerCase() !== target.toLowerCase()) return true
@@ -157,17 +204,27 @@ function identifies(tasks: ReturnType<typeof planTask>[], index: number, quote: 
   })
 }
 
-const resolved = /完成|办妥|搞定|还清|两清|收到|签收|交付|交给.{0,8}了|[好完到清妥出掉齐][了啦喽]|[已刚].{0,8}[好完到清妥出掉齐]/u
+// 到 alone can mean 想到 or 提到. Require an actual result verb.
+const resolved = /完成|办妥|搞定|还清|两清|收到|签收|交付|交给.{1,8}了|(?:已经?|刚刚?|终于)[寄送还]给.{1,8}了|[好完清妥出掉齐][了啦喽]|[已刚].{0,8}[好完清妥出掉齐]/u
+const acquired = /[买拿送寄交找办做领]到[了啦喽]|[已刚].{0,8}[买拿送寄交找办做领]到/u
+const incomplete = /(?:完成|搞定|办妥|交付|取消|作废)(?:不[了成]|申请|后再|了?度?(?:一半|一?部分|[一二三四五六七八九几]成|百分之(?!一?百)|\d{1,2}(?:\.\d+)?%|\d+\/\d+))/u
 const superseded = /取消|作废|改成|改为|不用再|不必再/u
 const uncertain = /没|未|无法|无力|难以|并非|不(?:能|会|曾|算|是|确定)|可能|差一?(?:点|步|口气)|差不多|还差|只差|几乎|险些|快要|(?<!很)快完成|即将|仍欠|还欠|还得|还要|如果|假如|要是|等到|打算|准备|将要|[吗？?]/u
 const deniedChange = /(?:别|不(?:要|会|能|是|想|用|必)?|禁止)(?:再|说|去)?(?:取消|作废|改成|改为|不用再|不必再)|(?:取消|作废|修改|更改)(?:不[了掉成]|[^,]*失败|无效)/u
 const reminder = /还在等|仍在等|继续|还得补|还是.+[？?]|要不要/u
 type PlanSource = Pick<ChatPair, 'ask' | 'said' | 'delivery'>
 
+function finished(clause: string) {
+  // A result before 想到/提到 can belong to an unrelated action such as 刚吃完饭.
+  const result = clause.split(/[想提说看听聊谈]到/u).at(-1)!
+  return resolved.test(result) || acquired.test(result)
+}
+
 // Check denials in the whole statement so quoting only the positive substring cannot close a plan.
 function hasResult(source: string, clause: string) {
-  if (!superseded.test(clause))
-    return resolved.test(clause) && !uncertain.test(source) && !/明天|下次|将来|记得给|别忘了?给/u.test(source)
+  if (!superseded.test(clause)) {
+    return finished(clause) && !uncertain.test(source) && !/明天|下次|将来|记得给|别忘了?给/u.test(source)
+  }
   if (deniedChange.test(source)) return false
   if (!uncertain.test(source)) return true
 
@@ -185,12 +242,16 @@ function updatePlans(plans: string[], close: unknown, add: unknown, short: strin
   for (const [key, quote] of evidenceMap(close)) {
     const n = Number(key)
     if (!/^[1-9]\d*$/u.test(key) || n > plans.length) throw new SummaryFormatError()
+    const clauses = quote.split(/[,，、]/u)
     const supported = batch.some(({ ask }) => ask.split(/[。！!；;\n]/u).some(raw => {
       if (!raw.includes(quote)) return false
-      // The result, recipient and item must occur together, even in a longer verbatim quote.
       const source = summaryMatchKey(raw)
-      return quote.split(/[,，、]/u).some(clause =>
-        hasResult(source, clause) && identifies(tasks, n - 1, clause, source))
+      // Only the outer clauses touch text outside this verbatim occurrence of the quote.
+      return clauses.some((clause, i) => hasResult(source, clause) && someOccurrence(raw, quote, at => {
+        const left = i === 0 ? summaryMatchKey(raw.slice(0, at)).split(/[,、]/u).at(-1)! : ''
+        const right = i === clauses.length - 1 ? summaryMatchKey(raw.slice(at + quote.length)).split(/[,、]/u, 1)[0] : ''
+        return identifies(tasks, n - 1, clause, left, right)
+      }))
     }))
     if (supported) closed.add(n)
   }

@@ -1,9 +1,16 @@
 import { defineConfig } from 'vite'
+import { rehearsalHtml } from './rehearsalPage.mjs'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), {
+    name: 'cuetori-offline-rehearsal',
+    apply: 'build',
+    async generateBundle() {
+      this.emitFile({ type: 'asset', fileName: 'rehearsal.html', source: await rehearsalHtml() })
+    },
+  }],
   server: {
     host: '127.0.0.1',
     port: 5173,

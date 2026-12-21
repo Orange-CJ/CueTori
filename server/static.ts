@@ -58,7 +58,8 @@ export async function serveStaticWithCanonicalPath(
         res.end()
         return
       }
-      if (relative.startsWith('models/') || relative.startsWith('assets/')) {
+      const model = process.platform === 'win32' ? /^models\//i.test(relative) : relative.startsWith('models/')
+      if (model || relative.startsWith('assets/')) {
         const tag = `"${info.ino}-${info.size}-${info.mtimeNs}-${info.ctimeNs}"`
         res.setHeader('Cache-Control', 'private, no-cache')
         res.setHeader('ETag', `W/${tag}`)

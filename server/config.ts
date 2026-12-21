@@ -1,5 +1,5 @@
 import { statSync } from 'node:fs'
-import { decodeModelPath } from '../contracts/modelAssets.mjs'
+import { decodeStageModelPath } from '../contracts/modelAssets.mjs'
 import { readFile, mkdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { once } from 'node:events'
 import { createServer } from 'node:net'
@@ -259,7 +259,7 @@ export async function loadConfig(localPath?: string, portOverride?: number): Pro
   c.ttsSha256 = c.ttsSha256.trim().toLowerCase()
   if (!/^[0-9a-f]{64}$/u.test(c.ttsSha256))
     throw new Error('config.ttsSha256 must be a 64-digit SHA-256 hex digest')
-  if (c.modelUrl && decodeModelPath(c.modelUrl) === null) throw new Error('config.modelUrl invalid')
+  if (c.modelUrl && decodeStageModelPath(c.modelUrl) === null) throw new Error('config.modelUrl invalid')
   c.persona = upgradeLegacyPersona(c.persona)
   if (c.room !== '' && !/^[1-9]\d{0,14}$/u.test(c.room)) {
     throw new Error('config.room must be empty or a positive integer room ID')

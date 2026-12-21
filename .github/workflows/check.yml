@@ -25,10 +25,10 @@ jobs:
       - name: Check tracked JavaScript and Python scripts
         shell: pwsh
         run: |
-          $files = git -c core.quotepath=false ls-files -- '*.mjs' '*.py'
+          $files = git -c core.quotepath=false ls-files -- '*.mjs' '*.cjs' '*.py'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           foreach ($file in $files) {
-            if ($file.EndsWith('.mjs')) { node --check -- $file }
+            if ($file.EndsWith('.mjs') -or $file.EndsWith('.cjs')) { node --check -- $file }
             else { python -m py_compile -- $file }
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

@@ -209,30 +209,38 @@ export class TurnCoordinator {
     return this.httpAuthBlocked && !this.deps.replyProvider
   }
 
+  private get hasReplySource(): boolean {
+    return !!this.deps.replyProvider || !!this.getLlmKey()
+  }
+
   private get resumeAt(): number {
-    if (this.deps.replyProvider?.ready) return 0
-    return this.httpAuthBlocked ? Infinity : this.mutedUntil
+    const provider = this.deps.replyProvider
+    if (provider?.ready) return 0
+    // With no HTTP route, only provider recovery or the queue expiry can make progress.
+    if (this.httpAuthBlocked || (provider && !this.getLlmKey())) return Infinity
+    return this.mutedUntil
   }
 
   providerChanged(): void {
-    if (this.httpAuthBlocked || this.mutedUntil > performance.now()) this.scheduleNextPending()
-    else this.publishOperatorStatus()
+    this.scheduleNextPending()
   }
 
   get llmState(): OperatorDiagnostics['llm'] {
-    if (!this.getLlmKey()) return 'no_key'
-    if (this.resumeAt === Infinity) return 'auth_failed'
-    if (performance.now() < this.resumeAt) return 'cooldown'
+    const resumeAt = this.resumeAt
+    if (!this.hasReplySource) return 'no_key'
+    if (resumeAt === Infinity) return this.httpAuthBlocked ? 'auth_failed' : 'no_key'
+    if (performance.now() < resumeAt) return 'cooldown'
     return this.requestPhase === 'idle' ? this.llmFailure ?? 'idle' : this.requestPhase
   }
 
   get operatorStatus(): OperatorStatus {
     // A stopped turn is no longer current, but a manual reply must wait for cutoff to finish.
     const current = this.active && !this.active.revoked && !this.active.abort.signal.aborted ? this.active.decision : null
+    const resumeAt = this.resumeAt
     return {
       llm: this.llmState,
       ...(this.deps.getAstraStatus && { astra: this.deps.getAstraStatus() }),
-      cooldownMs: this.httpAuthBlocked ? 0 : Math.max(0, Math.ceil(this.resumeAt - performance.now())),
+      cooldownMs: Number.isFinite(resumeAt) ? Math.max(0, Math.ceil(resumeAt - performance.now())) : 0,
       lastReplyAt: this.lastReplyAt,
       failures: this.replyFailures,
       ...this.queue.snapshot(current, !!this.active || this.preview),
@@ -282,7 +290,7 @@ export class TurnCoordinator {
 
   canTriggerFiller = (id: string): boolean => {
     const triggered =
-      Boolean(this.getLlmKey()) &&
+      this.hasReplySource &&
       !this.queue.paused &&
       !this.llmAuthBlocked &&
       !this.preview &&
@@ -372,7 +380,7 @@ export class TurnCoordinator {
     if (!item) return '该条已处理或已过期'
     if (action.op === 'reply') {
       if (this.active || this.preview) return '请等当前播报结束'
-      if (this.llmAuthBlocked || !this.getLlmKey() || performance.now() < this.resumeAt)
+      if (this.llmAuthBlocked || !this.hasReplySource || performance.now() < this.resumeAt)
         return '模型暂不可用'
       this.queue.take(item)
       this.startRun(item)
@@ -439,7 +447,7 @@ export class TurnCoordinator {
     ) {
       return
     }
-    if (!this.deps.tts?.ready || !this.deps.device?.ready || !this.getLlmKey()) {
+    if (!this.deps.tts?.ready || !this.deps.device?.ready || !this.hasReplySource) {
       this.lastActivityAt = performance.now()
       this.resetIdleTimer()
       return
@@ -888,7 +896,7 @@ export class TurnCoordinator {
       const { replyProvider } = this.deps
       const httpBlocked = this.httpAuthBlocked || performance.now() < this.mutedUntil
       const key = httpBlocked ? undefined : this.getLlmKey()
-      if (!key && !httpBlocked) this.deps.metrics.faults.add('llm_http')
+      if (!key && !httpBlocked && !replyProvider) this.deps.metrics.faults.add('llm_http')
       if (!key && !replyProvider) return
       const plugins = decision.proactive ? null : this.deps.plugins
       const references = plugins ? await plugins.references(decision.selected, modelAbort.signal) : undefined
@@ -937,7 +945,9 @@ export class TurnCoordinator {
         async *stream(messages, onTail) {
           usedFallback = true
           if (worker) yield* worker.stream(messages, onTail)
-          else retryIfUndelivered = true
+          else if (!replyProvider.ready) retryIfUndelivered = true
+          // A ready provider declined this input. Requeueing would immediately pick the same route.
+          else yield { type: 'error', status: null, code: 'fallback_unavailable', message: 'no HTTP fallback', retriable: false }
         },
       }, tail) : worker!.stream(prompt, tail)
       for await (const event of stream) {
@@ -1019,13 +1029,14 @@ export class TurnCoordinator {
         if (!usedFallback && (!ok || text.blocked || turn.revoked || text.clamped)) this.deps.replyProvider?.invalidate()
         if (!ok && ending === 'done') ending = 'truncated'
         // finishAudio may have published a final caption held by the safety filter.
-        if (retryIfUndelivered && !turn.abort.signal.aborted && !text.caption) turn.retryUnplayedPaid = true
+        const hasCaption = !!text.caption.trim()
+        if (retryIfUndelivered && !turn.abort.signal.aborted && !hasCaption) turn.retryUnplayedPaid = true
         const requeuePaid = retryPaid()
         const said = playback.confirmedText(pipeline)
         const captionOnly = !ok && !turn.abort.signal.aborted && playback.firstAccepted === null &&
-          !text.blocked && !!text.caption.trim()
+          !text.blocked && hasCaption
         paidOutcome = text.blocked ? 'filtered' : ok ? 'replied' : ending === 'interrupted' ? 'interrupted' : 'failed'
-        if (!text.blocked && !turn.revoked && !requeuePaid && text.caption.trim()) {
+        if (!text.blocked && !turn.revoked && !requeuePaid && hasCaption) {
           this.deps.context.commit(
             {
               id: decision.id,
@@ -1108,10 +1119,10 @@ export class TurnCoordinator {
         this.active = null
         this.lastActivityAt = performance.now()
         if (retryPaid()) {
-          this.queue.enqueue({
+          this.queue.requeue({
             ...decision, id: randomUUID(),
             others: decision.others.filter(event => !this.deps.context.isEventRevoked(event.id)),
-          })
+          }, this.lastActivityAt)
         } else if (!turn.revoked) this.queue.settle(decision.selected, paidOutcome)
         this.scheduleNextPending()
       }

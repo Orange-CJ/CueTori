@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { readFile, writeFile } from 'node:fs/promises'
-import { basename, dirname, join, resolve } from 'node:path'
+import { lstat, readFile, writeFile } from 'node:fs/promises'
+import { basename, dirname, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { sha256File, type CosyWorkerInfo } from './CosyEngine'
 import { checkedFile, runtimeFiles, runtimeSources, supportFiles } from './runtimeFiles.mjs'
@@ -15,14 +15,38 @@ const required = [...native.map(name => bin + '/' + name), ...standalone, 'web/d
   'desktop/main.mjs', 'server/main.ts', 'contracts/index.ts']
 const digest = /^[0-9a-f]{64}$/u
 
+// runtimeFiles checks the directory itself. Inspect its ancestors from the top down,
+// including the actual configured worker path when it lives outside the runtime tree.
+async function checkTreeParents(root: string, directory: string) {
+  const parents: string[] = []
+  // The caller chooses the root. Only inspect directories below it on this path.
+  while (relative(root, directory) !== '') {
+    const parent = dirname(directory)
+    if (parent === directory || relative(root, parent) === '') break
+    parents.push(parent)
+    directory = parent
+  }
+  for (const parent of parents.reverse()) {
+    const info = await lstat(parent).catch(error => {
+      if (error.code !== 'ENOENT') throw error
+    })
+    if (!info) return // Missing trees are reported as missing files by the inventory.
+    if (!info.isDirectory()) throw new Error('拒绝核验目录链接或非目录 ' + basename(parent))
+  }
+}
+
 // Enumerate the installed tree. Never resolve a filename supplied by a manifest.
 async function inventory(root: string, executable: string) {
   if (!/[\\/]/u.test(executable) || basename(executable).toLowerCase() !== native[0])
     throw new Error('清单核验需要明确指定 cosy-worker.exe 路径')
+  root = resolve(root)
   const workerDir = dirname(resolve(root, executable))
+  const webDir = resolve(root, 'web/dist')
+  await checkTreeParents(root, workerDir)
+  await checkTreeParents(root, webDir)
   const files = new Map<string, string>()
   const nativeFiles = runtimeFiles(workerDir, bin, /(?:^cosy-worker\.exe|\.dll)$/iu, false)
-  for (const tree of [nativeFiles, runtimeFiles(resolve(root, 'web/dist'), 'web/dist'), runtimeSources(root)]) {
+  for (const tree of [nativeFiles, runtimeFiles(webDir, 'web/dist'), runtimeSources(root)]) {
     for await (const { key, file } of tree) files.set(key, await sha256File(file))
   }
   for (const name of standalone) {

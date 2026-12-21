@@ -25,7 +25,7 @@ import type { PluginHost } from './PluginHost'
 import type { ExternalEvents } from './ExternalEvents'
 import { tuning } from './config'
 import { isRecognizedViewer } from './ContextManager'
-import { decodeModelPath } from '../contracts/modelAssets.mjs'
+import { decodeStageModelPath } from '../contracts/modelAssets.mjs'
 import { shutdownMs } from '../contracts/shutdown.mjs'
 const WS_OPERATOR_SUBPROTOCOL = 'vtuber.v1'
 const WS_SESSION_PROTOCOL_PREFIX = 'vtuber-session.'
@@ -46,7 +46,7 @@ function parseViewport(v: unknown): ViewportState {
   return { panX: v.panX, panY: v.panY, zoom: v.zoom }
 }
 function parseModelUrl(v: unknown): string {
-  if (typeof v !== 'string' || (v !== '' && decodeModelPath(v) === null)) throw new Error('invalid modelUrl')
+  if (typeof v !== 'string' || (v !== '' && decodeStageModelPath(v) === null)) throw new Error('invalid modelUrl')
   return v
 }
 function parseSpring(v: unknown): { k: number; d: number; m: number } {

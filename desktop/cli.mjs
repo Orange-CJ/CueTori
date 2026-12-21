@@ -39,6 +39,9 @@ export function parseDesktopArgs(args) {
   }
   const { options, danmakuSource } = parseLaunchArgs(args, 'desktop')
   const runtimeDir = options.get('--runtime-dir') ?? join(portableDataDir ?? '', 'runtime')
+  const rehearsal = options.has('--rehearsal')
+  if (rehearsal && [...options.keys()].some(key => !['--rehearsal', '--runtime-dir', '--config'].includes(key)))
+    throw new Error('--rehearsal accepts only --runtime-dir and --config for offline checks')
   const manifest = options.get('--manifest')
   const demoAudit = options.has('--demo-audit')
   const noKernel = options.has('--no-kernel')
@@ -48,6 +51,7 @@ export function parseDesktopArgs(args) {
     configPath: options.get('--config'),
     manifest,
     runtimeDir,
+    rehearsal,
     userDataDir: resolve(runtimeDir, 'desktop-profile'),
     demo: options.has('--demo'),
     demoAudit,

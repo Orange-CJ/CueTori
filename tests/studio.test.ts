@@ -135,6 +135,13 @@ test('operator renders nine panels and isolates operator tools from viewers and 
     ...props, stores: viewerStores, sandbox: true, operator: false, desktopControl: false,
   }))
   assert.doesNotMatch(sandbox, /tab-diagnostics|tab-plugins|tab-queue/)
+  const modelPanel = (url: string) => {
+    stores.model.setModelUrl(url)
+    return renderToStaticMarkup(createElement(ModelPanel, { store: stores.model, client }))
+  }
+  assert.match(modelPanel('/models/a/a.model3.json'), /加载 Live2D 模型前/)
+  assert.doesNotMatch(modelPanel('/models/a/a.pngtuber.jso'), /加载 Live2D 模型前/)
+  assert.doesNotMatch(modelPanel('builtin:cuetori'), /加载 Live2D 模型前/)
   for (const panel of [
     createElement(ModelPanel, { store: stores.model }),
     createElement(RoutingPanel, { store: stores.routing }),

@@ -55,7 +55,7 @@ export function parseLaunchArgs(args, mode = 'kernel') {
   if (mode === 'record') names.push('--out')
   if (mode === 'desktop') {
     names.push('--token-file')
-    flags.push('--no-kernel')
+    flags.push('--no-kernel', '--rehearsal')
   } else flags.push('--dev', '--managed')
 
   // The wrappers require --out=-h for a literal -h, then forward it as two kernel arguments.

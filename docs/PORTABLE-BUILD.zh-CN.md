@@ -2,6 +2,24 @@
 
 仅在没有个人资料的公开版干净检出上构建。Windows x64、Node 24、Git、7-Zip。只安装锁定依赖，禁用安装脚本。构建账户不配置模型密钥、弹幕登录信息或 Vite 私有变量。每个输出目录必须尚不存在，三个组件分别校验，均不包含 CUDA 运行库。
 
+## 一次组装并验证
+
+先按[下方说明](#逐个组件准备输入)准备干净输入，确保输出目录的父目录已存在，且位于检出目录和各组件目录之外。命令从当前公开源码提交构建，已跟踪文件有改动或存在未忽略的新文件时会退出。请使用独立检出，保留原有运行目录。
+
+```powershell
+npm ci --ignore-scripts --no-audit --no-fund
+node tools/build-portable.mjs D:/out/preview D:/in/electron-v44.9.1-win32-x64.zip D:/in/CueTori-ffmpeg-source-electron-44.9.1-2b68d2ba.zip `
+  --cosy D:/in/cosy --python D:/in/python --python-inventory D:/in/python-inventory.json
+```
+
+- 只做 Desktop 时删除示例最后一行，并去掉上一行末尾的续行符。Cosy 和 Python 也可以单独选装。每个输入目录只放该组件的交付文件。Python 清单放在组件目录之外。
+- [组装工具](../tools/build-portable.mjs)调用下方单组件脚本，按提交短哈希命名各自的 7z。追加 `--zip` 可同时生成 ZIP。FFmpeg 对应源码 ZIP 保持原样，所有归档的摘要见输出目录的 `SHA256SUMS.txt`。工具只在本机生成文件，没有上传、打标签和发布步骤。
+- 工具按独立审查过的摘要核验 Electron、FFmpeg DLL 和源码包、Node 运行依赖、公开配置样例及选装组件。核查插件、桌面入口和两个网页引用的资源，逐包解到空目录核对清单、文件内容和额外项，检查组件之间的路径冲突。完成全部核验后才创建最终交付目录。
+- 当前 Cosy 与 Python 默认采用已审阅组件的 `cosy.sha256`、`python.sha256` 文件摘要。重新构建组件后，先按下方步骤独立核对来源、路径、内容及许可，再将已审阅清单的 SHA-256 传给 `--cosy-sha256` 或 `--python-sha256`。示例命令为 `Get-FileHash -Algorithm SHA256 -LiteralPath D:/review/python/CueTori/python.sha256`。这里的摘要覆盖整个组件清单，与 Python 输入 JSON 的摘要不同。
+- 更新 Electron、Node 依赖、示例配置或 FFmpeg 源码包后，重新审查并更新工具中对应的固定摘要。文件校验无法替代源码审查、资产授权核对及解压后的首次启动、合成和播放验收。
+
+## 逐个组件准备输入
+
 ```powershell
 npm ci --ignore-scripts --no-audit --no-fund
 node tools/stage-portable.mjs desktop D:/out/desktop D:/in/electron-v44.9.1-win32-x64.zip

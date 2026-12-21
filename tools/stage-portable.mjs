@@ -21,7 +21,7 @@ const sha = bytes => createHash('sha256').update(bytes).digest('hex')
 const json = async file => JSON.parse(await readFile(file, 'utf8'))
 const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', windowsHide: true }).trimEnd()
 const revision = git('rev-parse', 'HEAD')
-if (relative(root, git('rev-parse', '--show-toplevel')) || git('status', '--porcelain', '--untracked-files=no'))
+if (relative(root, await realpath(git('rev-parse', '--show-toplevel'))) || git('status', '--porcelain', '--untracked-files=no'))
   throw Error('Build from a clean public Git checkout')
 await mkdir(out)
 const target = await realpath(out)
@@ -31,7 +31,7 @@ for (const base of [root, input]) {
 }
 await mkdir(app, { recursive: true })
 // runtimeFiles yields files only. Match private directory names at any depth.
-const denied = /(?:^|\/)(?:\.env[^/]*|config\.local\.json|runtime|recordings|desktop-profile|\.git|__pycache__|operator-token|desktop-token|live2dcubismcore[^/]*\.js|cubism4(?:\.min)?\.js|(?:cudart|cublas(?:Lt)?|nvcuda)[^/]*\.dll)(?:\/|$)|\.(?:gguf|onnx|moc3|model3\.json|wav|flac|mp[34]|pdb|pem|key|log|jsonl|pyc)$/iu
+const denied = /(?:^|\/)(?:\.env[^/]*|config\.local\.json|runtime|recordings|desktop-profile|rehearsal-profile|\.git|__pycache__|operator-token|desktop-token|live2dcubismcore[^/]*\.js|cubism4(?:\.min)?\.js|(?:cudart|cublas(?:Lt)?|nvcuda)[^/]*\.dll)(?:\/|$)|\.(?:gguf|onnx|safetensors|pth|pt|ckpt|moc3|model3\.json|pngtuber\.json|png|jpe?g|webp|wav|flac|mp[34]|pdb|pem|key|log|jsonl|pyc)$/iu
 function checkPath(key) {
   if (denied.test(key)) throw Error('Refusing to package: ' + key)
 }
@@ -58,7 +58,7 @@ async function desktop() {
   const check = key => { if (!tracked.has(key)) throw Error('Untracked build input: ' + key) }
   for await (const { key } of runtimeSources(root)) check(key)
   for await (const { key } of runtimeFiles(join(root, 'web/src'), 'web/src')) check(key)
-  for (const key of supportFiles) check(key)
+  for (const key of [...supportFiles, 'web/vite.config.ts', 'web/rehearsalPage.mjs', 'web/index.html', 'web/package.json']) check(key)
   execFileSync(process.execPath, [join(root, 'tools/stage-sources.mjs'), app], { windowsHide: true })
   const extra = ['tools/prepare-assets.mjs', 'configs/emotions.extended.example.json', 'LICENSE', 'NOTICE',
     'LICENSES/Apache-2.0.txt', 'LICENSES/blivedm-MIT.txt', 'LICENSES/cosyvoice.cpp-MIT.txt', 'LICENSES/Web-Licenses.txt']
@@ -105,6 +105,7 @@ async function desktop() {
   await build({ root: web, publicDir: false, envDir: false, logLevel: 'error',
     build: { outDir: join(app, 'web/dist'), copyPublicDir: false, emptyOutDir: false } })
   await checkedFile(app, 'web/dist/index.html')
+  await checkedFile(app, 'web/dist/rehearsal.html')
 }
 
 if (component === 'desktop') await desktop()
@@ -132,7 +133,7 @@ const lines = []
 for await (const { key, file } of runtimeFiles(top, 'CueTori')) {
   checkPath(key)
   const bytes = await readFile(file)
-  if (key.startsWith('CueTori/resources/app/web/dist/') && key.endsWith('.js') &&
+  if (key.startsWith('CueTori/resources/app/web/dist/') && /\.(?:js|html)$/u.test(key) &&
       ['CubismMotionQueueEntry', 'CubismFramework', 'csmGetVersion'].some(marker => bytes.includes(marker)))
     throw Error('Unexpected bundled Cubism code: ' + key)
   if (personal.some(p => bytes.includes(p))) throw Error('Refusing to package: ' + key)

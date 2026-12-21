@@ -12,7 +12,7 @@
 | 流式正文 | [TurnTextStream](server/TurnTextStream.ts) 拆出表情标记，按[内容过滤](server/ContentSafety.ts)放行的前缀同步字幕、表情和[分句](server/SentenceStream.ts)。思考片段只发给操作员。 |
 | 语音 | [TTSPipeline](server/TTSPipeline.ts) 管理合成和缓冲。[CosyEngine](server/CosyEngine.ts) 连接[原生 Worker](workers/cosy-worker.cpp)。[DeviceSink](server/DeviceSink.ts) 把音频提交给[设备进程](workers/device.py)。 |
 | 回执 | [PlaybackSession](server/PlaybackSession.ts) 跟踪设备提交、起播、结束与打断。要确认一段已播完，需看到后续片段已到起播时刻，或当前播放正常结束。已发字幕与已确认播出分开记录。 |
-| 表现 | [WS 服务](server/StandaloneWSServer.ts) 分发舞台事件与操作员状态。[OperatorCommands](server/OperatorCommands.ts) 处理操作台命令、配置写入与回执。[舞台控制器](web/src/stageController.ts) 同步模型、视口和校准。[Live2DHost](web/src/Live2DHost.ts) 按设备包络、情绪和各动作层更新角色。 |
+| 表现 | [WS 服务](server/StandaloneWSServer.ts) 分发舞台事件与操作员状态。[OperatorCommands](server/OperatorCommands.ts) 处理操作台命令、配置写入与回执。[舞台控制器](web/src/stageController.ts) 同步模型、视口和校准。[舞台入口](web/src/stageEntry.ts)按角色选择 [Canvas 2D](web/src/png/PngStage.ts) 或 [Live2D](web/src/Live2DHost.ts)。两者共用播放时钟、音量曲线和视口坐标。 |
 
 - `blockedWords` 按归一化后的子串匹配。短词可能误拦，例如 `ass` 会命中 `class`，“死”会命中“游戏死机了”。过滤保留句子和分句边界，建议在词表里使用更具体的词组。
 - 空队列的 `ReplyQueue.nextExpiry` 为 `Infinity`。调度器在安排到期定时器前检查队列长度或队首。新增调度入口时也要先确认队列非空。

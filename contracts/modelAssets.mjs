@@ -1,3 +1,5 @@
+import { EMOTION_TAGS } from './emotions-core.mjs'
+
 export const MAX_MODEL_JSON_BYTES = 2 * 1024 * 1024
 
 // Validate wire paths before URL parsing can normalize away dot segments.
@@ -33,6 +35,92 @@ export function relativeAsset(value) {
 /** @param {unknown} v @returns {v is Record<string, unknown>} */
 const record = v =>
   v !== null && typeof v === 'object' && !Array.isArray(v)
+
+export const BIRD_MODEL = 'builtin:cuetori'
+export const MAX_PNG_BYTES = 16 * 1024 * 1024
+export const MAX_PNG_PIXELS = 32 * 1024 * 1024
+const PNG_SUFFIX = '.pngtuber.json'
+
+/** Dispatch only. Accept external paths through decodeStageModelPath first.
+ * @param {string} url */
+export function isPngModel(url) {
+  return url === BIRD_MODEL || url.endsWith(PNG_SUFFIX)
+}
+
+// Decode once. Keep browser URL resolution and Windows filenames unambiguous.
+/** @param {unknown} value */
+function pngPath(value) {
+  if (typeof value !== 'string' || value.length > 512) return null
+  const path = decodePath(value)
+  if (!path || /[%?#<>"|*\u007f\ud800-\udfff]/u.test(path)) return null
+  for (const part of path.split('/')) {
+    if (!part || part.trim() !== part || part.endsWith('.') ||
+        /^(?:aux|con|prn|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/iu.test(part)) return null
+  }
+  return path
+}
+
+/** @param {string} url */
+export function decodeStageModelPath(url) {
+  if (!isPngModel(url)) return decodeModelPath(url)
+  if (url === BIRD_MODEL) return url
+  if (url.length > 512 || !url.startsWith('/models/')) return null
+  const path = pngPath(url.slice('/models/'.length))
+  return path && path.includes('/') && !path.endsWith('/' + PNG_SUFFIX) ? '/models/' + path : null
+}
+
+/** @typedef {{idle:string, talk?:string, blink?:string, talkBlink?:string}} PngPose */
+/** @typedef {Partial<Record<(typeof EMOTION_TAGS)[number], PngPose>> & { neutral: PngPose & {talk:string} }} PngPoses */
+
+/** @param {unknown} data */
+export function parsePngModel(data) {
+  const fields = ['version', 'back', 'front', ...EMOTION_TAGS]
+  if (!record(data) || data.version !== 1 || Object.keys(data).some(key => !fields.includes(key)))
+    throw new Error('PNGTuber 清单字段无效，version 必须为 1')
+  /** @type {Set<string>} */
+  const required = new Set()
+  /** @param {unknown} value */
+  function asset(value) {
+    const path = pngPath(value)
+    if (!path || !/[^/]\.png$/iu.test(path)) throw new Error('PNGTuber 图片必须是当前目录下的 PNG 相对路径')
+    required.add(path)
+    return path
+  }
+  /** @type {Partial<Record<(typeof EMOTION_TAGS)[number], PngPose>>} */
+  const poses = {}
+  for (const tag of EMOTION_TAGS) {
+    const raw = data[tag]
+    if (raw === undefined && tag !== 'neutral') continue
+    if (!record(raw) || Object.keys(raw).some(key => !['idle', 'talk', 'blink', 'talkBlink'].includes(key)))
+      throw new Error('PNGTuber 表情字段无效或缺少 ' + tag)
+    /** @type {PngPose} */
+    const pose = { idle: asset(raw.idle) }
+    for (const key of /** @type {const} */ (['talk', 'blink', 'talkBlink'])) {
+      if (raw[key] !== undefined) pose[key] = asset(raw[key])
+    }
+    poses[tag] = pose
+  }
+  if (!poses.neutral?.talk) throw new Error('PNGTuber 缺少 neutral.talk')
+  const back = data.back === undefined ? undefined : asset(data.back)
+  const front = data.front === undefined ? undefined : asset(data.front)
+  return { poses: /** @type {PngPoses} */ (poses), back, front, required: [...required] }
+}
+
+/** Size gate before decoding. The renderer must still check that the PNG decodes.
+ * @param {Uint8Array} header
+ * @param {number} byteLength */
+export function readPngSize(header, byteLength) {
+  if (byteLength > MAX_PNG_BYTES) throw new Error('单张 PNG 超过 16 MiB')
+  const view = new DataView(header.buffer, header.byteOffset, header.byteLength)
+  if (header.byteLength < 33 || byteLength < 57 ||
+      view.getUint32(0) !== 0x89504e47 || view.getUint32(4) !== 0x0d0a1a0a ||
+      view.getUint32(8) !== 13 || view.getUint32(12) !== 0x49484452)
+    throw new Error('PNG 文件头无效')
+  const width = view.getUint32(16)
+  const height = view.getUint32(20)
+  if (!width || !height || width > 4096 || height > 4096) throw new Error('PNG 宽高必须在 1 到 4096 像素之间')
+  return { width, height }
+}
 
 /**
  * @param {unknown} data

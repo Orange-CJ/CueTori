@@ -34,7 +34,7 @@ export class FrameStore {
   private readonly playbackEnds = new Map<ServerPayloads['speak_done']['id'], number>()
   private expression: EmotionTag = 'neutral'
   microphone: { rms: number; low: number; high: number } | null = null
-  constructor(private readonly bus: Bus, calibration: Calibration) {
+  constructor(private readonly bus: Bus, calibration: Calibration, source: 'live' | 'rehearsal' = 'live') {
     this.envelope = new EnvelopePlayer(calibration)
     bus.on('control', control => {
       if (control.id !== this.thinkingId) this.thinkingId = null
@@ -107,7 +107,8 @@ export class FrameStore {
       })
       document.addEventListener('visibilitychange', () => {
         this.advancePlayback(performance.now())
-        if (!document.hidden) {
+        // Offline playback schedules a whole utterance once. Its remaining frames still have valid timestamps.
+        if (!document.hidden && source === 'live') {
           this.envelopeId = ''
           this.envelope.reset()
         }
