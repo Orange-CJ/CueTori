@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, rmdir, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
@@ -74,6 +74,32 @@ test('voice creation counts normalized Unicode characters and rejects control ta
   assert.equal(voiceTranscript('<|instruct|>'), '')
 })
 
+function wave(format: number, seconds = 3, extensible = false) {
+  const frame = format === 3 ? 4 : 2
+  const size = seconds * 8000 * frame
+  const data = extensible ? 60 : 36
+  const wav = Buffer.alloc(data + 8 + size)
+  wav.write('RIFF')
+  wav.writeUInt32LE(wav.length - 8, 4)
+  wav.write('WAVEfmt ', 8)
+  wav.writeUInt32LE(data - 20, 16)
+  wav.writeUInt16LE(extensible ? 0xfffe : format, 20)
+  wav.writeUInt16LE(1, 22)
+  wav.writeUInt32LE(8000, 24)
+  wav.writeUInt32LE(8000 * frame, 28)
+  wav.writeUInt16LE(frame, 32)
+  wav.writeUInt16LE(frame * 8, 34)
+  if (extensible) {
+    wav.writeUInt16LE(22, 36)
+    wav.writeUInt16LE(frame * 8, 38)
+    wav.writeUInt32LE(format, 44)
+    wav.write('00001000800000aa00389b71', 48, 'hex')
+  }
+  wav.write('data', data)
+  wav.writeUInt32LE(size, data + 4)
+  return wav
+}
+
 test('portable voice wizard without hardware or downloads', async t => {
   const root = await fixtureDir(t)
   const app = join(root, 'resources/app')
@@ -85,6 +111,7 @@ test('portable voice wizard without hardware or downloads', async t => {
   for (const name of ['desktop/voiceSetup', 'desktop/voiceExtract', 'desktop/voiceProcess', 'desktop/setupCheck',
     'server/config-source', 'server/gguf', 'contracts/modelAssets', 'contracts/emotions-core', 'contracts/rehearsal'])
     await copyFile(name + '.mjs', join(app, name + '.mjs'))
+  for (const name of ['cuetori-extract.exe', 'onnxruntime.dll']) await writeFile(join(bin, name), '')
   const cwd = process.cwd(), exe = process.execPath, env = process.env, electron = process.versions.electron
   try {
     process.chdir(app)
@@ -98,8 +125,43 @@ test('portable voice wizard without hardware or downloads', async t => {
     process.env.LIVE2D_CUDA_BIN = ' env-dir '
     assert.deepEqual(cudaDirectories(' selected '), ['env-dir', 'selected', 'dependencies/cuda-12.8/bin'])
     delete process.env.LIVE2D_CUDA_BIN
+    const wav = join(data, '录音.wav')
     const wrong = join(data, 'wrong')
-    const setup = createVoiceSetup(() => wrong, new AbortController().signal)
+    let transfers = 0
+    const setup = createVoiceSetup((kind: string) => kind === 'cuda' ? wrong : wav, new AbortController().signal, {
+      fetchModel: () => {
+        transfers++
+        return { ok: true, body: [Buffer.alloc(8654637)] }
+      },
+      progress() {},
+    })
+
+    await t.test('accepts PCM, float and extensible WAV, rejects bad lengths and invalid subformats', async () => {
+      for (const valid of [wave(1), wave(3, 30), wave(1, 3, true), wave(3, 3, true), Buffer.concat([wave(1), Buffer.alloc(8)])]) {
+        await writeFile(wav, valid)
+        assert.equal((await setup.request('wav')).wav.name, '录音.wav')
+      }
+      const badGuid = wave(1, 3, true)
+      badGuid[59] = 0
+      const badChunk = wave(1)
+      badChunk.writeUInt32LE(badChunk.length, 40)
+      for (const bad of [wave(1, 2), wave(1, 31), wave(1).subarray(0, -1), badGuid, badChunk]) {
+        await writeFile(wav, bad)
+        assert.match((await setup.request('wav')).error, /重新导出/)
+      }
+    })
+
+    await t.test('checks both targets before fetching and cleans up a wrong digest', async () => {
+      const dir = join(data, 'frontend-onnx')
+      const blocked = join(dir, 'speech_tokenizer_v3.int8.onnx')
+      await mkdir(blocked, { recursive: true })
+      assert.match((await setup.request('downloadTools')).error, /同名/)
+      assert.equal(transfers, 0)
+      await rmdir(blocked)
+      assert.match((await setup.request('downloadTools')).error, /校验失败/)
+      assert.equal(transfers, 1)
+      assert.deepEqual(await readdir(dir), [])
+    })
 
     await t.test('recovers from a bad manual CUDA choice on the next scan', async () => {
       const bundled = join(app, 'dependencies/cuda-12.8/bin')

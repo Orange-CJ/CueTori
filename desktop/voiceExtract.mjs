@@ -16,7 +16,7 @@ const models = [
 const total = models.reduce((sum, [, bytes]) => sum + bytes, 0)
 const bin = resolve('build/cosy-native/bin')
 const exe = join(bin, 'cuetori-extract.exe')
-const invalid = '请选择 3–30 秒、单声道或立体声的普通 PCM 或浮点 WAV，最大 48 MB。'
+const invalid = '请选择 3–30 秒、单声道或立体声的普通 PCM 或浮点 WAV，最大 48 MB。文件头或长度异常时，请重新导出标准 PCM WAV。'
 
 async function localFile(file) {
   const state = await probe(file)
@@ -76,7 +76,12 @@ async function valid(path, [, bytes, digest], signal) {
 
 async function prepare(dir, local, fetchModel, progress, signal) {
   if (await probe(dir, true) === 'missing') await mkdir(dir)
-  if (await probe(dir, true) !== 'found') throw Error('Invalid model directory')
+  const invalidPath = () => Object.assign(Error('Invalid model path'), { code: 'MODEL_PATH' })
+  if (await probe(dir, true) !== 'found') throw invalidPath()
+  // Check both destinations before transferring either file.
+  for (const [name] of models) {
+    if (await probe(join(dir, name)) === 'attention') throw invalidPath()
+  }
   let done = 0, last = -1
   for (const model of models) {
     const [name, bytes, digest] = model

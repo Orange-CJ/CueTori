@@ -198,7 +198,7 @@ export function createVoiceSetup(openDialog, signal, { makerOnly = false, fetchM
         console.warn('setup.' + action, error.code ?? error.name)
         if (error.code === 'LOCAL_PATH') return { error: '请选择可读的本地文件或文件夹，网络路径、目录联接和符号链接无法使用。' }
         if (error.code === 'EEXIST') return { error: '目标文件已经存在，未覆盖。' }
-        if (error.name === 'AbortError') return { error: '操作已停止。' }
+        if (error.code === 'MODEL_PATH') return { error: '请检查 data/frontend-onnx，移走与模型同名的目录或链接，并确认有读写权限。' }
         if (action === 'downloadTools') return { error: '下载或校验失败，请重试，或从模型页下载后选择本地目录。' }
         if (action === 'importTools') return { error: '请确认目录包含指定的两份 INT8 文件，且文件完整。' }
         if (action === 'extract' && error.name === 'TimeoutError')
