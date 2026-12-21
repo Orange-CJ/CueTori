@@ -19,7 +19,7 @@ const enumerate = [
 
 function childOptions(signal, timeout) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
-    /^(SystemRoot|SystemDrive|WINDIR|TEMP|TMP|USERPROFILE|APPDATA|LOCALAPPDATA|ProgramFiles(?:\(x86\))?|ComSpec|ProgramData|PATH|PATHEXT|LIVE2D_CUDA_BIN|CUDA_VISIBLE_DEVICES)$/i.test(name)))
+    /^(SystemRoot|SystemDrive|WINDIR|TEMP|TMP|USERPROFILE|APPDATA|LOCALAPPDATA|ProgramFiles(?:\(x86\))?|ComSpec|ProgramData|PATH|PATHEXT|LIVE2D_CUDA_BIN|CUDA_PATH(?:_V12_8)?|CUDA_VISIBLE_DEVICES)$/i.test(name)))
   return { signal, timeout, env: { ...env, ELECTRON_RUN_AS_NODE: '1', PYTHONDONTWRITEBYTECODE: '1' } }
 }
 
@@ -77,8 +77,8 @@ export function createVoiceSetup(openDialog, signal, { makerOnly = false, fetchM
     checks.worker = await checkFile('worker', worker, 'ttsExecutable', '将 Cosy 包解压到和主包相同的位置。')
     const cuda = await locateCuda(cudaBin)
     checks.cuda = cuda.check
-    // Report a failed selection once, then let the next scan rediscover CUDA.
-    cudaBin = checks.cuda.state === 'found' ? cuda.directory : undefined
+    // Only retain a successful manual selection. Child processes rediscover environment and system paths.
+    if (checks.cuda.state !== 'found' || cuda.directory !== cudaBin || cuda.override) cudaBin = undefined
     for (const id of ['model', 'voice']) {
       const row = await checkFile(id, files[id], id, '请选择文件。')
       checks[id] = { ...row, name: row.state === 'found' ? basename(files[id]) : '' }

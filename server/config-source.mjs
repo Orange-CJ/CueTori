@@ -1,5 +1,6 @@
+import { lstatSync, statSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
-import { dirname, join, relative } from 'node:path'
+import { dirname, join, parse, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 // Both the packaged desktop and its Node-mode child run from resources/app.
@@ -12,16 +13,53 @@ export const defaultConfigPath = join(portableDataDir ?? '', 'config.local.json'
 
 /** @param {string | undefined} configured */
 export function cudaDirectories(configured) {
-  const { LIVE2D_CUDA_BIN, CUDA_PATH_V12_8, ProgramFiles, CUDA_PATH } = process.env
+  const override = process.env.LIVE2D_CUDA_BIN?.trim()
   // Explicit paths and the bundled runtime retain priority over system installs.
-  const dirs = [LIVE2D_CUDA_BIN, configured, 'dependencies/cuda-12.8/bin']
+  const dirs = [override, configured?.trim(), 'dependencies/cuda-12.8/bin']
   if (process.platform === 'win32') {
-    const local = /** @param {string} path */ path => /^[a-z]:[\\/]/iu.test(path)
-    if (CUDA_PATH_V12_8 && local(CUDA_PATH_V12_8)) dirs.push(join(CUDA_PATH_V12_8, 'bin'))
-    if (ProgramFiles && local(ProgramFiles)) dirs.push(join(ProgramFiles, 'NVIDIA GPU Computing Toolkit/CUDA/v12.8/bin'))
-    if (CUDA_PATH && local(CUDA_PATH)) dirs.push(join(CUDA_PATH, 'bin'))
+    /** @param {string | undefined} root */
+    function addLocal(root, suffix = 'bin') {
+      const path = root?.trim()
+      if (path && /^[a-z]:[\\/]/iu.test(path)) dirs.push(join(path, suffix))
+    }
+    addLocal(process.env.CUDA_PATH_V12_8)
+    addLocal(process.env.ProgramFiles, 'NVIDIA GPU Computing Toolkit/CUDA/v12.8/bin')
+    addLocal(process.env.CUDA_PATH)
   }
   return dirs.filter(dir => dir !== undefined).filter(Boolean)
+}
+
+/** Reject network paths and alternate streams before inspecting any path component.
+ * @param {unknown} path
+ */
+export function localPathParts(path) {
+  if (typeof path !== 'string' || !path.trim() || /^[\\/]{2}|[\x00-\x1f]/u.test(path)) return
+  const target = resolve(path)
+  const { root } = parse(target)
+  if (/^[\\/]{2}/u.test(root) || target.slice(root.length).includes(':')) return
+  let current = root
+  return target.slice(root.length).split(sep).map(segment => current = join(current, segment))
+}
+
+/** Offline checks and portable launches never follow junctions, including in a parent directory.
+ * Source builds may use a developer-managed CUDA junction.
+ * @param {string | undefined} configured
+ * @param {boolean} localOnly
+ */
+export function findCudaDirectory(configured, localOnly) {
+  for (const directory of cudaDirectories(configured)) {
+    const override = directory === process.env.LIVE2D_CUDA_BIN?.trim()
+    try {
+      if (localOnly) {
+        const parts = localPathParts(directory)
+        if (!parts || !parts.every(part => lstatSync(part).isDirectory())) return { override, blocked: true }
+      } else if (!statSync(directory).isDirectory()) continue
+      return { directory, override }
+    } catch (error) {
+      if (localOnly && /** @type {NodeJS.ErrnoException} */ (error).code !== 'ENOENT') return { override, blocked: true }
+    }
+  }
+  return {}
 }
 
 const defaultPort = 8787

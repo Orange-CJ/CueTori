@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { buildManagedKernelArgs, desktopAppArgs, parseDesktopArgs } from '../desktop/cli.mjs'
@@ -93,7 +93,40 @@ test('portable voice wizard without hardware or downloads', async t => {
     process.execPath = join(root, 'CueTori.exe')
     const { createVoiceSetup } = await import(pathToFileURL(join(app, 'desktop/voiceSetup.mjs')).href)
     process.execPath = exe
-    const setup = createVoiceSetup(() => undefined, new AbortController().signal)
+    const { cudaDirectories, findCudaDirectory } = await import(pathToFileURL(join(app, 'server/config-source.mjs')).href)
+    assert.deepEqual(cudaDirectories('  '), ['dependencies/cuda-12.8/bin'])
+    process.env.LIVE2D_CUDA_BIN = ' env-dir '
+    assert.deepEqual(cudaDirectories(' selected '), ['env-dir', 'selected', 'dependencies/cuda-12.8/bin'])
+    delete process.env.LIVE2D_CUDA_BIN
+    const wrong = join(data, 'wrong')
+    const setup = createVoiceSetup(() => wrong, new AbortController().signal)
+
+    await t.test('recovers from a bad manual CUDA choice on the next scan', async () => {
+      const bundled = join(app, 'dependencies/cuda-12.8/bin')
+      await mkdir(wrong)
+      await mkdir(bundled, { recursive: true })
+      for (const name of ['cudart64_12', 'cublas64_12', 'cublasLt64_12']) await writeFile(join(bundled, name + '.dll'), '')
+      assert.equal((await setup.request('cuda')).checks.cuda.state, 'missing')
+      assert.equal((await setup.request('scan')).checks.cuda.state, 'found')
+    })
+
+    await t.test('portable CUDA lookup rejects a parent junction before following it', async t => {
+      const target = join(root, 'system')
+      await mkdir(join(target, 'bin'), { recursive: true })
+      try {
+        await symlink(target, join(root, 'alias'), 'junction')
+      } catch (error) {
+        if (process.platform !== 'win32' || (error as NodeJS.ErrnoException).code !== 'EPERM') throw error
+        return t.skip('Windows denied fixture junction creation')
+      }
+      process.env.LIVE2D_CUDA_BIN = '  ' + join(root, 'alias/bin') + ' '
+      assert.equal(findCudaDirectory(undefined, true).blocked, true)
+      assert.equal(findCudaDirectory(undefined, false).directory, join(root, 'alias/bin'))
+      const check = (await setup.request('scan')).checks.cuda
+      assert.equal(check.state, 'attention')
+      assert.match(check.detail, /LIVE2D_CUDA_BIN/)
+      delete process.env.LIVE2D_CUDA_BIN
+    })
 
     await t.test('shutdown detaches an unanswered picker and ignores late fulfillment', { timeout: 3000 }, async () => {
       const closing = new AbortController()
