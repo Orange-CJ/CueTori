@@ -259,6 +259,7 @@ export class DeviceSink {
     clearTimeout(this.readyTimer)
     this.worker = null
     console.error(JSON.stringify({ type: 'device.exit', reason }))
+    this.metrics.count('device.exit')
     this.metrics.faults.add('device_down')
     this.resetState()
   }

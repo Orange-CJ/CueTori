@@ -144,6 +144,8 @@ else writeFileSync(process.argv[2], String(process.pid))
 process.stdin.resume()
 `
   const { dir, engine, metrics, workerEvent } = await cosyFixture(t, script, { readyMs: 500, progressMs: 500 })
+  await metrics.recap.open(dir, false)
+  await metrics.recap.command({ action: 'start', id: null })
   const ready = workerEvent('ready')
   await engine.start()
   const originalPid = engine.pid
@@ -152,6 +154,8 @@ process.stdin.resume()
   assert.notEqual(engine.pid, originalPid)
   assert.equal(engine.ready, true)
   assert.equal(metrics.faults.has('tts_exit'), false)
+  await metrics.recap.close()
+  assert.equal(metrics.recap.page().sessions[0].counts.ttsExit, 1)
   assert.equal(await readFile(join(dir, 'first-spawn'), 'utf8'), String(originalPid))
 })
 

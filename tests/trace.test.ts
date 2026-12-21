@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { isRecapPage, recapLimits } from '../contracts/recap'
+import { timingStages, type TurnTiming } from '../contracts/diagnostics'
+import { RecapReadout } from '../web/src/panels/RecapPanel'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { traceStepLimit, type EventTrace } from '../contracts/trace'
@@ -12,8 +18,184 @@ import { Window } from '../server/Window'
 import { TraceTimeline } from '../web/src/panels/TracePanel'
 import { isTracePage, traceJsonl } from '../web/src/state/trace'
 import { makeEvent } from './fixtures'
+import { fixtureDir } from './fixtures/workspace'
 import { firstSentence, setupTurn } from './fixtures/turn'
 import { writeDelta, finishStream } from './fixtures/sse'
+
+async function openRecap(t: TestContext, { recap }: Metrics) {
+  const directory = await mkdtemp(join(tmpdir(), 'cuetori-recap-'))
+  t.after(async () => {
+    await recap.close()
+    await rm(directory, { recursive: true, force: true })
+  })
+  await recap.open(directory, false)
+  return directory
+}
+
+test('recap spans trace expiry and the diagnostic window, keeps bookmarks and separates idle recovery', async t => {
+  const metrics = new Metrics()
+  const { recap, traces } = metrics
+  const directory = await openRecap(t, metrics)
+  let now = 0
+  t.mock.method(performance, 'now', () => now)
+  traces.receive(makeEvent(), false)
+  const { id } = recap.page().sessions[0]
+  await recap.command({ action: 'mark', id })
+  now = 2000
+  await recap.command({ action: 'mark', id })
+  now = 16 * 60_000
+  assert.deepEqual(traces.list('recent'), [])
+  traces.receive(makeEvent(), false)
+  const stages = Object.fromEntries(timingStages.map(k => [k, null])) as TurnTiming['stages']
+  for (let i = 1; i <= 120; i++) {
+    const timing: TurnTiming = { id: String(i), outcome: 'ok', stages: { ...stages, queue: i, total: i * 100 } }
+    metrics.recordTurn(timing)
+    recap.turn(id, false, timing, 0, 'spoken')
+  }
+  const turn = metrics.latestTurn!
+  recap.turn(recap.idle(), true, { ...turn, outcome: 'interrupted' }, now)
+  recap.turn(id, false, { ...turn, outcome: 'incomplete' }, now, 'spoken')
+  assert.equal(recap.page().sessions[0].counts.recovered, 0)
+  recap.turn(id, false, turn, now, 'spoken')
+  assert.equal(metrics.timings().percentiles.queue.n, 100)
+  const first = recap.page().sessions[0]
+  assert.deepEqual(first.timing.queue, { n: 122, p50: 61, p95: 116 })
+  assert.equal(first.timing.device.n, 0)
+  assert.deepEqual(first.timeline.find(m => m.kind === 'quiet'), { kind: 'quiet', ms: 0, duration: now })
+  assert.equal(first.counts.recovered, 1)
+  assert.equal(first.counts.idle, 1)
+  for (let i = 0; i < recapLimits.automatic; i++) metrics.count('audio.underrun')
+  await recap.close()
+  const next = new Metrics()
+  await next.recap.open(directory, false)
+  const page = next.recap.page()
+  assert.ok(isRecapPage(page))
+  assert.equal(page.sessions[0].status, 'exit')
+  assert.equal(page.sessions[0].timeline.filter(m => m.kind === 'manual').length, 1)
+  assert.ok(page.sessions[0].counts.omitted > 0)
+  const html = renderToStaticMarkup(createElement(RecapReadout, { session: page.sessions[0] }))
+  assert.match(html, /高光时间线/)
+  assert.match(html, /手动高光/)
+  assert.match(html, /122 个有效样本/)
+  await next.recap.close()
+})
+
+test('a recent SC can be withdrawn from a closed recap without affecting the next session', async t => {
+  const { coordinator, metrics, start } = await setupTurn(t, (req, res) => {
+    req.resume()
+    writeDelta(res, firstSentence)
+    finishStream(res)
+  })
+  const directory = await openRecap(t, metrics)
+  const { recap } = metrics
+  const sc = makeEvent({ tags: ['sc'], text: 'private-content', uid: 'private-user', nickname: 'private-name', id: 'private-id' })
+  await start(sc)
+  await coordinator.waitForActiveTurn()
+  const [first] = recap.page().sessions
+  assert.equal(first.counts.spoken, 1)
+  assert.equal(first.paid.replied, 1)
+  assert.ok(first.timeline.some(m => m.kind === 'sc'))
+  assert.ok(await recap.command({ action: 'end', id: first.id }))
+  metrics.traces.receive(makeEvent(), false)
+  assert.equal(recap.page().sessions.length, 1)
+  assert.ok(await recap.command({ action: 'start', id: first.id }))
+  assert.equal(await recap.command({ action: 'mark', id: first.id }), false)
+  coordinator.revokeEvents([sc.id])
+  await recap.close()
+  const raw = await readFile(join(directory, 'recaps.json'), 'utf8')
+  assert.doesNotMatch(raw, /private-|欢迎你|turn-test-key|traceId|nickname/)
+  const [latest, old] = JSON.parse(raw)
+  assert.equal(latest.paid.revoked, 0)
+  assert.equal(old.paid.replied, 0)
+  assert.equal(old.paid.revoked, 1)
+  assert.deepEqual(old.timeline, [])
+})
+
+test('revoking an SC settled after recording stopped cannot debit an uncounted receipt', async t => {
+  const metrics = new Metrics()
+  const directory = await openRecap(t, metrics)
+  const queue = new ReplyQueue(metrics)
+  const { recap, traces } = metrics
+  const sc = makeEvent({ tags: ['sc'] })
+  traces.receive(sc, true)
+  const [{ id }] = recap.page().sessions
+  assert.ok(await recap.command({ action: 'end', id }))
+  queue.settle(sc, 'replied')
+  assert.ok(await recap.command({ action: 'start', id }))
+  queue.revoke(new Set([sc.id]))
+  assert.equal(queue.snapshot(null, false).recentPaid[0].outcome, 'revoked')
+  assert.ok(isRecapPage(recap.page()))
+  await recap.close()
+  const restored = new Metrics().recap
+  await restored.open(directory, false)
+  const page = restored.page()
+  assert.equal(page.storage, 'ok')
+  assert.equal(page.sessions.length, 2)
+  for (const session of page.sessions) {
+    assert.equal(session.paid.replied, 0)
+    assert.equal(session.paid.revoked, 0)
+  }
+  await restored.close()
+})
+
+test('recap reports a failed device end without credit for the caption', async t => {
+  const turn = await setupTurn(t, (req, res) => {
+    req.resume()
+    writeDelta(res, firstSentence)
+    finishStream(res)
+  }, { device: { ready: true, pid: 0, filler: () => false, async cutoff() {}, async submit() {}, async end() { return false } } })
+  await openRecap(t, turn.metrics)
+  await turn.start()
+  await turn.coordinator.waitForActiveTurn()
+  const [session] = turn.metrics.recap.page().sessions
+  assert.equal(session.counts.audioError, 1)
+  assert.equal(session.counts.spoken, 0)
+  assert.equal(session.counts.failed, 1)
+})
+
+for (const recover of [false, true]) {
+  test(recover ? 'recap retries a failed live save on exit' : 'recap rejects a failed final save after tolerating live errors', async t => {
+    const { recap } = new Metrics()
+    const dir = join(await fixtureDir(t), 'runtime')
+    await recap.open(dir, false)
+    await writeFile(dir, 'block directory creation')
+    assert.ok(await recap.command({ action: 'start', id: null }))
+    assert.equal(recap.page().storage, 'failed')
+    recap.receive('chat', false, false)
+    assert.equal(recap.page().sessions[0].counts.chat, 1)
+
+    if (!recover) {
+      await assert.rejects(recap.close(), /Final recap save failed/)
+      await recap.close()
+      return
+    }
+    await rm(dir)
+    await recap.close()
+    assert.equal(recap.page().storage, 'ok')
+    const [saved] = JSON.parse(await readFile(join(dir, 'recaps.json'), 'utf8'))
+    assert.equal(saved.status, 'exit')
+    assert.equal(saved.counts.chat, 1)
+  })
+}
+
+test('a corrupt recap is isolated from the operator and never overwritten', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'cuetori-bad-recap-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const path = join(directory, 'recaps.json')
+  const { recap } = new Metrics()
+  await writeFile(path, '[{"unexpected":"private-content"}]')
+  await recap.open(directory, true)
+  recap.idle()
+  const page = recap.page()
+  assert.equal(page.storage, 'invalid')
+  assert.equal(page.sessions[0].replay, true)
+  assert.equal(isRecapPage(page), true)
+  assert.doesNotMatch(JSON.stringify(page), /private-/)
+  page.sessions[0].timeline.push({ ms: 0, kind: 'manual', ...{ text: 'private-content' } })
+  assert.equal(isRecapPage(page), false)
+  await recap.close()
+  assert.equal(await readFile(path, 'utf8'), '[{"unexpected":"private-content"}]')
+})
 
 function read(metrics: Metrics, id: string): EventTrace {
   const trace = metrics.traces.read(id)
@@ -35,6 +217,7 @@ test('one SC joins both attempts and its receipt, including 429 backoff but no r
     finishStream(res)
   })
   const { metrics, coordinator } = turn
+  await openRecap(t, metrics)
   metrics.traces.snapshot = () => ({
     pending: 2, llm: 'error', ttsReady: true, deviceReady: false, bufferedMs: 82, underruns: 3,
   })
@@ -49,6 +232,11 @@ test('one SC joins both attempts and its receipt, including 429 backoff but no r
   assert.equal(trace.traceId, read(metrics, String(first.id)).traceId)
   assert.equal(trace.traceId, read(metrics, second.id).traceId)
   assert.equal(trace.outcome, 'replied')
+  const recap = metrics.recap.page().sessions[0]
+  assert.equal(recap.counts.sc, 1)
+  assert.equal(recap.counts.selected, 1)
+  assert.equal(recap.paid.replied, 1)
+  assert.equal(recap.counts.spoken, 1)
   assert.equal(trace.attempts, 2)
   assert.deepEqual(trace.steps.filter(s => s.code === 'started').map(s => s.turnId), [first.id, second.id])
   const error = trace.steps.find(s => s.code === 'llm_error')
@@ -97,8 +285,9 @@ test('manual skip has a trace before a turn exists, revocation updates it, dupli
   assert.equal(metrics.traces.list('paid').length, 1)
 })
 
-test('window and queue gift merges preserve the first trace through plugin clones and expiry', async () => {
+test('window and queue gift merges preserve the first trace through plugin clones and expiry', async t => {
   const metrics = new Metrics()
+  await openRecap(t, metrics)
   const queue = new ReplyQueue(metrics)
   const window = new Window(metrics, d => queue.enqueue(d), () => false, undefined, async e => ({ ...e }))
   const gift = () => makeEvent({ tags: ['gift'], text: '送出 测试 ×1' })
@@ -116,6 +305,11 @@ test('window and queue gift merges preserve the first trace through plugin clone
   const trace = read(metrics, row.id)
   assert.equal(trace.traceId, first)
   const links = trace.steps.filter(s => s.code === 'gift_merge')
+  const recap = metrics.recap.page().sessions[0]
+  assert.equal(recap.counts.gift, 3)
+  assert.equal(recap.counts.merged, 2)
+  assert.equal(recap.paid.expired, 1)
+  assert.equal(recap.counts.skipped, 1)
   assert.equal(links.length, 2)
   for (const link of links) {
     const other = read(metrics, link.relatedTraceId!)

@@ -328,6 +328,11 @@ code.plugin-help { border-radius: 10px; padding: 10px; background: var(--well); 
 }
 
 .trace-card { grid-column: 1 / -1; font-size: 13px; font-variant-numeric: tabular-nums; }
+.recap-totals { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.recap-totals strong { font-size: 18px; }
+.recap-breakdown { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; font-size: 13px; padding-top: 8px; }
+.recap-list { max-height: 420px; overflow-y: auto; }
+.recap-list [data-manual=true] strong { color: var(--primary); font-weight: 700; }
 .trace-list button { display: flex; width: 100%; padding: 10px 4px; align-items: center; gap: 6px; border-bottom: 1px solid var(--line); }
 .trace-list button > span:first-child { flex: 1; text-align: left; }
 .trace-list button:hover { background: var(--hover); }

@@ -374,6 +374,7 @@ export class Astra {
     this.blockedUntil = Math.max(this.connection?.exhaustedUntil ?? 0, Date.now() + (quota ? 300000 : 30000))
     if (quota) this.quotaUntil = this.blockedUntil
     this.countMetric(quota ? 'astra.quota' : 'astra.unavailable')
+    if (!quota && error instanceof Error && error.message === 'timeout') this.countMetric('astra.timeout')
     console.warn('astra.fallback', quota ? 'quota' : error instanceof Error &&
       /^(home|cli|login|model|tool|closed|timeout|rpc|incomplete|delta)$/.test(error.message) ? error.message : 'unavailable')
     this.retire()

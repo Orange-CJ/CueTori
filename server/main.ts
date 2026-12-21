@@ -395,6 +395,7 @@ async function close(): Promise<void> {
     await clean('memory.drain', async () => {
       if (!await memory.drain()) process.exitCode = 1
     })
+    await clean('recap', () => metrics.recap.close())
     runtimeLock.close()
     clearTimeout(warning)
     report('kernel.stopped')
@@ -410,6 +411,8 @@ try {
   signal.throwIfAborted()
   // Reserve the port before creating audit/recording files or replacing shared settings and credentials.
   await audit.open()
+  signal.throwIfAborted()
+  await metrics.recap.open(runtimeDirectory, replay !== null)
   signal.throwIfAborted()
   if (settingsMigrated && coordinator.currentSettings.revision === initialSettings.revision) {
     await saveSettings(coordinator.currentSettings, runtimeDirectory).then(

@@ -5,7 +5,7 @@ import type { TelemetryStore } from '../state/telemetryStore'
 import { StatusPill, StudioButton, StudioCard } from '../ui/primitives'
 
 const kinds = { chat: '弹幕', gift: '礼物', guard: '上舰', sc: 'SC' }
-const results: Record<PaidOutcome, string> = {
+export const results: Record<PaidOutcome, string> = {
   replied: '已回复', failed: '回复失败', expired: '已过期', cancelled: '手动取消',
   revoked: '已撤回', overflow: '队列已满', filtered: '已过滤', interrupted: '已打断',
 }

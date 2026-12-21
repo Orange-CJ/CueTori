@@ -211,9 +211,12 @@ test('S1 DeviceSink rejects cross-epoch submit and end after worker restart whil
 
   let readyCount = 0
   const readyEvents = new EventEmitter()
+  const metrics = new Metrics()
+  await metrics.recap.open(dir, false)
+  await metrics.recap.command({ action: 'start', id: null })
   const sink = new DeviceSink(
     makeDummyConfig({ python: process.execPath }),
-    new Metrics(),
+    metrics,
     () => {},
     () => {},
     null,
@@ -245,6 +248,8 @@ test('S1 DeviceSink rejects cross-epoch submit and end after worker restart whil
   // A fresh turn on worker #2 succeeds normally
   assert.equal(await sink.submit(chunk, { id: 'turn-new', index: 0, text: 'c', emotion: 'neutral' }, signal), true)
   assert.equal(await sink.end('turn-new'), true)
+  await metrics.recap.close()
+  assert.equal(metrics.recap.page().sessions[0].counts.deviceExit, 1)
 })
 
 test('closing before device ready cancels startup recovery', async () => {
