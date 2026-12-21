@@ -6,7 +6,7 @@ import { checkSetup } from './setupCheck.mjs'
 import { renderRehearsalVoice } from './rehearsalSpeech.mjs'
 import { createVoiceSetup } from './voiceSetup.mjs'
 
-export async function openRehearsal(cli, firstVisit) {
+export async function openRehearsal(cli, firstVisit, makerOnly) {
   const file = resolve('web/dist/rehearsal.html')
   if (!statSync(file, { throwIfNoEntry: false })?.isFile()) {
     throw new Error(app.isPackaged
@@ -26,7 +26,7 @@ export async function openRehearsal(cli, firstVisit) {
     webPreferences: {
       session: offline, sandbox: true, contextIsolation: true, nodeIntegration: false,
       preload: resolve('desktop/rehearsal-preload.cjs'),
-      additionalArguments: firstVisit ? ['--first-visit'] : [],
+      additionalArguments: firstVisit ? ['--first-visit'] : makerOnly ? ['--make-voice'] : [],
     },
   })
   const view = window.webContents
@@ -52,27 +52,48 @@ export async function openRehearsal(cli, firstVisit) {
     return narration
   })
   handle('check', () => checkSetup(cli.configPath))
-  if (firstVisit) {
+  if (firstVisit || makerOnly) {
+    const downloads = session.fromPartition('cuetori-voice-models', { cache: false })
     const setup = createVoiceSetup(async kind => {
-      const picker = kind === 'cuda'
+      const picker = kind === 'onnx'
+        ? { title: '选择含两个 INT8 提取模型的文件夹', properties: ['openDirectory'] }
+        : kind === 'wav'
+        ? { title: '选择自己的录音或已获授权的录音', properties: ['openFile'], filters: [{ name: 'WAV', extensions: ['wav'] }] }
+        : kind === 'cuda'
         ? { title: '选择可信的 CUDA 12.8 安装目录或 bin 文件夹', properties: ['openDirectory'] }
         : { title: kind === 'model' ? '选择 CosyVoice3 F16 权重' : '选择已获授权的 GGUF 参考音色',
           properties: ['openFile'], filters: [{ name: 'CosyVoice3', extensions: ['gguf'] }] }
       const result = await dialog.showOpenDialog(window, picker)
       return result.filePaths[0]
-    }, pending.signal)
+    }, pending.signal, {
+      makerOnly,
+      fetchModel: (url, options) => downloads.fetch(url, options),
+      progress: percent => { if (!pending.signal.aborted) view.send('rehearsal:progress', percent) },
+    })
+    let created
     handle('setup', async (action, value) => {
-      if (typeof action !== 'string' || (value !== undefined && value !== null && !Number.isSafeInteger(value)))
+      if (typeof action !== 'string' || (action === 'extract' ? typeof value !== 'string' || value.length > 300
+        : value !== undefined && value !== null && !Number.isSafeInteger(value)))
         throw Error('Invalid setup request')
-      if (action === 'downloadModel' || action === 'downloadCuda') {
+      if (action === 'reveal' && created) {
+        shell.showItemInFolder(resolve('../../data/voices', created))
+        return {}
+      }
+      if (action === 'modelPage') {
+        await shell.openExternal('https://huggingface.co/Lourdle/Fun-CosyVoice3-0.5B-2512-GGUF/tree/ab01740bbbfcc059fd748163787554f7c8977e64/frontend-onnx')
+        return {}
+      }
+      if (firstVisit && (action === 'downloadModel' || action === 'downloadCuda')) {
         const url = action === 'downloadCuda' ? 'https://developer.nvidia.com/cuda-12-8-0-download-archive'
           : 'https://huggingface.co/Lourdle/Fun-CosyVoice3-0.5B-2512-GGUF/blob/ab01740bbbfcc059fd748163787554f7c8977e64/CosyVoice3-2512_F16.gguf'
         await shell.openExternal(url)
         return {}
       }
-      return setup.request(action, value)
+      const result = await setup.request(action, value)
+      if (result.created) created = result.created
+      return result
     })
-    handle('studio', () => {
+    if (firstVisit) handle('studio', () => {
       if (setup.busy) throw Error('Setup still running')
       app.relaunch({ args: ['--runtime-dir', resolve(cli.runtimeDir)] })
       window.close()

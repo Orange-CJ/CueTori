@@ -28,9 +28,16 @@ node tools/stage-portable.mjs python D:/out/python D:/in/python D:/in/python-inv
 ```
 
 - 主包用 Electron 原始归档，对照已锁定 npm 包的 checksums.json。7-Zip 在默认位置或通过 `SEVEN_ZIP` 指定。只复制清单中的三种语言、六个 Node 运行依赖和程序文件。前端关闭 Vite 的 public 与 env 目录。升级前端后按实际输出复核 [Web 许可](../LICENSES/Web-Licenses.txt)。
-- Cosy 输入为中立目录中的 `bin/` 和 `licenses/`。按[原生构建说明](USAGE.zh-CN.md#构建原生语音程序)从固定上游、固定 PCRE2 和三份补丁重建，整份源码、工具与中间文件都放在无个人标识的路径。使用 `-CudaArch '86-real;89-real;120-real'`，核对实际架构、所需 DLL 和二进制路径。六个程序文件和五个许可文件的名字见[组装脚本](../tools/stage-portable.mjs)。禁止直接复制开发环境 bin。
+- Cosy 输入为中立目录中的 `bin/` 和 `licenses/`。按[原生构建说明](USAGE.zh-CN.md#构建原生语音程序)从固定上游、固定 PCRE2 和三份补丁重建合成组件，整份源码、工具与中间文件都放在无个人标识的路径。使用 `-CudaArch '86-real;89-real;120-real'`，核对实际架构、所需 DLL 和二进制路径。另加入下述 CPU 提取工具。八个程序文件和九个许可及说明文件的名字见[组装脚本](../tools/stage-portable.mjs)。禁止直接复制开发环境 bin。
 - Python 输入为从官方 Python 3.12 x64 嵌入包和[锁定的运行依赖](../workers/requirements.lock.txt)单独组装的 `.venv/`，不允许搬运开发环境。清单为独立审阅的 JSON 对象，键为 `.venv/` 开头、使用正斜线的相对文件名，值包含小写十六进制 `sha256`。必须包含解释器、标准库、PortAudio 和第三方许可，并测试插件监督、脚本同目录导入及 UTF-8 通信。
 - 每次只在对应输出目录内归档 `CueTori/`。解到全新目录，按组件根目录的 `*.sha256` 核对全部文件及额外项。检查绝对路径、凭据、模型、音频和用户数据，实测首启、显式配置、三窗、退出及选装组件。不要重新压缩曾经运行的目录。
+
+## 构建 WAV 提取工具
+
+1. 在独立的中立目录中准备与合成组件相同提交的干净源码，分别置于 `cosy/`（含 `vendor/pcre2`）和 `ggml/`。提取工具无需直播补丁。使用 MSVC x64、CMake 和 Ninja。
+2. 下载 [ONNX Runtime CPU 1.24.4 Windows x64](https://github.com/microsoft/onnxruntime/releases/download/v1.24.4/onnxruntime-win-x64-1.24.4.zip)，核对归档 SHA-256 为 `d2319fddfb6ea4db99ccc4b60c85c517bcd855721f5daa6a06d40d7cb2ee2357`，解压到同级的 `onnxruntime-win-x64-1.24.4/`。
+3. 运行 `tools/build-voice-extract.ps1 -Root D:/build/extract`，将 Root 改为上述中立目录。仅从 `out/` 取 `cuetori-extract.exe` 和 `onnxruntime.dll` 放入 Cosy 输入的 `bin/`。核查 DLL 和路径，保留原有合成程序。
+4. 将 ONNX Runtime 的 `LICENSE`、`ThirdPartyNotices.txt` 和 `Privacy.md` 复制到 Cosy 输入的 `licenses/`，加前缀 `onnxruntime-`，给 LICENSE 加 `.txt` 后缀。将 `cosy/vendor/miniaudio/miniaudio.h` 末尾许可正文保存为 `miniaudio.txt`。不包含 ONNX 模型、录音或生成的音色。
 
 ## 同步 FFmpeg 源码
 

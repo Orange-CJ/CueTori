@@ -7,6 +7,7 @@ import { promisify } from 'node:util'
 import { BIRD_MODEL } from '../contracts/modelAssets.mjs'
 import { defaultConfigPath, portableDataDir } from '../server/config-source.mjs'
 import { checkCuda, checkFile, probe } from './setupCheck.mjs'
+import { createVoiceMaker } from './voiceExtract.mjs'
 
 const exec = promisify(execFile)
 const python = '.venv/Scripts/python.exe'
@@ -69,9 +70,10 @@ async function command(args, signal, timeout) {
   }
 }
 
-// Only the portable first-run window can create a setup session. Never execute paths from a user's config.
-export function createVoiceSetup(choose, signal) {
+// Only portable windows can create a session. Never execute paths from a user's config.
+export function createVoiceSetup(choose, signal, { makerOnly = false, fetchModel, progress } = {}) {
   if (!portableDataDir) throw Error('Portable setup only')
+  const make = createVoiceMaker(choose, fetchModel, progress)
   const files = {
     model: '../../data/assets/tts/cosy/CosyVoice3-2512_F16.gguf',
     voice: '../../data/assets/tts/cosy/reference.gguf',
@@ -120,9 +122,19 @@ export function createVoiceSetup(choose, signal) {
     }
   }
 
-  async function run(action, device, active) {
-    if (saved || await probe(defaultConfigPath) !== 'missing' || await probe(portableDataDir, true) !== 'found')
+  async function run(action, value, active) {
+    if (saved || (!makerOnly && await probe(defaultConfigPath) !== 'missing') || await probe(portableDataDir, true) !== 'found')
       return { error: '配置已存在或目录不可用。向导不会覆盖已有配置。' }
+    if (['maker', 'wav', 'downloadTools', 'importTools', 'extract'].includes(action)) {
+      verified = played = undefined
+      const result = await make(action, value, childOptions(active, 120000))
+      if (result.created && !makerOnly) {
+        files.voice = join('../../data/voices', result.created)
+        return { ...result, ...await scan(active) }
+      }
+      return result
+    }
+    if (makerOnly) throw Error('Voice creation only')
     if (action === 'save') {
       if (!played) return { error: '请先完成一次试听。' }
       await withDraft(played, file => copyFile(file, defaultConfigPath, constants.COPYFILE_EXCL))
@@ -142,6 +154,7 @@ export function createVoiceSetup(choose, signal) {
 
     verified = played = undefined
     if (action === 'verify') {
+      const device = value
       if (!ready) return { error: '请先补齐组件和语音文件，再重新检查。' }
       if (device !== null && !outputs.some(d => d.index === device)) return { error: '请刷新并选择有效的输出设备。' }
       // Use the kernel's pinned F16 digest. Never bless a picked file by hashing it into the config.
@@ -172,7 +185,7 @@ export function createVoiceSetup(choose, signal) {
 
   return {
     get busy() { return !!job },
-    async request(action, device) {
+    async request(action, value) {
       if (action === 'cancel') {
         verified = undefined
         job?.abort()
@@ -181,11 +194,20 @@ export function createVoiceSetup(choose, signal) {
       if (job || signal.aborted) return { error: '正在处理上一步，请稍候。' }
       job = new AbortController()
       try {
-        return await run(action, device, AbortSignal.any([signal, job.signal]))
+        return await run(action, value, AbortSignal.any([signal, job.signal]))
       } catch (error) {
         console.warn('setup.' + action, error.code ?? error.name)
-        if (error.code === 'EEXIST') return { error: '配置已经存在，未覆盖。' }
-        if (error.name === 'AbortError') return { error: '已停止试听。' }
+        if (error.code === 'EEXIST') return { error: '目标文件已经存在，未覆盖。' }
+        if (error.name === 'AbortError') return { error: '操作已停止。' }
+        if (action === 'downloadTools') return { error: '下载或校验失败，请重试，或从模型页下载后选择本地目录。' }
+        if (action === 'importTools') return { error: '请确认目录包含指定的两份 INT8 文件，且文件完整。' }
+        if (action === 'extract') return { error: ({
+          2: '无法解码录音，请另存为 PCM WAV。',
+          3: '请选用 3–30 秒的录音。',
+          4: '录音几乎静音，请换一段清晰的人声。',
+          5: '无法加载提取模型，请检查内存和 Cosy 组件。',
+          7: '无法保存音色，请检查磁盘空间和写入权限。',
+        })[error.code] ?? '制作失败，请检查录音、Cosy 组件和磁盘空间。' }
         if (action === 'preview') return { error: '试听失败，请检查显存、音色和输出设备后重试。' }
         return { error: '操作未完成，请检查组件和目录写入权限。' }
       } finally {

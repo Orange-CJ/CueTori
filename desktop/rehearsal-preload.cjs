@@ -4,8 +4,14 @@ const { contextBridge, ipcRenderer } = require('electron')
 contextBridge.exposeInMainWorld('rehearsal', {
   check: () => ipcRenderer.invoke('rehearsal:check'),
   voice: () => ipcRenderer.invoke('rehearsal:voice'),
-  ...(process.argv.includes('--first-visit') && {
-    studio: () => ipcRenderer.invoke('rehearsal:studio'),
-    setup: (action, device) => ipcRenderer.invoke('rehearsal:setup', action, device),
+  ...(process.argv.includes('--first-visit') && { studio: () => ipcRenderer.invoke('rehearsal:studio') }),
+  ...((process.argv.includes('--first-visit') || process.argv.includes('--make-voice')) && {
+    makerOnly: process.argv.includes('--make-voice'),
+    setup: (action, value) => ipcRenderer.invoke('rehearsal:setup', action, value),
+    onProgress: callback => {
+      const listener = (_event, percent) => callback(percent)
+      ipcRenderer.on('rehearsal:progress', listener)
+      return () => ipcRenderer.removeListener('rehearsal:progress', listener)
+    },
   }),
 })

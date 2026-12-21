@@ -95,6 +95,8 @@ if ($hash.Hash -ne $example.ttsSha256) { throw "主模型校验失败，请核�
 
 ### 用自己的录音制作参考音色
 
+Windows 便携版用户可在[首次语音配置或独立制作窗口](PORTABLE.zh-CN.md#从-wav-制作音色)导入 WAV，跳过下面的手动编译步骤。便携版使用固定的 INT8 提取模型。
+
 已有兼容的 CosyVoice3 `prompt_speech` GGUF，可以跳到[核对配置](#核对配置)，把 `cosyPrompt` 指向该文件。如果手上只有 WAV 录音，请按下面的步骤提取音色，直接改扩展名无效。
 
 1. 从[同一版本的前端模型目录](https://huggingface.co/Lourdle/Fun-CosyVoice3-0.5B-2512-GGUF/tree/ab01740bbbfcc059fd748163787554f7c8977e64/frontend-onnx)下载 `speech_tokenizer_v3.onnx` 和 `campplus.onnx`，将它们保存到刚才创建的 `assets/tts/cosy/frontend-onnx/`。仅提取音色时需要这两个文件。

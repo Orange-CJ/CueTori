@@ -13,7 +13,8 @@ import { desktopExitCode, stopManagedKernel } from './shutdown.mjs'
 process.chdir(fileURLToPath(new URL('..', import.meta.url)))
 const args = desktopAppArgs(process.argv, app.isPackaged)
 const setupRequested = portableDataDir && args.length === 1 && args[0] === '--voice-setup'
-const cli = parseDesktopArgs(setupRequested ? ['--rehearsal'] : args)
+const makerOnly = Boolean(portableDataDir && args.length === 1 && args[0] === '--make-voice')
+const cli = parseDesktopArgs(setupRequested || makerOnly ? ['--rehearsal'] : args)
 const firstVisit = Boolean(portableDataDir && !existsSync(defaultConfigPath) &&
   (setupRequested || (!args.length && !existsSync(cli.userDataDir))))
 const rehearsal = cli.rehearsal || firstVisit
@@ -167,7 +168,7 @@ app.on('before-quit', event => {
 app.whenReady().then(async () => {
   if (configSource === null) {
     const { openRehearsal } = await import('./rehearsal.mjs')
-    return openRehearsal(cli, firstVisit)
+    return openRehearsal(cli, firstVisit, makerOnly)
   }
   const port = explicitPort === null ? configSource.port : Number(explicitPort)
   const blivechatPort = resolveBlivechatPort(configSource.blivechatPort, port)

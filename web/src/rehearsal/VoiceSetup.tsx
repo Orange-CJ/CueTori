@@ -2,19 +2,30 @@ import { useEffect, useRef, useState } from 'react'
 import { ArrowRight, Check, ChevronLeft, ExternalLink, FolderOpen, LoaderCircle, RefreshCw, Volume2, X } from 'lucide-react'
 
 type Action = 'scan' | 'cuda' | 'model' | 'voice' | 'downloadCuda' | 'downloadModel' | 'verify' | 'preview' | 'cancel' | 'save'
+  | 'maker' | 'wav' | 'extract' | 'importTools' | 'downloadTools' | 'modelPage' | 'reveal'
 type Item = 'python' | 'worker' | 'cuda' | 'model' | 'voice'
 type Scan = {
   checks: Record<Item, { state: 'found' | 'attention' | 'missing'; detail: string; name?: string }>
   outputs: { name: string; index: number; default: boolean }[]
 }
-type Result = Partial<Scan> & { error?: string; verified?: string; played?: boolean; saved?: boolean }
-export type SetupRequest = (action: Action, device?: number | null) => Promise<Result>
+type Wav = { name: string; seconds: string }
+type Result = Partial<Scan> & { error?: string; verified?: string; played?: boolean; saved?: boolean
+  prepared?: boolean; created?: string; wav?: Wav }
+export type SetupRequest = (action: Action, value?: number | string | null) => Promise<Result>
 const labels = { python: 'Python 音频组件', worker: 'Cosy 语音组件', cuda: 'CUDA 12.8', model: '语音权重', voice: '参考音色' }
 const pages = ['检查环境', '准备音色', '试听并保存']
 const files: Item[][] = [['python', 'worker', 'cuda'], ['model', 'voice']]
 
 export function VoiceSetup({ request, close }: { request: SetupRequest; close(saved: boolean): void }) {
   const dialog = useRef<HTMLDialogElement>(null)
+  const standalone = !!window.rehearsal?.makerOnly
+  const [making, setMaking] = useState(standalone)
+  const [wav, setWav] = useState<Wav>()
+  const [text, setText] = useState('')
+  const [consent, setConsent] = useState(false)
+  const [prepared, setPrepared] = useState(false)
+  const [progress, setProgress] = useState(0)
+  const [created, setCreated] = useState('')
   const [step, setStep] = useState(0)
   const [scan, setScan] = useState<Scan>()
   const [device, setDevice] = useState<number | null>(null)
@@ -30,11 +41,27 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
   async function run(action: Action) {
     if (busy) return
     setBusy(action)
+    setProgress(0)
+    if (action === 'maker') {
+      setMaking(true)
+      setCreated('')
+    }
     cancelled.current = false
     setError('')
     if (action !== 'save') setPlayed(false)
     try {
-      let result = await request(action, action === 'verify' ? device : undefined)
+      let result = await request(action, action === 'verify' ? device : action === 'extract' ? text : undefined)
+      if (result.prepared !== undefined) setPrepared(result.prepared)
+      if (result.wav || (action === 'wav' && result.error) || result.created) {
+        setWav(result.wav)
+        setConsent(false)
+        setText('')
+      }
+      if (result.created) {
+        setCreated(result.created)
+        setMaking(standalone)
+      }
+      if (action === 'voice') setCreated('')
       if (result.checks && result.outputs) {
         setScan({ checks: result.checks, outputs: result.outputs })
         if (device !== null && !result.outputs.some(d => d.index === device &&
@@ -50,7 +77,7 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
         setBusy('preview')
         result = await request('preview')
       }
-      if (cancelled.current) return setError('已停止试听。')
+      if (cancelled.current && !result.created) return setError(making ? '操作已停止。' : '已停止试听。')
       if (result.played) setPlayed(true)
       if (result.saved) setSaved(true)
       if (result.error) setError(result.error)
@@ -63,14 +90,19 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
 
   useEffect(() => {
     dialog.current?.showModal()
-    void run('scan')
+    void run(standalone ? 'maker' : 'scan')
+    return window.rehearsal?.onProgress?.(setProgress)
   }, [])
-  useEffect(() => { dialog.current?.querySelector('.guide-body')?.scrollTo(0, 0) }, [step])
+  useEffect(() => { dialog.current?.querySelector('.guide-body')?.scrollTo(0, 0) }, [step, making, created])
 
   const message = error || (busy === 'verify' ? '正在校验权重、音色、显卡和声卡…'
     : busy === 'preview' ? '正在预热并播放试听，首次加载可能需要几十秒。'
     : busy === 'save' ? '正在创建配置…'
+    : busy === 'extract' ? '正在本机提取音色…'
+    : busy === 'downloadTools' ? '正在下载并校验提取模型 · ' + progress + '%'
+    : busy === 'importTools' ? '正在导入并校验提取模型 · ' + progress + '%'
     : busy ? '正在检查本机…'
+    : making ? '录音和原文只在本机处理。' : step === 1 && created ? '音色已选中，保存在 data/voices。'
     : played ? '设备已完成播放。确认听到后再保存。'
     : step < 2 ? '保存前不会改变现有设置。' : '请先调低音量。试听不会连接直播间。')
 
@@ -79,10 +111,47 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
     <div className="guide">
       <header>
         <div><div className="eyebrow">本机语音 · CosyVoice3</div>
-          <h2 id="voice-title">{saved ? '语音配置已保存' : '让应声雀说第一句话'}</h2></div>
+          <h2 id="voice-title">{making ? created ? '音色已制作完成' : '从 WAV 制作音色' : saved ? '语音配置已保存' : '让应声雀说第一句话'}</h2></div>
         <button className="icon" disabled={!!busy} aria-label="关闭向导" onClick={() => close(saved)}><X /></button>
       </header>
-      {saved ? <>
+      {making ? <>
+        <div className="guide-body voice-maker">
+          {created ? <>
+            <p>文件已保存在 CueTori 目录下。原有语音配置保持不变。</p>
+            <strong className="extra">data/voices/{created}</strong>
+            <button className="file-link" disabled={!!busy} onClick={() => run('reveal')}><FolderOpen />打开文件位置</button>
+          </> : <>
+            <p>选一段 3–30 秒的清晰单人录音，建议 5–12 秒，避开音乐、回声和长停顿。</p>
+            <div className="wav-picker">
+              <button className="secondary" disabled={!!busy} onClick={() => run('wav')}><FolderOpen />{wav ? '更换 WAV' : '导入 WAV'}</button>
+              <strong>{wav ? wav.name + ' · ' + wav.seconds + ' 秒' : '尚未选择录音'}</strong>
+            </div>
+            <label className="output">录音原文
+              <textarea rows={3} value={text} maxLength={300} disabled={!!busy || !wav} placeholder="逐字填写这段录音里的话，保留标点，无需添加角色设定。"
+                onChange={e => setText(e.target.value)} />
+            </label>
+            <div className="extra">{prepared ? <strong>提取模型已就绪 · 可离线制作</strong> : <>
+              <p>首次制作需要两份提取模型。可从 Hugging Face 下载，或导入已有的 INT8 文件。</p>
+              <div className="model-actions">
+                <button className="secondary" disabled={!!busy} onClick={() => run('downloadTools')}>下载模型 · 253 MB</button>
+                <button className="file-link" disabled={!!busy} onClick={() => run('importTools')}>选择本地目录</button>
+                <button className="file-link" disabled={!!busy} onClick={() => run('modelPage')}>模型页<ExternalLink /></button>
+              </div>
+              <p>campplus.int8.onnx 和 speech_tokenizer_v3.int8.onnx</p>
+            </>}</div>
+            <label className="permission"><input type="checkbox" checked={consent} disabled={!!busy || !wav}
+              onChange={e => setConsent(e.target.checked)} />这是我本人的录音，或我已获得语音合成授权。</label>
+          </>}
+        </div>
+        <footer>
+          {!standalone && <button className="back" disabled={!!busy} onClick={() => { setMaking(false); setError('') }}><ChevronLeft />返回</button>}
+          <p role="status" className={error ? 'failure' : ''}>{busy && <LoaderCircle />}{message}</p>
+          {created ? <button className="primary" disabled={!!busy} onClick={() => run('maker')}>再做一个</button>
+            : busy === 'extract' || busy === 'downloadTools' || busy === 'importTools'
+              ? <button className="secondary" onClick={() => { cancelled.current = true; void request('cancel').catch(() => setError('停止失败。')) }}>取消</button>
+              : <button className="primary" disabled={!!busy || !wav || !text.trim() || !consent || !prepared} onClick={() => run('extract')}>制作音色</button>}
+        </footer>
+      </> : saved ? <>
         <div className="guide-body">
           <p>下次双击 CueTori 就能直接进入控制台。请保留刚才选用的权重和音色文件。</p>
           <p className="extra">在「路由 → 采样参数」可以再次试听。自动回复还需配置模型接口和直播间。</p>
@@ -95,7 +164,7 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
         <div className="guide-body">
           {step < 2 ? <>
             <p>{step === 0 ? '无需直播间、API 密钥或 Live2D。把 Python 和 Cosy 包解压到与主包相同的父目录，然后重新检查。'
-              : '选择两个 GGUF 文件。向导会记住位置，不复制大文件。请先把文件放到长期使用的目录。'}</p>
+              : '选择语音权重，再导入现成的 GGUF 音色或用自己的 WAV 录音制作。选好的文件请勿移动。'}</p>
             <ol>{files[step].map(id => {
               const item = scan?.checks[id]
               const ok = item?.state === 'found'
@@ -105,13 +174,15 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
                   <p>{item?.name || (ok ? '已找到' : item?.detail || '正在检查…')}</p>
                   {id === 'cuda' && !ok && <button className="file-link" disabled={!!busy} onClick={() => run('downloadCuda')}>前往 NVIDIA 下载<ExternalLink /></button>}
                   {id === 'model' && <button className="file-link" disabled={!!busy} onClick={() => run('downloadModel')}>下载指定 F16 权重 · 约 1.6 GB<ExternalLink /></button>}
+                  {id === 'voice' && <button className="file-link" disabled={!!busy} onClick={() => run('maker')}>从 WAV 制作音色<ArrowRight /></button>}
+                  {id === 'voice' && created && <button className="file-link" disabled={!!busy} onClick={() => run('reveal')}>打开文件位置<FolderOpen /></button>}
                 </div>
                 {(id === 'model' || id === 'voice' || id === 'cuda') &&
                   <button className="secondary" disabled={!!busy} onClick={() => run(id)}>{ok ? '更换' : id === 'cuda' ? '选择目录' : '选择文件'}</button>}
               </li>
             })}</ol>
             <p className="extra">{step === 0 ? '需要 NVIDIA 显卡和驱动。若已安装 CUDA，请选择可信的 CUDA 12.8 安装目录或其中的 bin 文件夹。'
-              : '请使用有权用于语音合成的 CosyVoice3 参考音色（prompt_speech）。只有 WAV 录音时需要先提取音色，修改扩展名无效。'}</p>
+              : '请只使用获授权的音色。新制作的 GGUF 包含录音特征和原文，请妥善保管。'}</p>
           </> : <>
             <label className="output">播放设备
               <select disabled={!!busy} value={device ?? ''} onChange={e => {

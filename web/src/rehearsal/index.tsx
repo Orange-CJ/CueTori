@@ -106,7 +106,8 @@ function Stage() {
 }
 
 function Studio() {
-  const [guide, setGuide] = useState(false)
+  const makerOnly = window.rehearsal?.makerOnly
+  const [guide, setGuide] = useState(!!makerOnly)
   const [configured, setConfigured] = useState(false)
   const setup = configured ? undefined : window.rehearsal?.setup
   const [leaving, setLeaving] = useState(false)
@@ -132,7 +133,7 @@ function Studio() {
       <h1>离线试播</h1>
       <div className="actions">
         <button className={setup ? 'primary' : 'secondary'} onClick={() => { if (running) player.stop(); setGuide(true) }}>
-          <BookOpen />{setup ? '首次语音配置' : '使用向导'}
+          <BookOpen />{makerOnly ? '制作音色' : setup ? '首次语音配置' : '使用向导'}
         </button>
         {openStudio && <button className="studio" disabled={leaving} onClick={() => {
           if (running) player.stop()
