@@ -377,6 +377,7 @@ export interface RoutingSnapshot {
   readonly topP: number
   readonly saveSamplingDisabled: boolean
   readonly previewDisabled: boolean
+  readonly previewWait?: string
   readonly samplingAck: AckState | null
   readonly idleEnabled: boolean
   readonly idleInterval: number
@@ -456,10 +457,13 @@ export class RoutingStore {
         this.sync()
       }),
       ctx.bus.on('health', e => {
-        if (e.danmakuSource !== undefined) {
-          this.latestHealthSource = e.danmakuSource
-          this.sync()
-        }
+        const previewWait = e.faults.includes('tts_exit') ? '等待语音引擎就绪'
+          : e.faults.includes('device_down') ? '等待声卡就绪' : undefined
+        const source = e.danmakuSource ?? this.latestHealthSource
+        if (source === this.latestHealthSource && previewWait === this.snapshot.previewWait) return
+        this.latestHealthSource = source
+        this.snapshot = { ...this.snapshot, previewWait }
+        this.sync()
       }),
       ctx.bus.on('connection', e => {
         if (!e.connected) {
@@ -474,7 +478,7 @@ export class RoutingStore {
           this.pendingSwitchId = null
           this.pendingHostReqId = null
           this.pendingAstraId = null
-          this.snapshot = { ...this.snapshot, astra: undefined, astraAck: undefined }
+          this.snapshot = { ...this.snapshot, astra: undefined, astraAck: undefined, previewWait: undefined }
           this.samplingDraft.disconnect()
           this.idleDraft.disconnect()
           if (Object.keys(extra).length) this.snapshot = { ...this.snapshot, ...extra }
@@ -586,7 +590,7 @@ export class RoutingStore {
       ...this.snapshot,
       voice: value,
       previewDisabled:
-        !this.ctx.connected || this.ctx.confirmed === null || !this.ctx.confirmed.voices.includes(value),
+        !!this.snapshot.previewWait || !this.ctx.connected || this.ctx.confirmed === null || !this.ctx.confirmed.voices.includes(value),
     }
     this.emit()
   }
@@ -618,9 +622,11 @@ export class RoutingStore {
   }
 
   previewVoice = (): void => {
-    if (!this.ctx.connected || !this.ctx.confirmed?.voices.includes(this.snapshot.voice)) return
+    if (this.snapshot.previewDisabled) return
     const requestId = crypto.randomUUID()
     trackRequest(this.samplingAckRequests, requestId)
+    this.snapshot = { ...this.snapshot, samplingAck: null }
+    this.emit()
     this.ctx.client.send({ type: 'PREVIEW', requestId, voice: this.snapshot.voice })
   }
 
@@ -740,7 +746,7 @@ export class RoutingStore {
         engineInfo: `LLM：${confirmed.models.join('、')}（只读） · TTS：${tts}`,
         voices: confirmed.voices,
         voice: resolvedVoice,
-        previewDisabled: !this.ctx.connected || !confirmed.voices.includes(resolvedVoice),
+        previewDisabled: !!this.snapshot.previewWait || !this.ctx.connected || !confirmed.voices.includes(resolvedVoice),
         temperature: this.samplingDraft.dirty('temperature')
           ? this.snapshot.temperature
           : confirmed.settings.temperature,

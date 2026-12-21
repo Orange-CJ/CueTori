@@ -678,6 +678,14 @@ test('RoutingStore previewVoice tracks selected voice availability and ModelStor
   assert.equal(routing.getSnapshot().previewDisabled, true)
   routing.setVoice('alt')
   assert.equal(routing.getSnapshot().previewDisabled, false)
+  for (const fault of ['tts_exit', 'device_down'] as const) {
+    bus.emit('health', { ok: false, status: 'degraded', faults: [fault] })
+    routing.previewVoice()
+    assert.equal(routing.getSnapshot().previewDisabled, true)
+    assert.equal(sent.length, 0)
+  }
+  bus.emit('health', { ok: false, status: 'degraded', faults: ['llm_http'] })
+  assert.equal(routing.getSnapshot().previewDisabled, false)
 
   model.savePersona()
   const personaReq = sent.at(-1)!.requestId
