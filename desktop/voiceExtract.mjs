@@ -136,6 +136,7 @@ export function createVoiceMaker(choose, fetchModel, progress) {
   }
   return async (action, value, options) => {
     const { signal } = options
+    if (action === 'maker') wav = undefined
     if (await probe(exe) !== 'found' || await probe(join(bin, 'onnxruntime.dll')) !== 'found')
       return { unavailable: true, prepared: false, error: '缺少音色提取工具，请将新版 Cosy 包与主包解压到同一目录。' }
     if (action === 'maker') return { prepared: await ready(signal) }

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { copyFile, open } from 'node:fs/promises'
-import { basename, isAbsolute, join, relative, resolve } from 'node:path'
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { removeDraft, runVoiceProcess, voiceCommand } from './voiceProcess.mjs'
 import { BIRD_MODEL } from '../contracts/modelAssets.mjs'
 import { defaultConfigPath, portableDataDir } from '../server/config-source.mjs'
@@ -61,6 +61,7 @@ export function createVoiceSetup(openDialog, signal, { makerOnly = false, fetchM
     model: '../../data/assets/tts/cosy/CosyVoice3-2512_F16.gguf',
     voice: '../../data/assets/tts/cosy/reference.gguf',
   }
+  let created
   let cudaBin
   let outputs = []
   let ready = false
@@ -95,7 +96,11 @@ export function createVoiceSetup(openDialog, signal, { makerOnly = false, fetchM
     if (resolve(files.model) === resolve(files.voice))
       checks.voice = { state: 'attention', detail: '音色和主模型不能是同一个文件。请选择提取好的 GGUF 音色。' }
     ready = Object.values(checks).every(item => item.state === 'found')
-    return { checks, outputs }
+    return { checks, outputs, created: checks.voice.state === 'found' ? selectedVoice() : undefined }
+  }
+
+  function selectedVoice() {
+    if (created && (makerOnly || relative(join(portableDataDir, 'voices', created), files.voice) === '')) return created
   }
 
   async function withDraft(config, action) {
@@ -118,10 +123,14 @@ export function createVoiceSetup(openDialog, signal, { makerOnly = false, fetchM
       return { error: '配置已存在或目录不可用。向导不会覆盖已有配置。' }
     if (['maker', 'wav', 'downloadTools', 'importTools', 'extract'].includes(action)) {
       verified = played = undefined
+      if (makerOnly && action === 'maker') created = undefined
       const result = await make(action, value, childOptions(active, 120000))
-      if (result.created && !makerOnly) {
-        files.voice = join('../../data/voices', result.created)
-        return { ...result, ...await scan(active) }
+      if (result.created) {
+        created = result.created
+        if (!makerOnly) {
+          files.voice = join('../../data/voices', created)
+          return scan(active)
+        }
       }
       return result
     }
@@ -169,7 +178,7 @@ export function createVoiceSetup(openDialog, signal, { makerOnly = false, fetchM
           cudaBin = await probe(nested, true) === 'found' ? nested : selection
         } else {
           const local = relative(portableDataDir, selection)
-          files[action] = isAbsolute(local) || local.startsWith('..') ? selection : join('../../data', local)
+          files[action] = isAbsolute(local) || local === '..' || local.startsWith('..' + sep) ? selection : join('../../data', local)
         }
       }
     } else if (action !== 'scan') throw Error('Unknown setup action')
@@ -178,6 +187,7 @@ export function createVoiceSetup(openDialog, signal, { makerOnly = false, fetchM
 
   return {
     get busy() { return !!job },
+    get created() { return selectedVoice() },
     async drain() {
       // request() owns error reporting. Closing only waits for its finally blocks.
       if (pending) await Promise.allSettled([pending])

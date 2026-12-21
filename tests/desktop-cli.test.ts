@@ -141,6 +141,8 @@ test('portable voice wizard without hardware or downloads', async t => {
         await writeFile(wav, valid)
         assert.equal((await setup.request('wav')).wav.name, '录音.wav')
       }
+      await setup.request('maker')
+      assert.match((await setup.request('extract', '测试')).error, /WAV/)
       const badGuid = wave(1, 3, true)
       badGuid[59] = 0
       const badChunk = wave(1)
