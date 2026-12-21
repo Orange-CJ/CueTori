@@ -50,7 +50,7 @@ Windows 下省略 `python` 时使用项目根目录的 `.venv/Scripts/python.exe
 2. 从 [Live2D 官网](https://www.live2d.com/zh-CHS/sdk/download/web/)阅读条款并下载 Cubism SDK for Web。拖入原始 ZIP 或点击选择，确认来源后程序仅提取 Core。ZIP 上限 128 MiB，Core 上限 8 MiB。脚本会在舞台页面执行，浏览器版舞台与操作员控制台可能共用同一页面。文件结构、API 特征和 CRC 检查无法证明来源。勿导入第三方 ZIP。
 3. 组件写入项目的 `dependencies/live2d/`，不进入源码包。重启程序并刷新已打开的 OBS 浏览器源。便携版请参照[便携版说明](PORTABLE.zh-CN.md#可选的-live2d-舞台)。
 
-另行准备一份有权使用的角色目录，根目录应有且仅有一个 `.model3.json`。部署脚本将模型复制到 `web/public`，移除副本里的 Idle 动作组，并将 `modelUrl` 合并到本机配置。可用 `--license <路径>` 一并复制 Core 许可文件。
+另行准备一份有权使用的角色目录，根目录应有且仅有一个 `.model3.json`。模型目录只提供 JSON、MOC3、PNG、JPEG 和 WebP 资源。部署脚本跳过随附的网页和脚本，将模型复制到 `web/public`，移除副本里的 Idle 动作组，并将 `modelUrl` 合并到本机配置。可用 `--license <路径>` 一并复制 Core 许可文件。
 
 ```powershell
 node tools/prepare-assets.mjs --model-dir "D:/Characters/Example"
@@ -108,7 +108,7 @@ powershell -NoProfile -File tools/build-loopback.ps1
 - 若合成持续跟不上播放，可将 `cosyDiffusionSteps` 从 `10` 试降到 `8`，用相同音色和台词对比耗时与音质。音质下降或速度无改善就恢复默认值。
 
 1. 修改 `config.local.json`，核对 `python`、`ttsExecutable`、`device`，以及[上一步准备的模型和音色](#准备语音权重和参考音色)对应的 `ttsModel`、`ttsSha256` 与 `cosyPrompt`。
-2. 按需填写 `room`、`mentions`、`modelUrl`、`llmUrl` 和 `llmModel`。模型协议和凭据见下方的模型接口配置。Web 弹幕使用房间号与登录凭据。通过本机环境变量或项目根目录的 `.env` 提供凭据，已有环境变量优先。网页端不提供密钥输入框。
+2. 按需填写 `room`、`mentions`、`keywords`、`modelUrl`、`llmUrl` 和 `llmModel`。`mentions` 和 `keywords` 会忽略空字符串及纯空白项。模型协议和凭据见下方的模型接口配置。Web 弹幕使用房间号与登录凭据。通过本机环境变量或项目根目录的 `.env` 提供凭据，已有环境变量优先。网页端不提供密钥输入框。
 
 ```env
 # 在本机填写需要的值。未接入相关服务时留空。
@@ -210,6 +210,8 @@ TTS worker 按 `LIVE2D_CUDA_BIN` 环境变量、`cudaBin` 配置项、项目内 
 `runtime/memory.json` 保存对话摘要。观众资料默认关闭，设置 `viewerProfilesEnabled: true` 后才会在完整有效的回复结束时按 UID 更新观众自述特征、命中次数和最近回复时间。`viewerProfileTtlDays` 默认 30 天，过期资料从提示词、导入、控制台导出和后续落盘快照中过滤。关闭开关会停止使用和更新资料，未过期的旧资料仍保留至 TTL 到期。使用 `--runtime-dir` 时，记忆文件写入对应目录。
 
 控制台「记忆」把长期摘要分为固定事实（180 字）、未完成约定（140 字）和近期剧情（180 字）。前两栏每行一条，默认沿用未被更新的旧条目。近期剧情按批改写。格式错误或超限时，用原始批次重试一次，重新压缩事实，约定接近上限时也逐条缩写。旧版摘要在下次成功压缩后自动分栏。三栏共用撤回记录，撤回相关事件仍会清空整份摘要。
+
+如果当前提示词引用了被撤回的醒目留言，内核会停止这一轮的后续播报，并跳过该回复的记忆写入。已经播出的内容无法收回。若本轮选中的是另一条仍有效的付费消息，只有声卡尚未接收音频且符合队列条件时才会重新排队。
 
 新增约定会核对来源，合并常见的重复提醒。关闭旧约定需要本批提问原文中有对应的履约、取消或替换依据，单凭主播回复不能关闭。核对采用中文文本规则，改称、代词或同名事项可能引起误判。手工编辑时建议写清对象、数量和时间，把具体事项放在句尾。重要约定可在面板核对和修正。
 

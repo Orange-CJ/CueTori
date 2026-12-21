@@ -75,10 +75,10 @@ export async function voiceCommand(args, options) {
 }
 
 // Windows may briefly retain a file handle after a process or pipeline closes.
-export async function removeDraft(file) {
+export async function removeDraft(file, remove = unlink) {
   for (let retry = 0; ; retry++) {
     try {
-      await unlink(file)
+      await remove(file)
       return
     } catch (error) {
       if (error.code === 'ENOENT') return

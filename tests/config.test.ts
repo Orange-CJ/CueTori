@@ -173,6 +173,18 @@ test('loadConfig reads a UTF-8 BOM and normalizes PowerShell SHA-256 without cha
   }
 })
 
+test('empty keywords and mentions cannot promote ordinary chat', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'vt-chat-tags-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const path = join(dir, 'config.json')
+  await writeFile(path, JSON.stringify({ mentions: ['', '  ', '主播'], keywords: ['请问', '', '\t'] }))
+  const config = await loadConfig(path)
+  assert.deepEqual(config.mentions, ['主播'])
+  assert.deepEqual(config.keywords, ['请问'])
+  await writeFile(path, JSON.stringify({ keywords: [42] }))
+  await assert.rejects(loadConfig(path), /config\.keywords/)
+})
+
 test('loadConfig validates room and voiceId at the disk boundary', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'vtuber-config-boundary-'))
   t.after(() => rm(dir, { recursive: true, force: true }))

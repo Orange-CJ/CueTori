@@ -382,7 +382,11 @@ export class Astra {
   }
 
   async warm(persona: string) {
-    if (this.closed || this.warming || this.connection || Date.now() < this.blockedUntil) return
+    if (this.closed || this.warming || Date.now() < this.blockedUntil) return
+    if (this.connection) {
+      if (!this.connection.disconnected || this.connection.exhaustedUntil > Date.now()) return
+      this.retire()
+    }
     this.warming = true
     this.notify()
     const revision = this.revision
@@ -442,7 +446,7 @@ export class Astra {
     const persona = prompt[0].content
     const c = this.connection
     if (signal.aborted || this.closed) return
-    if (!c || this.warming) {
+    if (!c || c.disconnected || this.warming) {
       void this.warm(persona)
       yield* fallback.stream(prompt, tail)
       return

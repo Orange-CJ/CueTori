@@ -3,6 +3,7 @@ import { constants } from 'node:fs'
 import { open, realpath } from 'node:fs/promises'
 import { resolve, extname, posix, sep } from 'node:path'
 import { pipeline } from 'node:stream/promises'
+import { modelAssetMime } from '../contracts/modelAssets.mjs'
 import { modelAssetRoots, portableWeb, resolveModelFile } from './modelAssets'
 
 export async function serveStatic(req: IncomingMessage, res: ServerResponse, pathname: string, dev = false): Promise<void> {
@@ -49,6 +50,18 @@ export async function serveStaticWithCanonicalPath(
       res.end()
       return
     }
+    // Check the requested tree and the resolved file before honoring cache validators.
+    const models = process.platform === 'win32' ? /^models\//i : /^models\//
+    const model = models.test(relative) || models.test(path.slice(distDir.length + 1).replace(/\\/g, '/'))
+    const modelType = model && modelAssetMime(actual)
+    if (model && !modelType) {
+      res.writeHead(404).end()
+      return
+    }
+    if (model) {
+      res.setHeader('X-Content-Type-Options', 'nosniff')
+      res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox")
+    }
     // Reject non-regular files after opening without blocking on a FIFO.
     const file = await open(actual, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
     try {
@@ -58,7 +71,6 @@ export async function serveStaticWithCanonicalPath(
         res.end()
         return
       }
-      const model = process.platform === 'win32' ? /^models\//i.test(relative) : relative.startsWith('models/')
       if (model || relative.startsWith('assets/')) {
         const tag = `"${info.ino}-${info.size}-${info.mtimeNs}-${info.ctimeNs}"`
         res.setHeader('Cache-Control', 'private, no-cache')
@@ -86,7 +98,7 @@ export async function serveStaticWithCanonicalPath(
         '.woff2': 'font/woff2',
         '.moc3': 'application/octet-stream',
       }
-      res.setHeader('Content-Type', mime[extname(actual).toLowerCase()] ?? 'application/octet-stream')
+      res.setHeader('Content-Type', modelType || mime[extname(actual).toLowerCase()] || 'application/octet-stream')
       res.setHeader('Content-Length', info.size.toString())
       await pipeline(file.createReadStream(), res)
     } finally {

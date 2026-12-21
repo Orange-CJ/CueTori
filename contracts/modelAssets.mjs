@@ -2,6 +2,19 @@ import { EMOTION_TAGS } from './emotions-core.mjs'
 
 export const MAX_MODEL_JSON_BYTES = 2 * 1024 * 1024
 
+// Imported models share the operator origin. Serve only passive model data, never app MIME types.
+const modelTypes = new Map([
+  ['json', 'application/json'], ['jso', 'application/json'], // Windows short names
+  ['moc3', 'application/octet-stream'], ['png', 'image/png'],
+  ['jpg', 'image/jpeg'], ['jpeg', 'image/jpeg'], ['webp', 'image/webp'],
+])
+
+/** @param {string} path */
+export function modelAssetMime(path) {
+  const suffix = path.lastIndexOf('.')
+  return suffix < 0 ? undefined : modelTypes.get(path.slice(suffix + 1).toLowerCase())
+}
+
 // Validate wire paths before URL parsing can normalize away dot segments.
 /** @param {string} path */
 function decodePath(path, literalFile = false) {
