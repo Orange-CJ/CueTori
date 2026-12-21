@@ -192,3 +192,32 @@ test('memory writes only acknowledge included committed turns, once, after a fai
     assert.doesNotMatch(JSON.stringify(trace), /private-/)
   }
 })
+
+test('llm auth drop records auth failure on selected and paid peers without tainting chat peers', async t => {
+  const { coordinator, window, metrics, start } = await setupTurn(t, (req, res) => {
+    req.resume()
+    res.writeHead(401)
+    res.end('unauthorized')
+  })
+  await start(makeEvent({ text: '触发鉴权失败' }))
+  await coordinator.waitForActiveTurn()
+  const sc = makeEvent({ tags: ['sc'], uid: 'u1', text: '付费留言' })
+  const gift = makeEvent({ tags: ['gift'], uid: 'u2', text: '送出 鲜花 ×1' })
+  const peer = makeEvent({ uid: 'u3', text: '同窗普通弹幕' })
+  window.accept(sc)
+  window.accept(gift)
+  window.accept(peer)
+  window.flush()
+  const receipts = coordinator.operatorStatus.recentPaid
+  assert.equal(receipts.length, 2)
+  for (const row of receipts) {
+    const trace = read(metrics, row.id)
+    assert.equal(trace.outcome, 'failed')
+    assert.deepEqual(trace.steps.slice(-2).map(s => s.code), ['llm_auth', 'failed'])
+  }
+  const peerSummary = metrics.traces.list('recent').find(item => item.outcome === 'peer')
+  assert.ok(peerSummary)
+  const peerTrace = read(metrics, peerSummary.traceId)
+  assert.equal(peerTrace.issue, false)
+  assert.deepEqual(peerTrace.steps.map(s => s.code), ['received', 'peer'])
+})

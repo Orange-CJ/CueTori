@@ -42,6 +42,8 @@ const messages = {
   loading: '读取中…', invalid: '追踪格式异常', denied: '操作员会话已失效',
   failed: '读取失败，正在重试…', offline: '内核已断开',
 }
+const refreshLabels = { loading: '刷新中', failed: '刷新失败，重试中', invalid: '数据异常，重试中' }
+type Snapshot = { page: TracePage; notice?: string }
 const time = (trace: TraceSummary) => new Date(trace.startedAt).toLocaleTimeString('zh-CN', { hour12: false })
 type Change = (id: string) => void
 
@@ -66,7 +68,7 @@ function Step({ step, change }: { step: TraceStep; change: Change }) {
       {segmentIndex !== undefined && <span> · 第 {segmentIndex + 1} 段</span>}
       {status !== undefined && <span> · HTTP {status}</span>}
       {delayMs !== undefined && <span> · {delayMs} ms{step.code === 'playout' ? ' 后' : ''}</span>}
-      {relatedTraceId && <button onClick={() => change(relatedTraceId)}>关联 {relatedTraceId.slice(0, 8)} ›</button>}
+      {relatedTraceId && <button type="button" onClick={() => change(relatedTraceId)}>关联 {relatedTraceId.slice(0, 8)} ›</button>}
       {state && <details>
         <summary>当时状态</summary>
         {state.route && <>{labels[state.route]} · </>}排队 {state.pending} · 模型{llmLabels[state.llm]} · 合成{state.ttsReady ? '就绪' : '未就绪'} ·
@@ -90,22 +92,32 @@ export function TraceTimeline({ trace, change }: { trace: EventTrace; change: Ch
 }
 
 export function TracePanel({ ctx, view, change }: { ctx: PanelContext; view: string; change: Change }) {
-  const [page, setPage] = useState<TracePage | ReadStatus>('loading')
+  const [state, setState] = useState<Snapshot | ReadStatus>(ctx.connected ? 'loading' : 'offline')
   const filter = traceFilters.find(f => f === view)
   const url = filter ? '/metrics?traces=' + filter : '/metrics?trace=' + encodeURIComponent(view)
-  useEffect(() => watchOperatorResource(ctx, url, isTracePage, setPage).dispose, [ctx, url])
+  useEffect(() => {
+    setState(ctx.connected ? 'loading' : 'offline')
+    return watchOperatorResource(ctx, url, isTracePage, next => {
+      if (typeof next !== 'string') setState({ page: next })
+      else if (next === 'offline' || next === 'denied') setState(next)
+      else setState(prev => typeof prev === 'string' ? next : { page: prev.page, notice: refreshLabels[next] })
+    }).dispose
+  }, [ctx, url])
+  const page = typeof state === 'string' ? null : state.page
+  const notice = typeof state === 'string' ? undefined : state.notice
   return <StudioCard title="事件追踪" icon={<Activity />} className="trace-card"
     badge={<StudioButton size="sm" variant="ghost" onClick={() => change('')}>返回诊断</StudioButton>}>
     <div className="queue-actions">
       {traceFilters.map(f => <StudioButton key={f} size="sm" aria-pressed={filter === f}
         variant={filter === f ? 'primary' : 'default'} onClick={() => change(f)}>{filters[f]}</StudioButton>)}
+      {notice && <StatusPill label={notice} tone="warn" />}
     </div>
-    {typeof page === 'string' ? <p role="status">{messages[page]}</p>
+    {page === null ? <p role="status">{messages[state as ReadStatus]}</p>
       : 'traces' in page ? <>
         <p className="m-0 text-slate-400">按最后活动排序，最多显示 50 条。仅保留本次运行近 15 分钟，容量满时提前淘汰。</p>
         {!page.traces.length && <p role="status">暂无匹配的消息。</p>}
         <div className="trace-list">{page.traces.map(t =>
-          <button key={t.traceId} onClick={() => change(t.traceId)}>
+          <button type="button" key={t.traceId} onClick={() => change(t.traceId)}>
             <span>{time(t)} · {kinds[t.kind]} · {t.traceId.slice(0, 8)}</span>
             <StatusPill tone={t.issue ? 'warn' : 'info'} label={labels[t.outcome ?? t.last]} />
             <ChevronRight size={15} />

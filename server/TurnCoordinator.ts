@@ -515,7 +515,7 @@ export class TurnCoordinator {
     if (this.llmAuthBlocked) {
       this.stopFiller(decision.id, 'operator')
       this.deps.metrics.count('drop.llm_auth')
-      for (const event of [decision.selected, ...decision.others]) {
+      for (const event of [decision.selected, ...decision.others.filter(other => priority(other) >= 3)]) {
         this.deps.metrics.traces.note(event, 'llm_auth')
         this.queue.settle(event, 'failed')
       }
