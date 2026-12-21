@@ -409,6 +409,32 @@ test('Astra reports cold start and reload outcomes without any chat and rejects 
   assert.equal(changes.at(-1), 'off')
 })
 
+test('Astra replaces an idle disconnected worker while the current request uses HTTP', async t => {
+  const { astra, start, ready, turn, metrics, close } = await setupAstra(t)
+  const old = start.mock.calls[0].this as WorkerProcess
+  old['onExit']('idle disconnect')
+  assert.equal(astra.state, 'fallback')
+  const warmed = new Promise<void>(resolve => { ready.notify = resolve })
+  await turn('host', 'backup')
+  assert.equal(metrics.includes('astra.unavailable'), false)
+  await warmed
+  assert.equal(start.mock.callCount(), 2)
+  assert.equal(close.mock.callCount(), 1)
+  old['onExit']('late exit')
+  assert.equal(astra.ready, true)
+  await turn()
+})
+
+test('a disconnect does not bypass Astra quota', async t => {
+  const { astra, start, turn } = await setupAstra(t)
+  const old = start.mock.calls[0].this as WorkerProcess
+  await old['onLine']({ method: 'account/rateLimits/updated', params: { rateLimits: { primary: { usedPercent: 100 } } } })
+  old['onExit']('idle disconnect')
+  await turn('host', 'backup')
+  assert.equal(astra.state, 'quota')
+  assert.equal(start.mock.callCount(), 1)
+})
+
 test('Astra shutdown during rotation cannot start a fallback request', async t => {
   const fixture = await setupAstra(t)
   await fixture.turn()
