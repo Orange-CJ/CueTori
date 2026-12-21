@@ -135,13 +135,13 @@ export function createVoiceMaker(choose, fetchModel, progress) {
       return { unavailable: true, prepared: false, error: '缺少音色提取工具，请将新版 Cosy 包与主包解压到同一目录。' }
     if (action === 'maker') return { prepared: await ready(signal) }
     if (action === 'downloadTools' || action === 'importTools') {
-      const local = action === 'importTools' ? await choose('onnx') : undefined
+      const local = action === 'importTools' ? await choose('onnx', signal) : undefined
       if (action === 'importTools' && !local) return {}
       await prepare(dir, local, fetchModel, progress, AbortSignal.any([signal, AbortSignal.timeout(30 * 60_000)]))
       return { prepared: true }
     }
     if (action === 'wav') {
-      const file = await choose('wav')
+      const file = await choose('wav', signal)
       if (!file) return {}
       wav = undefined
       const info = await wavInfo(file)

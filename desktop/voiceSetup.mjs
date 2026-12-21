@@ -42,8 +42,20 @@ function advice(issues) {
 }
 
 // Only portable windows can create a session. Never execute paths from a user's config.
-export function createVoiceSetup(choose, signal, { makerOnly = false, fetchModel, progress } = {}) {
+export function createVoiceSetup(openDialog, signal, { makerOnly = false, fetchModel, progress } = {}) {
   if (!portableDataDir) throw Error('Portable setup only')
+  // Native file dialogs have no AbortSignal. Only detach the picker, never a running job or file cleanup.
+  async function choose(kind, active) {
+    active.throwIfAborted()
+    const { promise, reject } = Promise.withResolvers()
+    const abort = () => reject(active.reason)
+    active.addEventListener('abort', abort, { once: true })
+    try {
+      return await Promise.race([openDialog(kind), promise])
+    } finally {
+      active.removeEventListener('abort', abort)
+    }
+  }
   const make = createVoiceMaker(choose, fetchModel, progress)
   const files = {
     model: '../../data/assets/tts/cosy/CosyVoice3-2512_F16.gguf',
@@ -150,7 +162,7 @@ export function createVoiceSetup(choose, signal, { makerOnly = false, fetchModel
       return { verified: output.name }
     }
     if (action === 'model' || action === 'voice' || action === 'cuda') {
-      const selection = await choose(action)
+      const selection = await choose(action, active)
       if (selection) {
         if (action === 'cuda') {
           const nested = join(selection, 'bin')
@@ -182,6 +194,7 @@ export function createVoiceSetup(choose, signal, { makerOnly = false, fetchModel
         pending = run(action, value, AbortSignal.any([signal, job.signal]))
         return await pending
       } catch (error) {
+        if (error.name === 'AbortError') return { error: '操作已停止。' }
         console.warn('setup.' + action, error.code ?? error.name)
         if (error.code === 'LOCAL_PATH') return { error: '请选择可读的本地文件或文件夹，网络路径、目录联接和符号链接无法使用。' }
         if (error.code === 'EEXIST') return { error: '目标文件已经存在，未覆盖。' }

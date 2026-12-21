@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
@@ -72,6 +72,57 @@ test('voice creation counts normalized Unicode characters and rejects control ta
   assert.equal(voiceTranscript(line + '啊'), '')
   assert.equal(voiceTranscript('一\n 二'), '一 二')
   assert.equal(voiceTranscript('<|instruct|>'), '')
+})
+
+test('portable voice wizard without hardware or downloads', async t => {
+  const root = await fixtureDir(t)
+  const app = join(root, 'resources/app')
+  const data = join(root, 'data')
+  const bin = join(app, 'build/cosy-native/bin')
+  for (const dir of [data, bin, ...['desktop', 'server', 'contracts'].map(name => join(app, name))])
+    await mkdir(dir, { recursive: true })
+  // Exercise the real portable path guard, without granting setup access in a source checkout.
+  for (const name of ['desktop/voiceSetup', 'desktop/voiceExtract', 'desktop/voiceProcess', 'desktop/setupCheck',
+    'server/config-source', 'server/gguf', 'contracts/modelAssets', 'contracts/emotions-core', 'contracts/rehearsal'])
+    await copyFile(name + '.mjs', join(app, name + '.mjs'))
+  const cwd = process.cwd(), exe = process.execPath, env = process.env, electron = process.versions.electron
+  try {
+    process.chdir(app)
+    process.env = { ...env, LIVE2D_CUDA_BIN: '  ', CUDA_PATH_V12_8: '', CUDA_PATH: '', ProgramFiles: '' }
+    process.versions.electron = 'test'
+    process.execPath = join(root, 'CueTori.exe')
+    const { createVoiceSetup } = await import(pathToFileURL(join(app, 'desktop/voiceSetup.mjs')).href)
+    process.execPath = exe
+    const setup = createVoiceSetup(() => undefined, new AbortController().signal)
+
+    await t.test('shutdown detaches an unanswered picker and ignores late fulfillment', { timeout: 3000 }, async () => {
+      const closing = new AbortController()
+      let opened!: () => void, finish!: (path: string) => void
+      const pending = new Promise<string>(resolve => { finish = resolve })
+      const start = new Promise<void>(resolve => { opened = resolve })
+      const session = createVoiceSetup(() => { opened(); return pending }, closing.signal)
+      const result = session.request('model')
+      await start
+      closing.abort()
+      await session.drain()
+      assert.equal((await result).error, '操作已停止。')
+      finish('ignored')
+      assert.equal(session.busy, false)
+    })
+
+    await t.test('a config created mid-session is preserved', async () => {
+      const file = join(data, 'config.local.json')
+      await writeFile(file, '{"port":17777}')
+      assert.match((await setup.request('save')).error, /不会覆盖/)
+      assert.equal(await readFile(file, 'utf8'), '{"port":17777}')
+    })
+  } finally {
+    process.chdir(cwd)
+    process.execPath = exe
+    if (electron === undefined) delete process.versions.electron
+    else process.versions.electron = electron
+    process.env = env
+  }
 })
 
 test('voice job waits for exit and gives a failed process precedence over a broken input pipe', async () => {
