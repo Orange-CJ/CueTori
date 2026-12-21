@@ -1,15 +1,13 @@
-import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
-import { copyFile, unlink, writeFile } from 'node:fs/promises'
+import { copyFile, open } from 'node:fs/promises'
 import { basename, isAbsolute, join, relative, resolve } from 'node:path'
-import { promisify } from 'node:util'
+import { removeDraft, runVoiceProcess, voiceCommand } from './voiceProcess.mjs'
 import { BIRD_MODEL } from '../contracts/modelAssets.mjs'
 import { defaultConfigPath, portableDataDir } from '../server/config-source.mjs'
 import { checkCuda, checkFile, probe } from './setupCheck.mjs'
 import { createVoiceMaker } from './voiceExtract.mjs'
 
-const exec = promisify(execFile)
 const python = '.venv/Scripts/python.exe'
 const worker = 'build/cosy-native/bin/cosy-worker.exe'
 const enumerate = [
@@ -22,11 +20,11 @@ const enumerate = [
 function childOptions(signal, timeout) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
     /^(SystemRoot|SystemDrive|WINDIR|TEMP|TMP|USERPROFILE|APPDATA|LOCALAPPDATA|ProgramFiles(?:\(x86\))?|ComSpec|ProgramData|PATH|PATHEXT|LIVE2D_CUDA_BIN|CUDA_VISIBLE_DEVICES)$/i.test(name)))
-  return { signal, windowsHide: true, timeout, env: { ...env, ELECTRON_RUN_AS_NODE: '1', PYTHONDONTWRITEBYTECODE: '1' } }
+  return { signal, timeout, env: { ...env, ELECTRON_RUN_AS_NODE: '1', PYTHONDONTWRITEBYTECODE: '1' } }
 }
 
 async function devices(signal) {
-  const { stdout } = await exec(resolve(python), ['-I', '-B', '-X', 'utf8', '-c', enumerate], childOptions(signal, 12000))
+  const stdout = await runVoiceProcess(resolve(python), ['-I', '-B', '-X', 'utf8', '-c', enumerate], childOptions(signal, 12000))
   const list = JSON.parse(stdout)
   if (!Array.isArray(list) || !list.every(d => Number.isSafeInteger(d.index) && d.index >= 0 &&
       typeof d.name === 'string' && typeof d.default === 'boolean')) throw Error('Invalid audio device list')
@@ -56,20 +54,6 @@ function advice(issues) {
   return '语音检查失败。请重新检查组件与文件，确认目录可读写。'
 }
 
-async function command(args, signal, timeout) {
-  try {
-    const result = await exec(process.execPath, ['--import', 'tsx', ...args], childOptions(signal, timeout))
-    return JSON.parse(result.stdout.trim().split(/\r?\n/).at(-1))
-  } catch (error) {
-    // doctor reports failed checks on stdout and exits 1. Never expose paths or raw child logs to the page.
-    if (error.code === 1 && error.stdout) {
-      const report = JSON.parse(error.stdout.trim().split(/\r?\n/).at(-1))
-      if (report.case === 'doctor' && report.status === 'FAIL') return report
-    }
-    throw error
-  }
-}
-
 // Only portable windows can create a session. Never execute paths from a user's config.
 export function createVoiceSetup(choose, signal, { makerOnly = false, fetchModel, progress } = {}) {
   if (!portableDataDir) throw Error('Portable setup only')
@@ -84,6 +68,7 @@ export function createVoiceSetup(choose, signal, { makerOnly = false, fetchModel
   let verified
   let played
   let job
+  let pending
   let saved = false
 
   async function scan(active) {
@@ -114,11 +99,16 @@ export function createVoiceSetup(choose, signal, { makerOnly = false, fetchModel
 
   async function withDraft(config, action) {
     const file = join(portableDataDir, 'voice-setup-' + randomUUID() + '.json')
-    await writeFile(file, JSON.stringify(config, null, 2) + '\n', { flag: 'wx' })
+    const handle = await open(file, 'wx')
     try {
+      try {
+        await handle.writeFile(JSON.stringify(config, null, 2) + '\n')
+      } finally {
+        await handle.close()
+      }
       return await action(file)
     } finally {
-      await unlink(file)
+      await removeDraft(file)
     }
   }
 
@@ -145,8 +135,9 @@ export function createVoiceSetup(choose, signal, { makerOnly = false, fetchModel
       if (!verified) return { error: '请先检查文件和声卡。' }
       const config = verified
       verified = undefined
-      const report = await withDraft(config, file => command(
-        ['tools/speak.ts', '--config', file, '--text', '你好，这是当前音色的试听。'], active, 150000))
+      const report = await withDraft(config, file => voiceCommand(
+        ['tools/speak.ts', '--config', file, '--text', '你好，这是当前音色的试听。'], childOptions(active, 150000)))
+      active.throwIfAborted()
       if (report.case !== 'tts-speak' || report.status !== 'COMPLETED') return { error: '播放不完整，请检查音色和声卡后重试。' }
       played = config
       return { played: true }
@@ -159,8 +150,9 @@ export function createVoiceSetup(choose, signal, { makerOnly = false, fetchModel
       if (device !== null && !outputs.some(d => d.index === device)) return { error: '请刷新并选择有效的输出设备。' }
       // Use the kernel's pinned F16 digest. Never bless a picked file by hashing it into the config.
       const config = { ttsModel: files.model, cosyPrompt: files.voice, cudaBin, device, modelUrl: BIRD_MODEL }
-      const report = await withDraft(config, file => command(
-        ['tools/run-acceptance.ts', 'doctor', '--config', file], active, 60000))
+      const report = await withDraft(config, file => voiceCommand(
+        ['tools/run-acceptance.ts', 'doctor', '--config', file], childOptions(active, 60000)))
+      active.throwIfAborted()
       if (report.case !== 'doctor' || report.status !== 'PASS') return { error: advice(report.observed.issues) }
       const output = report.observed.device
       if (device !== null && !outputs.some(d => d.index === output.index && d.name === output.name && d.index === device))
@@ -185,22 +177,29 @@ export function createVoiceSetup(choose, signal, { makerOnly = false, fetchModel
 
   return {
     get busy() { return !!job },
+    async drain() {
+      // request() owns error reporting. Closing only waits for its finally blocks.
+      if (pending) await Promise.allSettled([pending])
+    },
     async request(action, value) {
       if (action === 'cancel') {
-        verified = undefined
+        verified = played = undefined
         job?.abort()
         return {}
       }
       if (job || signal.aborted) return { error: '正在处理上一步，请稍候。' }
       job = new AbortController()
       try {
-        return await run(action, value, AbortSignal.any([signal, job.signal]))
+        pending = run(action, value, AbortSignal.any([signal, job.signal]))
+        return await pending
       } catch (error) {
         console.warn('setup.' + action, error.code ?? error.name)
         if (error.code === 'EEXIST') return { error: '目标文件已经存在，未覆盖。' }
         if (error.name === 'AbortError') return { error: '操作已停止。' }
         if (action === 'downloadTools') return { error: '下载或校验失败，请重试，或从模型页下载后选择本地目录。' }
         if (action === 'importTools') return { error: '请确认目录包含指定的两份 INT8 文件，且文件完整。' }
+        if (action === 'extract' && error.name === 'TimeoutError')
+          return { error: '制作音色超时，请把录音裁剪到 5–12 秒后重试。' }
         if (action === 'extract') return { error: ({
           2: '无法解码录音，请另存为 PCM WAV。',
           3: '请选用 3–30 秒的录音。',
@@ -211,7 +210,7 @@ export function createVoiceSetup(choose, signal, { makerOnly = false, fetchModel
         if (action === 'preview') return { error: '试听失败，请检查显存、音色和输出设备后重试。' }
         return { error: '操作未完成，请检查组件和目录写入权限。' }
       } finally {
-        job = undefined
+        job = pending = undefined
       }
     },
   }

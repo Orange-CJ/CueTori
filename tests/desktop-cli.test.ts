@@ -8,6 +8,7 @@ import test from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { buildManagedKernelArgs, desktopAppArgs, parseDesktopArgs } from '../desktop/cli.mjs'
 import { checkSetup } from '../desktop/setupCheck.mjs'
+import { runVoiceProcess } from '../desktop/voiceProcess.mjs'
 import { loadConfig } from '../server/config'
 import { fixtureDir } from './fixtures/workspace'
 import { parseLaunchArgs, parseSpeakArgs, readConfigSource } from '../server/config-source.mjs'
@@ -62,6 +63,14 @@ test('offline setup reports missing or invalid explicit config without checking 
   const ready = await checkSetup(file)
   assert.equal(ready.find(item => item.id === 'model')?.state, 'attention', 'a JSON file is not GGUF')
   assert.equal(ready.find(item => item.id === 'device')?.state, 'found')
+})
+
+test('voice job waits for exit and gives a failed process precedence over a broken input pipe', async () => {
+  const options = { signal: new AbortController().signal, timeout: 10000, env: process.env }
+  await assert.rejects(runVoiceProcess(process.execPath, ['-e', 'process.exit(4)'], options,
+    { input: 'a'.repeat(1024 * 1024) }), { code: 4 })
+  await assert.rejects(runVoiceProcess(process.execPath, ['-e', 'setTimeout(() => {}, 10000)'],
+    { ...options, timeout: 100 }), { name: 'TimeoutError' })
 })
 
 test('CLI preserves isolated desktop options and audit when starting a managed kernel', () => {

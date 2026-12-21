@@ -1,9 +1,9 @@
-import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { constants, createReadStream, createWriteStream } from 'node:fs'
-import { copyFile, mkdir, open, rename, rm, stat } from 'node:fs/promises'
+import { copyFile, mkdir, open, rename, stat } from 'node:fs/promises'
 import { basename, join, resolve } from 'node:path'
 import { pipeline } from 'node:stream/promises'
+import { removeDraft, runVoiceProcess } from './voiceProcess.mjs'
 import { portableDataDir } from '../server/config-source.mjs'
 import { checkFile, probe } from './setupCheck.mjs'
 
@@ -104,17 +104,9 @@ async function prepare(dir, local, fetchModel, progress, signal) {
       await rename(tmp, target)
       done += bytes
     } finally {
-      await rm(tmp, { force: true })
+      await removeDraft(tmp)
     }
   }
-}
-
-function extract(args, text, options) {
-  return new Promise((resolveJob, reject) => {
-    const child = execFile(exe, args, options, error => error ? reject(error) : resolveJob())
-    child.stdin?.on('error', reject)
-    child.stdin?.end(text, 'utf8')
-  })
 }
 
 export function createVoiceMaker(choose, fetchModel, progress) {
@@ -154,14 +146,14 @@ export function createVoiceMaker(choose, fetchModel, progress) {
     const name = 'voice-' + randomUUID().replaceAll('-', '').slice(0, 12) + '.gguf'
     const tmp = join(voices, name + '.part')
     try {
-      await extract([join(dir, models[1][0]), join(dir, models[0][0]), wav, tmp], text, options)
+      await runVoiceProcess(exe, [join(dir, models[1][0]), join(dir, models[0][0]), wav, tmp], options, { input: text })
       if ((await checkFile('voice', tmp, 'voice', '')).state !== 'found') throw Error('Invalid output')
       signal.throwIfAborted()
       await copyFile(tmp, join(voices, name), constants.COPYFILE_EXCL)
       wav = undefined
       return { created: name }
     } finally {
-      await rm(tmp, { force: true })
+      await removeDraft(tmp)
     }
   }
 }
