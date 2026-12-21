@@ -76,7 +76,7 @@
 
 现在只把能确认播完的整段话记成她说过的。下一段到了起播时间，前面的就能算数。最后一段得等整轮正常播完才算。中途被打断的那半句就不记了，字幕发到哪儿另外记账。
 
-这部分逻辑在[第一批公开源码的 `PlaybackSession.ts`](https://github.com/Orange-CJ/CueTori/blob/3b9bd8f16bf26dc1bcd1a2bdaade4879ccf6a8a9/server/PlaybackSession.ts)里，叫 `confirmedText`。想看它怎么影响下一轮对话，可以直接去翻 [TurnCoordinator](../server/TurnCoordinator.ts) 里调用它的地方。
+这部分逻辑在[第一批公开源码的 `PlaybackSession.ts`](https://github.com/Orange-CJ/CueTori/blob/3b9bd8f16bf26dc1bcd1a2bdaade4879ccf6a8a9/server/PlaybackSession.ts)里，叫 `confirmedText`。想看它怎么影响下一轮对话，可以直接去翻 [LiveReply](../server/turn/LiveReply.ts) 里调用它的地方。
 
 ## 插件系统历程
 

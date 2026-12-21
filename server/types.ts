@@ -7,7 +7,11 @@ export class SummaryUnavailable extends Error {
     super(message)
   }
 }
-export const normalizeEventId = (id: string): string => Array.from(id).slice(0, 200).join('')
+export const clip = (value: string, n: number) => Array.from(value).slice(0, n).join('')
+export const normalizeEventId = (id: string): string => clip(id, 200)
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
 export function viewerKind(event: WorldEvent): ReplyItem['kind'] {
   return event.tags.includes('sc') ? 'sc' : event.tags.includes('guard') ? 'guard'
     : event.tags.includes('gift') || event.tags.includes('free_gift') ? 'gift' : 'chat'
