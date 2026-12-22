@@ -5,7 +5,7 @@
   </picture>
 </h1>
 
-<p align="center"><strong>Every message is a cue.</strong></p>
+<p align="center"><strong>Every message is a cue.</strong> · <a href="README.en.md" lang="en">English</a></p>
 
 <p align="center">
   <a href="https://github.com/Orange-CJ/CueTori/actions/workflows/check.yml"><img src="https://github.com/Orange-CJ/CueTori/actions/workflows/check.yml/badge.svg?branch=main" alt="自动化检查"></a>

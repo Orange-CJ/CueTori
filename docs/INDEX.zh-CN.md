@@ -2,7 +2,7 @@
 
 | 要做的事 | 阅读 |
 | --- | --- |
-| 看项目能做什么、需要什么硬件 | [项目首页](../README.md) · [运行环境与硬件要求](../README.md#运行环境与硬件要求) |
+| 看项目能做什么、需要什么硬件 | [项目首页](../README.md) · [English](../README.en.md) · [运行环境与硬件要求](../README.md#运行环境与硬件要求) |
 | 下载 Windows 便携版，完成第一次试听 | [下载整包](../README.md) · [首次使用](../README.md#首次使用) · [便携版指南](PORTABLE.zh-CN.md) |
 | 反馈问题、提供硬件实测或提交 PR | [反馈入口](../README.md#参与项目) · [贡献指南](../CONTRIBUTING.md) |
 | 了解桌宠插件如何演变成独立直播 Agent | [CueTori 开发历程](HISTORY.zh-CN.md) |
