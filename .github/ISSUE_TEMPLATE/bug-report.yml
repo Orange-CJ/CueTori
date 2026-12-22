@@ -1,0 +1,92 @@
+name: Bug 报告
+description: 遇到下载、启动、配置、播音或直播故障，或实际行为与预期不符。
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请在标题里写清哪一步出了什么问题，例如「首次语音配置点重新检查后窗口关闭」。
+        可以先[搜索已有问题](https://github.com/Orange-CJ/CueTori/issues)，只分享显卡实测结果请用[硬件兼容性反馈](https://github.com/Orange-CJ/CueTori/issues/new?template=hardware-compatibility.yml)。
+
+        **Issue 公开可见。** 请用虚构弹幕复现。不要上传配置文件、完整日志、密钥、Cookie、登录链接、录音、音色文件或真实弹幕。
+
+  - type: dropdown
+    id: source
+    attributes:
+      label: 使用方式
+      options:
+        - GitHub Release 便携版
+        - 从源码运行
+        - 自行打包的便携版
+        - 其他或不确定
+    validations:
+      required: true
+
+  - type: input
+    id: revision
+    attributes:
+      label: 项目版本或提交号
+      description: 便携版可复制解压目录中 `README.zh-CN.md` 的第一行。无法下载或解压时填发行页版本或文件名。源码可填提交号或分支和下载日期。
+      placeholder: 例如 v0.1.0-beta.3
+    validations:
+      required: true
+
+  - type: dropdown
+    id: stage
+    attributes:
+      label: 最先出现问题的步骤
+      options:
+        - 下载、解压、安装或编译
+        - 打开程序或离线试播
+        - 首次配置、检查依赖或保存设置
+        - 导入 WAV 或制作音色
+        - 语音合成、试听或播放
+        - 连接直播间、接收弹幕或生成回复
+        - 控制台、角色、字幕或 OBS
+        - 退出、复盘、升级或恢复数据
+        - 其他或不确定
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 从能正常操作的上一步写起。偶发问题请注明大概频率，不必重新开播。
+      placeholder: |
+        1. 将便携版解压到一个空目录，双击 CueTori.exe。
+        2. 点击「首次语音配置」。
+        3. 点击「重新检查」。
+    validations:
+      required: true
+
+  - type: input
+    id: expected
+    attributes:
+      label: 预期结果
+      placeholder: 例如向导显示更新后的检查结果。
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际结果
+      description: 请说明最后看到的画面或听到的声音。没有报错也可以提交。
+      placeholder: 例如点击后窗口直接关闭，连续两次都能复现。
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: 相关环境（选填）
+      description: 可填写 Windows 版本。根据问题补充显卡、驱动、CUDA、输出设备类型、OBS 版本或源码环境。
+      placeholder: 例如 Windows 11 24H2，使用 USB 耳机
+
+  - type: textarea
+    id: error
+    attributes:
+      label: 第一条关键报错（选填）
+      description: 只贴相关几行，先删去用户名、私人路径、令牌和其他个人信息。
+      render: text

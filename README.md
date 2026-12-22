@@ -149,9 +149,13 @@ npm run build:rehearsal
 
 ## 参与项目
 
-欢迎[反馈硬件兼容性](https://github.com/Orange-CJ/CueTori/issues/new?template=hardware-compatibility.yml)，尤其是 RTX 30 系、40 系和 6 GB 显卡。编译失败、成功试听或完成 OBS 录制都可以反馈。遇到问题时，请注明失败步骤，并附上去掉个人信息的报错片段。
+- [报告 Bug](https://github.com/Orange-CJ/CueTori/issues/new?template=bug-report.yml)　下载、解压或启动就卡住也可以反馈。请写清失败步骤和预期结果，报错只贴脱敏后的关键几行。
+- [反馈硬件兼容性](https://github.com/Orange-CJ/CueTori/issues/new?template=hardware-compatibility.yml)　尤其欢迎 RTX 30 系、40 系和 6 GB 显卡的实测。成功试听、完成 OBS 录制或中途失败都可以提交。[查看已有实测](https://github.com/Orange-CJ/CueTori/issues?q=is%3Aissue+%22%E7%A1%AC%E4%BB%B6%E5%85%BC%E5%AE%B9%E6%80%A7%22+in%3Atitle)
+- [提出功能建议](https://github.com/Orange-CJ/CueTori/issues/new?template=feature-request.yml)　说说你在哪一步遇到困难，希望怎样操作。
 
-[查看已有反馈](https://github.com/Orange-CJ/CueTori/issues?q=is%3Aissue+%22%E7%A1%AC%E4%BB%B6%E5%85%BC%E5%AE%B9%E6%80%A7%22+in%3Atitle) · [功能与限制](IMPLEMENTATION.zh-CN.md) · [开发插件](docs/PLUGIN-HOOKS.zh-CN.md) · [开发与回归](docs/DIAGNOSTICS.zh-CN.md#回归层次)
+便携版的版本号在解压目录 `README.zh-CN.md` 第一行，原生程序编译结果可跳过。只听过试播页的鸟鸣或本机朗读时，硬件表里的「本机语音合成和播放」选「未测试」。
+
+[功能与限制](IMPLEMENTATION.zh-CN.md) · [开发插件](docs/PLUGIN-HOOKS.zh-CN.md) · [开发与回归](docs/DIAGNOSTICS.zh-CN.md#回归层次)
 
 ## 关于 Anthropic 的特别声明
 

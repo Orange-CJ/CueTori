@@ -1,0 +1,34 @@
+name: 功能建议
+description: 描述一个使用场景，以及你希望 CueTori 如何改进。
+title: "[功能建议] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎先看[已有讨论](https://github.com/Orange-CJ/CueTori/issues)和[路线图](https://github.com/Orange-CJ/CueTori/blob/main/docs/ROADMAP.zh-CN.md)。已有功能出错请用 [Bug 报告](https://github.com/Orange-CJ/CueTori/issues/new?template=bug-report.yml)。
+
+        **Issue 公开可见。** 请用虚构示例，不要附上真实弹幕、私人录音、配置文件、密钥、Cookie 或登录链接。
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 在什么场景下遇到了什么困难？
+      description: 请从一次具体操作说起，说明它影响了谁、多久遇到一次。
+      placeholder: 例如我在耳机和虚拟声卡之间切换，每次开播前都担心把声音送错地方。
+    validations:
+      required: true
+
+  - type: textarea
+    id: outcome
+    attributes:
+      label: 希望怎样操作，怎样算解决了问题？
+      description: 写出能观察到的结果即可，无需设计实现方案。
+      placeholder: 例如我希望在开播前一眼看到当前输出设备，并能在不连接直播间的情况下确认声音去向。
+    validations:
+      required: true
+
+  - type: textarea
+    id: workaround
+    attributes:
+      label: 现在的做法和限制（选填）
+      description: 可以说说目前怎么绕过这个问题，哪些步骤费时，或哪些已有行为需要保留。
