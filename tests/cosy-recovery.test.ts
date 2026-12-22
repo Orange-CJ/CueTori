@@ -142,6 +142,7 @@ test('single-shot speech reports the first worker exit without waiting for live 
   const dir = await fixtureDir(t)
   const ttsModel = join(dir, '模拟工作进程.mjs')
   const path = join(dir, 'config.json')
+  const out = join(dir, 'retry.pcm')
   const script = 'process.exit(Number(process.argv[2]))'
   await writeFile(ttsModel, script)
   for (const [code, failure] of [[10, 'model'], [11, 'voice'], [1, 'worker']] as const) {
@@ -150,13 +151,70 @@ test('single-shot speech reports the first worker exit without waiting for live 
       cosyPrompt: String(code),
     }))
     await assert.rejects(promisify(execFile)(process.execPath, [
-      '--import', 'tsx', 'tools/speak.ts', '--config', path, '--text', '测试', '--out', join(dir, code + '.pcm'),
+      '--import', 'tsx', 'tools/speak.ts', '--config', path, '--text', '测试', '--out', out,
     ], { timeout: 15000, windowsHide: true }), (err: { code: number; stdout: string }) => {
       assert.equal(err.code, 2)
       assert.deepEqual(JSON.parse(err.stdout), { case: 'tts-speak', status: 'INCOMPLETE', failure })
       return true
     })
+    await assert.rejects(readFile(out), { code: 'ENOENT' })
   }
+})
+
+test('file synthesis creates output only for PCM and never overwrites another writer', async t => {
+  const dir = await fixtureDir(t)
+  const out = join(dir, '输出.pcm')
+  const path = join(dir, 'config.json')
+  const ttsModel = join(dir, 'worker.mjs')
+  const script = `
+import { writeFileSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+const send = frame => console.log(JSON.stringify(frame))
+send({type:'ready',sampleRate:24000,channels:1})
+for await (const line of createInterface({input:process.stdin})) {
+  const {type,id,index} = JSON.parse(line)
+  if (type !== 'synth') continue
+  if (process.argv[2] === 'empty') {
+    send({type:'end',id,index,samples:0,activeGenerationMs:10})
+    continue
+  }
+  if (process.argv[2] !== 'ok') writeFileSync(process.argv[2], 'other', {flag:'wx'})
+  for (const level of [0.1, -0.1]) {
+    const data = Buffer.from(new Float32Array(32).fill(level).buffer).toString('base64')
+    send({type:'pcm',id,index,sampleCount:32,data})
+  }
+  send({type:'end',id,index,samples:64,activeGenerationMs:10})
+}`
+  await writeFile(ttsModel, script)
+  async function run(cosyPrompt: string, target = out) {
+    await writeFile(path, JSON.stringify({
+      ttsExecutable: process.execPath, ttsModel, ttsSha256: createHash('sha256').update(script).digest('hex'), cosyPrompt,
+    }))
+    return promisify(execFile)(process.execPath,
+      ['--import', 'tsx', 'tools/speak.ts', '--config', path, '--text', '测试', '--out', target],
+      { timeout: 15000, windowsHide: true })
+  }
+  await assert.rejects(run('empty', join(dir, 'missing', 'out.pcm')), /ENOENT/)
+  await assert.rejects(run('empty', join(ttsModel, 'out.pcm')), /ENOTDIR/)
+  await assert.rejects(run('empty'), (err: { code: number; stdout: string }) => {
+    assert.equal(err.code, 2)
+    assert.equal(JSON.parse(err.stdout).evidence, null)
+    return true
+  })
+  await assert.rejects(readFile(out), { code: 'ENOENT' })
+  const report = JSON.parse((await run('ok')).stdout)
+  assert.equal(report.status, 'COMPLETED')
+  assert.equal(report.evidence, out)
+  assert.equal(report.observed.samples, 128)
+  const pcm = await readFile(out)
+  assert.equal(pcm.length, 128 * 4)
+  assert.ok(pcm.readFloatLE(32 * 4) > 0)
+  assert.ok(pcm.readFloatLE(96 * 4) < 0)
+  await assert.rejects(run('empty'), /EEXIST/)
+  assert.deepEqual(await readFile(out), pcm)
+  await rm(out)
+  await assert.rejects(run(out), /EEXIST/)
+  assert.equal(await readFile(out, 'utf8'), 'other')
 })
 
 test('a startup load error is observable and the live worker still restarts', async t => {
