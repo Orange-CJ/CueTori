@@ -1,0 +1,40 @@
+name: Portable smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha256:
+        description: 'Trusted SHA-256 of the Windows ZIP for the selected release ref'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: Install the test controller only
+        run: npm ci --ignore-scripts --omit=dev --workspaces=false --no-audit --no-fund
+      - name: Check the public release from this repository
+        shell: pwsh
+        env:
+          TRUSTED_SHA256: ${{ inputs.sha256 }}
+        run: |
+          if ($env:TRUSTED_SHA256 -notmatch '^[a-f0-9]{64}$') { throw 'Expected a SHA-256 digest' }
+          $version = (Get-Content -LiteralPath package.json -Raw | ConvertFrom-Json).version
+          if ($version -notmatch '^\d+\.\d+\.\d+(-(alpha|beta|rc)\.\d+)?$') { throw 'Invalid version' }
+          $name = "CueTori-v$version-win-x64.zip"
+          $file = Join-Path $env:RUNNER_TEMP $name
+          $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/v$version/$name"
+          Invoke-WebRequest -Uri $url -OutFile $file
+          npm run release:smoke -- $file $env:TRUSTED_SHA256
+          if ($LASTEXITCODE) { throw 'Portable smoke failed' }

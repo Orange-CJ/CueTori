@@ -6,7 +6,7 @@
 | 了解桌宠插件如何演变成独立直播 Agent | [CueTori 开发历程](HISTORY.zh-CN.md) |
 | 先看角色动起来，或导入自己的两张 PNG | [离线试播与 PNG 角色](REHEARSAL.zh-CN.md) |
 | 从零开始，听到第一句话 | [快速入门](QUICKSTART.zh-CN.md) · [预检与试听](QUICKSTART.zh-CN.md#预检与试听) |
-| 启动本地构建的 Windows 便携版 | [解压、选装组件、配置和导入模型](PORTABLE.zh-CN.md) · [完整发行候选与复核](PORTABLE-BUILD.zh-CN.md#构建完整发行候选) · [分包组装](PORTABLE-BUILD.zh-CN.md#一次组装并验证) |
+| 启动本地构建的 Windows 便携版 | [解压、选装组件、配置和导入模型](PORTABLE.zh-CN.md) · [完整发行候选与复核](PORTABLE-BUILD.zh-CN.md#构建完整发行候选) · [整包自动冒烟](PORTABLE-BUILD.zh-CN.md#整包自动冒烟) · [分包组装](PORTABLE-BUILD.zh-CN.md#一次组装并验证) |
 | 不装语音模型，先检查代码和前端 | [只验证源码](QUICKSTART.zh-CN.md#只验证源码) |
 | 从旧版升级，核对配置路径和窗口名 | [更名与兼容性](USAGE.zh-CN.md#更名与兼容性) |
 | 配置 Worker、Python、角色、桌面与 OBS | [安装与运行指南](USAGE.zh-CN.md) |

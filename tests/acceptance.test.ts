@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer, type ServerResponse } from 'node:http'
-import { copyFile, mkdtemp, rm, readFile, writeFile, mkdir, symlink } from 'node:fs/promises'
+import { copyFile, mkdtemp, rm, readFile, readdir, writeFile, mkdir, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { audioFormat, type Sentence } from '../contracts/index'
@@ -47,6 +47,22 @@ test('portable ZIP inventory rejects unexpected, duplicate, missing and encrypte
     entry('CueTori/runtime', '+'), entry('extra.txt')])
     assert.throws(() => checkZipMembers(good + extra, files), /ZIP entry/)
   assert.throws(() => checkZipMembers(good.replace('Encrypted = -', 'Encrypted = +'), files), /encrypted/)
+})
+
+test('portable smoke rejects missing and mismatched trusted digests before extracting', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'cuetori-smoke-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const zip = join(dir, '不可执行的测试包.zip')
+  await writeFile(zip, 'not a ZIP')
+  const launch = (...args: string[]) => execFileSync(process.execPath, ['tools/smoke-portable.mjs', zip, ...args], {
+    env: { ...process.env, TEMP: dir, TMP: dir }, stdio: 'pipe', timeout: 10000, windowsHide: true,
+  })
+  assert.throws(() => launch(), /TRUSTED_SHA256/)
+  assert.throws(() => launch('z'.repeat(64)), /TRUSTED_SHA256/)
+  if (process.platform === 'win32' && process.arch === 'x64') {
+    assert.throws(() => launch('a'.repeat(64)), /Untrusted ZIP digest/)
+    assert.deepEqual(await readdir(dir), ['不可执行的测试包.zip'])
+  }
 })
 
 test('cold and preemption target opens cannot compensate for a short warm turn', async t => {

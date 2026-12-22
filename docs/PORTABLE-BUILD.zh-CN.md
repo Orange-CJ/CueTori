@@ -35,6 +35,25 @@ if ($LASTEXITCODE) { throw 'release check failed' }
 
 **复核已有候选。** 第二条 npm 脚本只读输出目录，在同级临时目录重新准备组件。它验证附件名、清单、来源版本、ZIP 目录和重复项，解压后对照独立生成的组件清单逐文件核验，缺失或多余的文件都会报错。只对自己构建的候选运行，不把第三方提供的 ZIP 或清单当作可信输入。保留最后一行 JSON 和试验记录，放在交付目录之外。
 
+### 整包自动冒烟
+
+只对已独立复核的本仓整包运行。此步骤会真实启动包内程序。保持检出版本和提交与包内记录一致，从可信构建日志取得整包的 64 位 SHA-256。不要给来路不明的文件自行生成一个摘要后直接执行。
+
+```powershell
+$version = (Get-Content -LiteralPath package.json -Raw | ConvertFrom-Json).version
+$zip = Join-Path $inputs[0] "CueTori-v$version-win-x64.zip"
+$digest = Read-Host '输入本次构建记录的整包 SHA-256'
+npm run release:smoke -- $zip $digest
+if ($LASTEXITCODE) { throw 'portable smoke failed' }
+```
+
+- 控制程序需要 Git、Node、项目依赖和 Windows PowerShell。脚本把 ZIP 复制到新建的临时目录，校验副本摘要后用 `Expand-Archive` 解压到含中文与空格的路径，检查包版本、提交号和初始数据目录。测试使用独立的用户目录、应用档案和精简的 PATH。
+- 检查内置 Python 模块和 WASAPI 枚举，使用包内 Electron 与 tsx 写入并重载测试复盘。记录合成和 WAV 制作分别检测到的 VC++ 状态。只在独立 Node 子进程内把系统目录指向空目录，检查缺库拦截与恢复，未卸载运行库。首次启动与单独制音都使用原始包内程序和本机运行库。
+- 脚本短暂打开真实桌面窗口，通过本机临时调试端口检查静音试播、回复字幕、打断、首次环境检查、CUDA 缺失引导、制音入口与退出。它不下载模型，不打开帮助网页，不启动直播内核。运行结束时检查未生成用户配置或内核档案，清理临时目录后打印 JSON。
+- 以退出码 0 和末行 `status: PASS` 为准。请分别记录 `vc.host` 和 `vc.simulatedMissing`。主机缺少运行库但界面正确拦截时也可通过。此项不验证全新 Windows、运行库实际载入、显卡推理、真实播音、OBS 或 SmartScreen。
+
+[Portable smoke 工作流](../.github/workflows/portable-smoke.yml) 可在工作流进入默认分支、对应 ZIP 已公开后手动运行。选择构建该 ZIP 的提交对应的分支或标签，输入独立保存的整包摘要。工作流只从本仓对应版本的公开 Release 读取 ZIP，在独立 Windows Runner 上运行同一命令。普通推送与 PR 不需要发行附件。工作流不创建标签、上传文件或发布版本。
+
 ### 发行前人工核对
 
 - 确认提交已按发布计划审查，CI 通过，远端标签无冲突。检查签名状态、授权、第三方许可和 FFmpeg 对应源码。SHA-256 可用于比对文件，不能证明发布者身份。

@@ -16,6 +16,7 @@
     "build": "npm run build --workspace web",
     "release:build": "node tools/build-portable.mjs --release",
     "release:check": "node tools/build-portable.mjs --check-release",
+    "release:smoke": "node tools/smoke-portable.mjs",
     "check": "tsc --noEmit",
     "test:quick": "tsx --test tests/context.test.ts tests/sentence.test.ts tests/tts.test.ts tests/stage.test.ts tests/stage-transitions.test.ts tests/hud.test.ts tests/studio.test.ts",
     "test": "tsx --test --test-timeout=60000 tests/*.test.ts",
