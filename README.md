@@ -56,7 +56,7 @@
 
 **实机演示 · 41 秒**　说到一半被打断，哪句算说过？　[在 B 站看 93 秒完整版](https://www.bilibili.com/video/BV1wCUxzSE9B/)
 
-https://github.com/user-attachments/assets/baaa9df7-fbf2-41dd-84e5-f91bf5e0382d
+https://github.com/user-attachments/assets/51b22310-683d-4ee8-99c8-133a6ca8194e
 
 <details>
 <summary>演示说明与素材署名</summary>
