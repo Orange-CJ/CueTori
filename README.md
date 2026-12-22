@@ -5,7 +5,7 @@
   </picture>
 </h1>
 
-<p align="center"><strong>Every message is a cue.</strong></p>
+<p align="center"><strong>Every message is a cue.</strong> · <a href="README.en.md" lang="en">English</a></p>
 
 <p align="center">
   <a href="https://github.com/Orange-CJ/CueTori/actions/workflows/check.yml"><img src="https://github.com/Orange-CJ/CueTori/actions/workflows/check.yml/badge.svg?branch=main" alt="自动化检查"></a>
@@ -13,27 +13,46 @@
 </p>
 
 <p align="center">
-  <a href="docs/REHEARSAL.zh-CN.md"><strong>离线试播</strong></a> ·
-  <a href="docs/QUICKSTART.zh-CN.md">第一次开口</a> ·
-  <a href="docs/USAGE.zh-CN.md">安装与运行</a> ·
+  <a href="https://github.com/Orange-CJ/CueTori/releases/download/v0.1.0-beta.3/CueTori-v0.1.0-beta.3-win-x64.zip"><strong>下载 Windows x64 便携版（预发布，约 228 MiB）</strong></a> ·
+  <a href="https://github.com/Orange-CJ/CueTori/releases/tag/v0.1.0-beta.3">v0.1.0-beta.3 发行说明</a> ·
+  <a href="https://github.com/Orange-CJ/CueTori/releases/download/v0.1.0-beta.3/SHA256SUMS.txt">SHA-256 校验清单</a>
+</p>
+
+<p align="center">
+  <a href="#首次使用">首次使用</a> ·
+  <a href="docs/PORTABLE.zh-CN.md">便携版指南</a> ·
+  <a href="docs/QUICKSTART.zh-CN.md">源码入门</a> ·
   <a href="docs/DIAGNOSTICS.zh-CN.md">故障排查</a> ·
   <a href="docs/INDEX.zh-CN.md">全部文档</a>
 </p>
 
-**CueTori 让虚拟主播在 B 站跟观众聊天。** 可以直接用内置的应声雀，也可以换成自己的 PNG 或 Live2D 角色。 观众问「今天打算玩什么？」时，你可以把这条弹幕置顶。角色会看向弹幕区，再转回来开口回答。
+**CueTori 让虚拟主播在 B 站跟观众聊天。** 项目免费开源，提供 Windows 便携版和源码。可以直接用内置的应声雀，也可以换成自己的 PNG 或 Live2D 角色。观众问「今天打算玩什么？」时，你可以把这条弹幕置顶。角色会看向弹幕区，再转回来开口回答。
 
 <p align="center">
-  <a href="docs/REHEARSAL.zh-CN.md"><img src="docs/brand/rehearsal.webp" width="800" alt="应声雀读到饼干跑了的弹幕，露出惊讶的表情，随后跟着预设回复开口"></a>
+  <a href="docs/REHEARSAL.zh-CN.md#试播操作"><img src="docs/brand/rehearsal.webp" width="800" alt="应声雀读到饼干跑了的弹幕，露出惊讶的表情，随后跟着预设回复开口"></a>
 </p>
 
-上图节选自[离线试播](docs/REHEARSAL.zh-CN.md)，使用虚构弹幕和预设回复。首次检出后在项目根目录运行以下命令，双击生成的 `web/dist/rehearsal.html` 即可体验。无需密钥、独显、模型权重或 Live2D SDK。
+## 首次使用
 
-```powershell
-npm ci --ignore-scripts --no-audit --no-fund
-npm run build:rehearsal
-```
+**离线试播只需下载 `CueTori-v0.1.0-beta.3-win-x64.zip`。** FFmpeg 源码包和 GitHub 的 `Source code` 都可以跳过。这个预发布版尚未签名，可按[便携版指南](docs/PORTABLE.zh-CN.md)核对 SHA-256。
 
-CueTori 免费开源，目前处于早期开发阶段，提供 Windows 源码版。真实直播时，回复由你选择的语言模型生成，语音由本机的 CosyVoice3 合成。使用本机合成需要准备语音程序、模型权重和有权使用的音色。
+1. **解压并打开。** 把整个 ZIP 解压到本机可写的空目录，打开 `CueTori` 文件夹，双击 `CueTori.exe`。请勿在压缩包内运行。无需另装 Node.js 或 Python。
+2. **离线试播。** 默认静音。想听声音，先选「本机朗读」或「电子鸟鸣」，再点「开始试播」。如果 Windows 的普通话朗读不可用，程序会自动切换到鸟鸣。
+
+[上图的试播](docs/REHEARSAL.zh-CN.md#试播操作)使用虚构弹幕和预设回复，无需独显、模型权重、API 密钥或直播间。
+
+### 用自己的音色说第一句话
+
+在试播页点「[首次语音配置](docs/PORTABLE.zh-CN.md#首次语音配置)」。向导会用本机 CosyVoice3 合成一句话。全程无需打开终端、编辑配置文件或安装 Live2D。
+
+1. **检查环境。** 本机合成需要支持 AVX2 的处理器、x64 VC++ 运行库、兼容的 NVIDIA 显卡和驱动，以及 CUDA 12.8 运行库。[缺少组件](docs/PORTABLE.zh-CN.md#检查未通过怎么办)时，按提示补齐后点「重新检查」。
+2. **选择语音权重。** 点「下载指定 F16 权重」，在浏览器下载 `CosyVoice3-2512_F16.gguf`（约 1.6 GB）。回到向导，在「语音权重」旁点「选择文件」。
+3. **选择参考音色。** 可以直接选用已获授权的 CosyVoice3 GGUF 音色，也可以点「[从 WAV 制作音色](docs/PORTABLE.zh-CN.md#从-wav-制作音色)」。只用本人或已获语音合成授权的录音，建议选 5–12 秒清晰单人语音，逐字填写原文。首次制作需下载或导入约 253 MB 的提取模型。
+4. **试听并保存。** 先选耳机或音箱，调低音量，点「检查并试听」。选了虚拟声卡时，耳机里可能听不到声音。首次预热可能需要几十秒。听到完整语音后点「听到了，保存配置」，再点「进入控制台」。保存后请勿移动权重和音色文件。
+
+真实直播时，回复由你选择的语言模型生成。开播前还需[配置模型接口和直播间](docs/PORTABLE.zh-CN.md#配置和资源)。请勿公开使用过的 `data/` 目录，里面可能有密钥、登录信息和个人音色。
+
+---
 
 **实机演示 · 41 秒**　说到一半被打断，哪句算说过？　[在 B 站看 93 秒完整版](https://www.bilibili.com/video/BV1wCUxzSE9B/)
 
@@ -74,7 +93,7 @@ OBS 浏览器源负责画面和字幕，声音单独采集一次，避免重音�
 
 ## 运行环境与硬件要求
 
-只验证源码和构建前端，安装 Node.js 22.x（至少 22.12）或 24.x 即可，无需独显。下表针对本机合成语音并用 OBS 直播的场景。
+便携版离线试播无需独显，也无需安装 CUDA。下表针对本机合成语音并用 OBS 直播的场景。
 
 | 项目 | 建议与实测范围 |
 | --- | --- |
@@ -96,13 +115,25 @@ AMD 和 Intel 显卡暂未适配 GPU 语音推理。其他 NVIDIA 显卡可查�
 
 | 我想…… | 从这里开始 |
 | --- | --- |
-| 先试试表情和字幕 | [离线试播与自定义 PNG](docs/REHEARSAL.zh-CN.md)，支持虚构弹幕、打断和重播。 |
-| 先听听角色的声音 | [从零到第一次开口](docs/QUICKSTART.zh-CN.md)，无需直播间、API 密钥、Live2D 模型或 OBS。 |
-| 把角色放到桌面上 | [准备 Electron](docs/USAGE.zh-CN.md#环境准备)，用 `启动桌面.cmd` 启动，在控制台「皮套」选择应声雀、载入 PNG 或[导入 Live2D 角色](docs/USAGE.zh-CN.md#模型导入)。 |
-| 让角色回复弹幕 | [配置房间和模型服务](docs/USAGE.zh-CN.md#配置与启动)，熟悉[队列、打断与暖场](docs/USAGE.zh-CN.md#舞台与控制台特性)。 |
+| 试播或换自己的角色 | [离线试播](docs/PORTABLE.zh-CN.md#先离线试播) · [自定义 PNG](docs/PORTABLE.zh-CN.md#用自己的-png-角色) · [导入 Live2D](docs/PORTABLE.zh-CN.md#可选的-live2d-舞台) |
+| 在便携版里试听或制作音色 | [首次语音配置](docs/PORTABLE.zh-CN.md#首次语音配置) · [单独制作音色](docs/PORTABLE.zh-CN.md#从-wav-制作音色)（双击 `Make-Voice.cmd`） |
+| 从源码启动 | [第一次开口](docs/QUICKSTART.zh-CN.md) · [准备 Electron](docs/USAGE.zh-CN.md#环境准备) 后双击 `启动桌面.cmd` · [导入 Live2D 角色](docs/USAGE.zh-CN.md#模型导入) |
+| 让角色回复弹幕 | [便携版配置](docs/PORTABLE.zh-CN.md#配置和资源) · [源码版配置与启动](docs/USAGE.zh-CN.md#配置与启动) · [队列、打断与暖场](docs/USAGE.zh-CN.md#舞台与控制台特性) |
 | 把角色放进 OBS | 默认浏览器源为 `http://127.0.0.1:8787/?mode=obs`，详见[运行模式](docs/USAGE.zh-CN.md#常用运行模式)。 |
 | 只验证源码 | [安装依赖、运行快速测试并构建前端](docs/QUICKSTART.zh-CN.md#只验证源码)。 |
-| 从旧版升级 | [核对配置路径、启动方式与 OBS 窗口名](docs/USAGE.zh-CN.md#更名与兼容性)。 |
+| 从旧版升级 | [便携版升级与回退](docs/PORTABLE.zh-CN.md#升级与隐私) · [源码版配置路径、启动方式与 OBS 窗口名](docs/USAGE.zh-CN.md#更名与兼容性) |
+
+<details>
+<summary>从源码构建离线试播页</summary>
+
+安装 Node.js 22.x（至少 22.12）或 24.x，在项目根目录运行以下命令，双击生成的 `web/dist/rehearsal.html` 即可[离线试播](docs/REHEARSAL.zh-CN.md#从源码打开)。
+
+```powershell
+npm ci --ignore-scripts --no-audit --no-fund
+npm run build:rehearsal
+```
+
+</details>
 
 ## 实验性功能
 
@@ -118,9 +149,14 @@ AMD 和 Intel 显卡暂未适配 GPU 语音推理。其他 NVIDIA 显卡可查�
 
 ## 参与项目
 
-欢迎[反馈硬件兼容性](https://github.com/Orange-CJ/CueTori/issues/new?template=hardware-compatibility.yml)，尤其是 RTX 30 系、40 系和 6 GB 显卡。编译失败、成功试听或完成 OBS 录制都可以反馈。遇到问题时，请注明失败步骤，并附上去掉个人信息的报错片段。
+- [报告 Bug](https://github.com/Orange-CJ/CueTori/issues/new?template=bug-report.yml)　下载、解压或启动就卡住也可以反馈。请写清失败步骤和预期结果，报错只贴脱敏后的关键几行。
+- [反馈硬件兼容性](https://github.com/Orange-CJ/CueTori/issues/new?template=hardware-compatibility.yml)　尤其欢迎 RTX 30 系、40 系和 6 GB 显卡的实测。成功试听、完成 OBS 录制或中途失败都可以提交。[查看已有实测](https://github.com/Orange-CJ/CueTori/issues?q=is%3Aissue+%22%E7%A1%AC%E4%BB%B6%E5%85%BC%E5%AE%B9%E6%80%A7%22+in%3Atitle)
+- [提出功能建议](https://github.com/Orange-CJ/CueTori/issues/new?template=feature-request.yml)　说说你在哪一步遇到困难，希望怎样操作。
+- [参与开发或改进文档](CONTRIBUTING.md)　从代码入口、定向测试和第一个 PR 开始。
 
-[查看已有反馈](https://github.com/Orange-CJ/CueTori/issues?q=is%3Aissue+%22%E7%A1%AC%E4%BB%B6%E5%85%BC%E5%AE%B9%E6%80%A7%22+in%3Atitle) · [功能与限制](IMPLEMENTATION.zh-CN.md) · [开发插件](docs/PLUGIN-HOOKS.zh-CN.md) · [开发与回归](docs/DIAGNOSTICS.zh-CN.md#回归层次)
+便携版的版本号在解压目录 `README.zh-CN.md` 第一行，原生程序编译结果可跳过。只听过试播页的鸟鸣或本机朗读时，硬件表里的「本机语音合成和播放」选「未测试」。
+
+[功能与限制](IMPLEMENTATION.zh-CN.md) · [开发插件](docs/PLUGIN-HOOKS.zh-CN.md) · [开发与回归](docs/DIAGNOSTICS.zh-CN.md#回归层次)
 
 ## 关于 Anthropic 的特别声明
 

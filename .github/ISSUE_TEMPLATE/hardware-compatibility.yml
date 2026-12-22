@@ -1,28 +1,24 @@
 name: 硬件兼容性反馈
-description: 分享显卡实测结果，尤其欢迎 RTX 30 系、40 系和 6 GB 显卡。成功或失败都可以提交。
+description: 分享特定硬件上的合成、播音或 OBS 录制结果。成功和失败都欢迎。
 title: "[硬件兼容性] "
 body:
   - type: markdown
     attributes:
       value: |
-        请在标题补上显卡型号和结果，例如「RTX 3060 Laptop 6 GB，连续播音正常」。
-        只填实际测过的情况即可，无需开播。多卡机器请填写运行语音模型的那张卡。
-        **Issue 会公开显示。** 请勿上传配置文件、完整日志、密钥、Cookie、登录链接、录音或真实弹幕。
+        标题请写显卡型号和结果，例如「RTX 3060 Laptop 6 GB，连续播音正常」。只填实际测过的部分，无需开播。
+        如果主要想排查安装或使用故障，请改用 [Bug 报告](https://github.com/Orange-CJ/CueTori/issues/new?template=bug-report.yml)，同一问题提交一次即可。
 
-  - type: input
-    id: gpu
-    attributes:
-      label: 显卡型号、显存和驱动版本
-      description: 在 PowerShell 运行 `nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader`，复制对应的一行。命令不可用时可手填，注明台式机或笔记本。
-      placeholder: 例如 GeForce RTX 4060 Laptop GPU，8 GB，驱动版本……
-    validations:
-      required: true
+        **Issue 公开可见。** 请勿上传配置文件、完整日志、密钥、Cookie、登录链接、录音、音色文件或真实弹幕。
 
-  - type: input
-    id: system
+  - type: dropdown
+    id: source
     attributes:
-      label: 操作系统和系统内存
-      placeholder: 例如 Windows 11 24H2 x64，32 GB 内存
+      label: 使用方式
+      options:
+        - GitHub Release 便携版
+        - 从源码运行
+        - 自行打包的便携版
+        - 其他或不确定
     validations:
       required: true
 
@@ -30,15 +26,82 @@ body:
     id: revision
     attributes:
       label: 项目版本或提交号
-      description: 在项目目录运行 `git rev-parse --short HEAD`。如果下载的是 ZIP，可填写分支名和下载日期。
+      description: 便携版可复制解压目录中 `README.zh-CN.md` 的第一行，或填写 ZIP 文件名。源码可填 `git rev-parse --short HEAD` 的结果，源码压缩包可填分支和下载日期。
+    validations:
+      required: true
+
+  - type: input
+    id: gpu
+    attributes:
+      label: 显卡型号、显存和驱动版本
+      description: 可直接手填，注明台式机或笔记本。多卡机器请写实际用于合成的显卡。NVIDIA 用户也可在 PowerShell 运行 `nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader`。
+      placeholder: 例如 RTX 4060 Laptop GPU，8 GB，驱动版本未知
+    validations:
+      required: true
+
+  - type: input
+    id: system
+    attributes:
+      label: 操作系统和系统内存
+      description: 遇到程序闪退时，也可补充 CPU 型号。
+      placeholder: 例如 Windows 11 24H2 x64，32 GB 内存
     validations:
       required: true
 
   - type: dropdown
+    id: speech
+    attributes:
+      label: 本机语音合成和播放
+      description: 请按 CosyVoice3 的实际试听或播音结果选择。只运行过预检、电子鸟鸣、本机朗读或 WAV 制音时，选「未测试」。
+      options:
+        - 连续播音正常
+        - 短句能听到，未测连续播音
+        - 能听到声音，但有断音、卡顿或异常退出
+        - Worker 启动或加载模型失败
+        - Worker 已就绪，但合成失败或听不到声音
+        - 试听或播音失败，原因不明
+        - 未测试
+    validations:
+      required: true
+
+  - type: dropdown
+    id: failure-stage
+    attributes:
+      label: 最先出现异常的步骤（选填）
+      description: 全程正常可跳过。有异常时请在下方补充现象或第一条关键报错。
+      options:
+        - 编译原生语音程序
+        - 启动程序或检查环境
+        - 从 WAV 制作音色
+        - 校验或加载模型
+        - 合成或播放第一句
+        - 连续播音或打断
+        - OBS 录制
+        - 其他或不确定
+
+  - type: input
+    id: cuda-version
+    attributes:
+      label: CUDA 运行库版本（选填）
+      description: 填写实际安装或选用的版本。不确定可留空，缺少运行库可填「未安装」。
+      placeholder: 例如 CUDA 12.8，向导自动找到
+
+  - type: dropdown
+    id: obs
+    attributes:
+      label: 同时使用 OBS 录制的结果（选填）
+      description: 请播放录制文件后再判断。没有录制可跳过。
+      options:
+        - 录制文件中画面和声音均正常
+        - 只有画面，没有声音
+        - 录制时出现其他异常
+        - 未测试
+
+  - type: dropdown
     id: build
     attributes:
-      label: 原生语音程序编译结果
-      description: 包括 CosyVoice 原生库和 Worker。只运行了 `npm run build` 请选“未测试”。
+      label: 原生语音程序编译结果（选填）
+      description: 便携版用户和只运行过 `npm run build` 的用户可跳过。
       options:
         - 原生库和 Worker 均编译成功
         - 原生库编译失败
@@ -46,45 +109,10 @@ body:
         - 只编译了原生库，成功
         - 使用已有程序，未自行编译
         - 未测试
-    validations:
-      required: true
-
-  - type: input
-    id: cuda-arch
-    attributes:
-      label: CUDA 构建目标（选填）
-      description: 可填写构建日志中 `Cosy CUDA architectures` 后的值。如果手动指定了 `-CudaArch`，请注明。
-      placeholder: 例如自动探测 86，或手动指定 89
-
-  - type: dropdown
-    id: speech
-    attributes:
-      label: 本机语音合成和播放
-      description: 请按实际听到的声音选择。`doctor` 通过只能说明预检成功。
-      options:
-        - 连续播音正常
-        - 短句能听到，未测连续播音
-        - 能听到声音，但有断音、卡顿或异常退出
-        - Worker 启动或加载模型失败
-        - Worker 已就绪，但合成失败或听不到声音
-        - 未测试
-    validations:
-      required: true
-
-  - type: dropdown
-    id: obs
-    attributes:
-      label: 同时使用 OBS 录制的结果
-      options:
-        - 录制文件中画面和声音均正常
-        - 录制时出现异常
-        - 未测试
-    validations:
-      required: true
 
   - type: textarea
     id: observations
     attributes:
       label: 测试条件、表现或报错（选填）
-      description: 成功时可补充语音权重文件名、播音时长、显存峰值和 OBS 录制设置。失败时请写明操作步骤和首条关键报错，删去用户名、私人路径和凭据。
-      placeholder: 例如使用示例权重，开着 Live2D 和 OBS 录制 1080p30，连续播音 10 分钟，偶尔在句首断音。
+      description: 可补充权重文件名、输出设备类型、时长、显存峰值和 OBS 设置。自行编译时可附构建日志中的 `Cosy CUDA architectures` 或指定的 `-CudaArch`。报错请删去用户名、私人路径和凭据。
+      placeholder: 例如用耳机试听正常，开着 Live2D 和 OBS 录制 1080p30，连续播音 10 分钟，偶尔在句首断音。

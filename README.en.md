@@ -1,0 +1,39 @@
+# CueTori
+
+[简体中文](README.md) · [Download for Windows x64](https://github.com/Orange-CJ/CueTori/releases/download/v0.1.0-beta.3/CueTori-v0.1.0-beta.3-win-x64.zip) · [v0.1.0-beta.3 pre-release](https://github.com/Orange-CJ/CueTori/releases/tag/v0.1.0-beta.3) · [SHA-256 checksums](https://github.com/Orange-CJ/CueTori/releases/download/v0.1.0-beta.3/SHA256SUMS.txt)
+
+CueTori is an open-source virtual host for Bilibili live streams. Pin a chat message, let your language model draft a reply and hear CosyVoice3 speak it locally. You can interrupt a reply mid-sentence. CueTori tracks playback so the next turn can account for how much the audience heard.
+
+[![The built-in bird reacting to a simulated chat message during an offline rehearsal](docs/brand/rehearsal.webp)](docs/REHEARSAL.zh-CN.md#试播操作)
+
+## Try it offline
+
+The interface and full guides are in Chinese. Look for the button labels below.
+
+1. Download the **Windows x64 ZIP** (about 228 MiB). This pre-release is unsigned. You can check its SHA-256 against the linked manifest. Skip the FFmpeg source archive and GitHub’s source downloads.
+2. Extract the entire ZIP into a new writable local folder. Open `CueTori` and double-click `CueTori.exe`. The app includes Python and runs without a separate Node.js installation.
+3. Rehearsal starts muted. Choose **本机朗读** (Windows Mandarin voice) or **电子鸟鸣** (bird sounds), then click **开始试播** (start). If Mandarin speech is unavailable, you’ll hear bird sounds.
+
+The demo uses fictional chat and scripted replies. You can try it without a dedicated GPU, API key, model weights or live account.
+
+## Preview a custom voice
+
+For local CosyVoice3 synthesis, you’ll need an AVX2 CPU, the x64 Visual C++ runtime, a compatible NVIDIA GPU and driver, and CUDA 12.8 runtime libraries. We tested Windows 11 x64 with an RTX 5060 Laptop GPU.
+
+1. Open **首次语音配置** (voice setup). Follow the dependency checks. Click **下载指定 F16 权重** to download `CosyVoice3-2512_F16.gguf` (about 1.6 GB), then select it in the wizard.
+2. Choose an authorized CosyVoice3 GGUF voice or click **从 WAV 制作音色** to make one. Use 5–12 seconds of clear speech from one speaker and enter the exact transcript. Use your own recording or get permission for voice synthesis. First-time extraction requires about 253 MB of additional models.
+3. Pick headphones or speakers and click **检查并试听** (check and play). The first preview may take tens of seconds. Once you hear the whole line, click **听到了，保存配置** (save), then **进入控制台** (open console). Keep the selected files in place.
+
+## Go live
+
+Configure your [model service and Bilibili room](docs/PORTABLE.zh-CN.md#配置和资源) before enabling live replies. Use the built-in bird, [your own PNGs](docs/PORTABLE.zh-CN.md#用自己的-png-角色) or an [optional Live2D character](docs/PORTABLE.zh-CN.md#可选的-live2d-舞台). In OBS, add `http://127.0.0.1:8787/?mode=obs` as a browser source for visuals and captions. Capture audio separately, just once.
+
+## Get involved
+
+To try the code, start with a clean checkout and Node.js 22.x (22.12 or newer) or 24.x. Run `npm ci`, `npm run check` and `npm run test:quick` from the project root.
+
+Keep `data/` private. It can contain credentials, chat history and voice data. Remove personal details from error messages before posting.
+
+[Report a bug](https://github.com/Orange-CJ/CueTori/issues/new?template=bug-report.yml) · [Share hardware results](https://github.com/Orange-CJ/CueTori/issues/new?template=hardware-compatibility.yml) · [Suggest a feature](https://github.com/Orange-CJ/CueTori/issues/new?template=feature-request.yml)
+
+[Contributing](CONTRIBUTING.md) · [Architecture](ARCHITECTURE.zh-CN.md) · [All guides](docs/INDEX.zh-CN.md) · [MIT license](LICENSE) · [Third-party notices](THIRD_PARTY.md)
