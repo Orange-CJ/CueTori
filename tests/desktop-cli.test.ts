@@ -252,6 +252,44 @@ test('portable voice wizard without hardware or downloads', async t => {
       }
     })
 
+    await t.test('rechecking maker dependencies preserves only the same recording in both modes', async () => {
+      const standalone = createVoiceSetup(() => wav, new AbortController().signal, { makerOnly: true })
+      for (const session of [setup, standalone]) {
+        const bytes = wave(1)
+        await writeFile(wav, bytes)
+        assert.equal((await session.request('wav')).wav.name, '录音.wav')
+        await rm(ort)
+        try {
+          for (const action of ['extract', 'wav', 'recheckMaker'])
+            assert.ok((await session.request(action, action === 'extract' ? '测试' : undefined)).unavailable)
+        } finally {
+          await writeFile(ort, pe)
+        }
+        assert.deepEqual(await session.request('recheckMaker'), { prepared: false })
+        assert.match((await session.request('extract', '测试')).error, /提取模型/)
+        bytes[44] = 1 // Even another valid WAV with the same name and length needs fresh consent.
+        await writeFile(wav, bytes)
+        const changed = await session.request('recheckMaker')
+        assert.equal(changed.prepared, false)
+        assert.equal(changed.wav, null)
+        assert.match(changed.error, /重新选择/)
+        assert.match((await session.request('extract', '测试')).error, /WAV/)
+        await session.request('wav')
+        bytes[44] = 2
+        await writeFile(wav, bytes)
+        assert.equal((await session.request('extract', '测试')).wav, null)
+        await session.request('wav')
+        await rm(wav)
+        assert.equal((await session.request('recheckMaker')).wav, null)
+        await writeFile(wav, bytes)
+        await session.request('wav')
+        await rm(wav)
+        await mkdir(wav)
+        assert.equal((await session.request('extract', '测试')).wav, null)
+        await rmdir(wav)
+      }
+    })
+
     await t.test('checks both targets before fetching and cleans up a wrong digest', async () => {
       const dir = join(data, 'frontend-onnx')
       const blocked = join(dir, 'speech_tokenizer_v3.int8.onnx')

@@ -3,7 +3,7 @@ import { voiceTranscript } from '../../../contracts/rehearsal.mjs'
 import { ArrowRight, Check, ChevronLeft, ExternalLink, FolderOpen, LoaderCircle, RefreshCw, Volume2, X } from 'lucide-react'
 
 type Action = 'scan' | 'cuda' | 'model' | 'voice' | 'downloadCuda' | 'downloadVc' | 'downloadModel' | 'verify' | 'preview' | 'cancel' | 'save'
-  | 'maker' | 'wav' | 'extract' | 'importTools' | 'downloadTools' | 'modelPage' | 'reveal'
+  | 'maker' | 'recheckMaker' | 'wav' | 'extract' | 'importTools' | 'downloadTools' | 'modelPage' | 'reveal'
 type Item = 'python' | 'worker' | 'vc' | 'cuda' | 'model' | 'voice'
 type Scan = {
   created?: string
@@ -12,7 +12,7 @@ type Scan = {
 }
 type Wav = { name: string; seconds: string }
 type Result = Partial<Scan> & { error?: string; verified?: string; played?: boolean; saved?: boolean
-  prepared?: boolean; unavailable?: boolean; vcHelp?: boolean; wav?: Wav }
+  prepared?: boolean; unavailable?: boolean; vcHelp?: boolean; wav?: Wav | null }
 export type SetupRequest = (action: Action, value?: number | string | null) => Promise<Result>
 const labels = { python: 'Python 音频组件', worker: 'Cosy 语音组件', vc: 'VC++ 运行库 · x64', cuda: 'CUDA 12.8', model: '语音权重', voice: '参考音色' }
 const pages = ['检查环境', '准备音色', '试听并保存']
@@ -79,7 +79,8 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
         setPrepared(result.prepared)
         setUnavailable(result.unavailable ? { detail: result.error || '无法使用音色提取工具。', vc: result.vcHelp } : undefined)
       }
-      if (action === 'wav' && (result.wav || result.error)) resetRecording(result.wav)
+      if (result.wav === null) resetRecording()
+      else if (action === 'wav' && !result.unavailable && (result.wav || result.error)) resetRecording(result.wav)
       if (action === 'extract' && result.created) {
         resetRecording()
         if (standalone) setStandaloneVoice(result.created)
@@ -164,7 +165,7 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
               ? <>
                 <p className="failure" role="alert">{unavailable.detail}</p>
                 <div className="model-actions">
-                  <button className="secondary" disabled={!!busy} onClick={() => run('maker')}>重新检查组件</button>
+                  <button className="secondary" disabled={!!busy} onClick={() => run('recheckMaker')}>重新检查组件</button>
                   {unavailable.vc && vcLink}
                 </div>
               </>

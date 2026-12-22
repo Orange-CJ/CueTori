@@ -125,7 +125,7 @@ export function createVoiceSetup(openDialog, signal, { makerOnly = false, fetchM
   async function run(action, value, active) {
     if (saved || (!makerOnly && !unchanged()) || await probe(portableDataDir, true) !== 'found')
       return protectedConfig
-    if (['maker', 'wav', 'downloadTools', 'importTools', 'extract'].includes(action)) {
+    if (['maker', 'recheckMaker', 'wav', 'downloadTools', 'importTools', 'extract'].includes(action)) {
       verified = played = undefined
       if (makerOnly && action === 'maker') created = undefined
       const result = await make(action, value, childOptions(active, 120000))
