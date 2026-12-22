@@ -5,7 +5,7 @@ import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { removeDraft, runVoiceProcess, voiceCommand } from './voiceProcess.mjs'
 import { BIRD_MODEL } from '../contracts/modelAssets.mjs'
 import { defaultConfigPath, modelImportLock, portableDataDir } from '../server/config-source.mjs'
-import { locateCuda, checkFile, probe, voiceSetupBase } from './setupCheck.mjs'
+import { locateCuda, checkFile, checkVcRuntime, probe, voiceSetupBase } from './setupCheck.mjs'
 import { createVoiceMaker } from './voiceExtract.mjs'
 
 const python = '.venv/Scripts/python.exe'
@@ -77,8 +77,9 @@ export function createVoiceSetup(openDialog, signal, { makerOnly = false, fetchM
   async function scan(active) {
     ready = false
     const checks = {}
-    checks.python = await checkFile('python', python, 'python', '将 Python 包解压到和主包相同的位置。')
-    checks.worker = await checkFile('worker', worker, 'ttsExecutable', '将 Cosy 包解压到和主包相同的位置。')
+    checks.python = await checkFile('python', python, 'python', '请将完整 ZIP 重新解压到空目录。分包用户请补齐 Python 组件。')
+    checks.worker = await checkFile('worker', worker, 'ttsExecutable', '请将完整 ZIP 重新解压到空目录。分包用户请补齐 Cosy 组件。')
+    checks.vc = await checkVcRuntime(worker, 'worker')
     const cuda = await locateCuda(cudaBin)
     checks.cuda = cuda.check
     // Only retain a successful manual selection. Child processes rediscover environment and system paths.
@@ -124,7 +125,7 @@ export function createVoiceSetup(openDialog, signal, { makerOnly = false, fetchM
   async function run(action, value, active) {
     if (saved || (!makerOnly && !unchanged()) || await probe(portableDataDir, true) !== 'found')
       return protectedConfig
-    if (['maker', 'wav', 'downloadTools', 'importTools', 'extract'].includes(action)) {
+    if (['maker', 'recheckMaker', 'wav', 'downloadTools', 'importTools', 'extract'].includes(action)) {
       verified = played = undefined
       if (makerOnly && action === 'maker') created = undefined
       const result = await make(action, value, childOptions(active, 120000))
@@ -162,6 +163,11 @@ export function createVoiceSetup(openDialog, signal, { makerOnly = false, fetchM
         }
       })
     }
+    // A previous scan can outlive a runtime update or removal. Revoke any stale preview approval.
+    if ((action === 'verify' || action === 'preview') && (await checkVcRuntime(worker, 'worker')).state !== 'found') {
+      verified = played = undefined
+      return scan(active)
+    }
     if (action === 'preview') {
       if (!verified) return { error: '请先检查文件和声卡。' }
       const config = verified
@@ -169,6 +175,15 @@ export function createVoiceSetup(openDialog, signal, { makerOnly = false, fetchM
       const report = await withDraft(config, file => voiceCommand(
         ['tools/speak.ts', '--config', file, '--text', '你好，这是当前音色的试听。'], childOptions(active, 150000)))
       active.throwIfAborted()
+      if (report.case === 'tts-speak' && report.status === 'INCOMPLETE') {
+        switch (report.failure) {
+          case 'model': return { error: '无法加载语音权重。请重新选择指定的 F16 文件，确认文件可读且显存充足。' }
+          case 'voice': return { error: '无法加载参考音色。请重新选择 CosyVoice3 音色，或用 WAV 重新制作。' }
+          case 'device': return { error: '播放设备启动失败。请刷新设备，重新选择输出后再试听。' }
+          case 'worker': return { error: '语音引擎启动失败。请检查 Cosy 组件、x64 VC++ 运行库、CUDA 和显卡驱动。' }
+          case 'timeout': return { error: '语音启动超时。请检查显卡和音频设备后重试。' }
+        }
+      }
       if (report.case !== 'tts-speak' || report.status !== 'COMPLETED') return { error: '播放不完整，请检查音色和声卡后重试。' }
       played = config
       return { played: true }
@@ -240,7 +255,8 @@ export function createVoiceSetup(openDialog, signal, { makerOnly = false, fetchM
           4: '录音几乎静音，请换一段清晰的人声。',
           5: '无法加载提取模型，请检查内存和 Cosy 组件。',
           7: '无法保存音色，请检查磁盘空间和写入权限。',
-        })[error.code] ?? '制作失败，请检查录音、Cosy 组件和磁盘空间。' }
+        })[error.code] ?? '制作失败，请检查录音、Cosy 组件、x64 VC++ 运行库和磁盘空间。' }
+        if (action === 'preview' && error.name === 'TimeoutError') return { error: '试听超时。请检查显卡和音频设备后重试。' }
         if (action === 'preview') return { error: '试听失败，请检查显存、音色和输出设备后重试。' }
         return { error: '操作未完成，请检查组件和目录写入权限。' }
       } finally {

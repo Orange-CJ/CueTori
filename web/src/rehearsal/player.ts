@@ -10,7 +10,7 @@ import { PngStage } from '../png/PngStage'
 import { chirp, envelope, type Clip } from './sound'
 
 type Check = {
-  id: 'config' | 'python' | 'worker' | 'cuda' | 'model' | 'voice' | 'device'
+  id: 'config' | 'python' | 'worker' | 'vc' | 'cuda' | 'model' | 'voice' | 'device'
   state: 'found' | 'missing' | 'attention'
   detail: string
 }

@@ -3,7 +3,7 @@ import { lstatSync, readFileSync } from 'node:fs'
 import { lstat, open } from 'node:fs/promises'
 import { decodeModelPath } from '../contracts/modelAssets.mjs'
 import { hasGgufHeader } from '../server/gguf.mjs'
-import { dirname, join } from 'node:path'
+import { basename, dirname, isAbsolute, join } from 'node:path'
 import { defaultConfigPath, findCudaDirectory, localPathParts, parseConfigJson, portableDataDir, readConfigSource } from '../server/config-source.mjs'
 
 // The profile and instance lock must be chosen before Electron is ready.
@@ -29,10 +29,10 @@ export function voiceSetupBase() {
   }
 }
 
-const ids = /** @type {const} */ (['config', 'python', 'worker', 'cuda', 'model', 'voice', 'device'])
+const ids = /** @type {const} */ (['config', 'python', 'worker', 'vc', 'cuda', 'model', 'voice', 'device'])
 /** @typedef {typeof ids[number]} Id */
 /** @typedef {'found' | 'missing' | 'attention'} State */
-/** @typedef {{id: Id, state: State, detail: string}} Item */
+/** @typedef {{id: Id, state: State, detail: string, vcHelp?: boolean}} Item */
 
 /** @param {Id} id @param {State} state @param {string} detail @returns {Item} */
 function item(id, state, detail) {
@@ -55,6 +55,53 @@ export async function probe(path, directory = false) {
     if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') return 'missing'
   }
   return 'attention'
+}
+
+// Inspect headers only. Do not load a DLL, follow links or fall back to a developer's PATH.
+/** @param {string} file */
+async function x64Dll(file) {
+  const input = await open(file, 'r')
+  try {
+    const header = Buffer.alloc(64)
+    if ((await input.read(header, 0, 64, 0)).bytesRead !== 64 || header.readUInt16LE() !== 0x5a4d) return false
+    const pe = header.readUInt32LE(60)
+    return pe >= 64 && (await input.read(header, 0, 26, pe)).bytesRead === 26 &&
+      header.readUInt32LE() === 0x4550 && header.readUInt16LE(4) === 0x8664 &&
+      (header.readUInt16LE(22) & 0x2000) !== 0 && header.readUInt16LE(24) === 0x20b
+  } finally {
+    await input.close()
+  }
+}
+
+// Imports of the pinned Windows x64 builds. Only GGML needs OpenMP, only ONNX needs MSVCP140_1.
+/** @param {string} exe @param {'worker'|'extract'} target @returns {Promise<Item>} */
+export async function checkVcRuntime(exe, target) {
+  const root = process.env.SystemRoot || process.env.WINDIR
+  const repair = '请安装或修复微软 Visual C++ v14（X64），再重新检查。'
+  for (const name of ['msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll',
+    target === 'worker' ? 'vcomp140.dll' : 'msvcp140_1.dll']) {
+    // An incompatible DLL next to the executable can shadow a working system copy.
+    let file = join(dirname(exe), name)
+    let state = await probe(file)
+    const local = state !== 'missing'
+    if (!local) {
+      if (!root || !isAbsolute(root) || !localPathParts(root)) return item('vc', 'attention', '无法定位 Windows 系统目录。')
+      file = join(root, 'System32', name)
+      state = await probe(file)
+    }
+    if (state === 'missing') return { ...item('vc', state, '缺少 ' + name + '。' + repair), vcHelp: true }
+    const help = local ? '请将完整 ZIP 重新解压到空目录。' : repair
+    if (state === 'found') {
+      try {
+        if (await x64Dll(file)) continue
+        return { ...item('vc', 'attention', name + ' 不是有效的 x64 DLL。' + help), vcHelp: !local }
+      } catch {
+        // Access denied or the file changed after probing. Never expose local paths.
+      }
+    }
+    return { ...item('vc', 'attention', '无法读取 ' + name + '。' + help), vcHelp: !local }
+  }
+  return item('vc', 'found', '已找到 x64 运行库文件，未验证版本或实际加载。')
 }
 
 /** @param {Id} id @param {string} dir @param {string[]} names @param {string} hint */
@@ -154,6 +201,10 @@ export async function checkSetup(configPath) {
     item('config', state, state === 'found' ? '已读取本地配置。' : '按示例路径检查。请复制示例为 config.local.json。'),
     await checkFile('python', config.python, 'python', '请安装 Python 组件或核对 python。'),
     await checkFile('worker', config.ttsExecutable, 'ttsExecutable', '请安装 Cosy 组件或核对 ttsExecutable。'),
+    typeof config.ttsExecutable === 'string' && localPathParts(config.ttsExecutable) &&
+      basename(config.ttsExecutable).toLowerCase() === 'cosy-worker.exe'
+      ? await checkVcRuntime(config.ttsExecutable, 'worker')
+      : item('vc', 'attention', '仅检查 Windows 便携版 Cosy 的运行库，请核对 ttsExecutable。'),
     await checkCuda(config.cudaBin),
     ttsSha256 !== undefined && (typeof ttsSha256 !== 'string' || !/^[a-f0-9]{64}$/iu.test(ttsSha256.trim()))
       ? item('model', 'attention', '请在 ttsSha256 中填写 64 位十六进制摘要。')

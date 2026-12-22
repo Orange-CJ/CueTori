@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer, type ServerResponse } from 'node:http'
-import { copyFile, mkdtemp, rm, readFile, writeFile, mkdir, symlink } from 'node:fs/promises'
+import { copyFile, mkdtemp, rm, readFile, readdir, writeFile, mkdir, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { audioFormat, type Sentence } from '../contracts/index'
@@ -19,6 +19,51 @@ import { measureLoopback, summarizeWarmLoopback } from '../server/acceptanceLoop
 import { cacheStability, recordCacheUsage } from '../server/acceptanceSoak'
 import { isLoopbackEndpoint, runDoctor } from '../server/acceptanceRuntime'
 import { snapshotRuntime, verifyRuntime } from '../server/acceptanceManifest'
+import { checkZipMembers, portableVersion } from '../tools/portable-release.mjs'
+
+test('portable version must be safe in tags and filenames and match both lockfile entries', async () => {
+  const pkg = JSON.parse(await readFile('package.json', 'utf8'))
+  const lock = JSON.parse(await readFile('package-lock.json', 'utf8'))
+  assert.equal(portableVersion(pkg, lock), pkg.version)
+  for (const version of ['1.0.0', '0.1.0-beta.1', '1.0.0-rc.2']) {
+    const pinned = { version, packages: { '': { version } } }
+    assert.equal(portableVersion({ version }, pinned), version)
+    assert.throws(() => portableVersion({ version }, { ...pinned, version: '2.0.1' }), /package-lock/)
+    assert.throws(() => portableVersion({ version }, { ...pinned, packages: {} }), /package-lock/)
+  }
+  for (const version of [null, 'v1.0.0', '0.0.0', '1.02.3', '1.0.0-rc.01', '1.0.0\n', '../1.0.0'])
+    assert.throws(() => portableVersion({ version }, lock), /release version/)
+})
+
+test('portable ZIP inventory rejects unexpected, duplicate, missing and encrypted members', () => {
+  const entry = (name: string, folder = '-') =>
+    'Path = ' + name + '\r\nFolder = ' + folder + '\r\nEncrypted = -\r\n\r\n'
+  const files = ['CueTori.exe', 'data/config.example.json']
+  const first = entry('CueTori\\CueTori.exe')
+  const good = first + entry('CueTori/data', '+') + entry('CueTori/data/config.example.json')
+  checkZipMembers(good, files)
+  assert.throws(() => checkZipMembers(first, files), /Missing ZIP/)
+  for (const extra of [first, entry('CueTori/cuetori.exe'), entry('CueTori/data/.env'),
+    entry('CueTori/runtime', '+'), entry('extra.txt')])
+    assert.throws(() => checkZipMembers(good + extra, files), /ZIP entry/)
+  assert.throws(() => checkZipMembers(good.replace('Encrypted = -', 'Encrypted = +'), files), /encrypted/)
+})
+
+test('portable smoke rejects missing and mismatched trusted digests before extracting', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'cuetori-smoke-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const zip = join(dir, '不可执行的测试包.zip')
+  await writeFile(zip, 'not a ZIP')
+  const launch = (...args: string[]) => execFileSync(process.execPath, ['tools/smoke-portable.mjs', zip, ...args], {
+    env: { ...process.env, TEMP: dir, TMP: dir }, stdio: 'pipe', timeout: 10000, windowsHide: true,
+  })
+  assert.throws(() => launch(), /TRUSTED_SHA256/)
+  assert.throws(() => launch('z'.repeat(64)), /TRUSTED_SHA256/)
+  if (process.platform === 'win32' && process.arch === 'x64') {
+    assert.throws(() => launch('a'.repeat(64)), /Untrusted ZIP digest/)
+    assert.deepEqual(await readdir(dir), ['不可执行的测试包.zip'])
+  }
+})
 
 test('cold and preemption target opens cannot compensate for a short warm turn', async t => {
   const run = TTSPipeline.prototype.run

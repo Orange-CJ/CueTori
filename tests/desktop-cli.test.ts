@@ -72,7 +72,7 @@ test('offline setup reports missing or invalid explicit config without checking 
   await writeFile(file, JSON.stringify(config))
   const results = await checkSetup(file)
   assert.deepEqual(Object.fromEntries(results.map(item => [item.id, item.state])), {
-    config: 'found', python: 'attention', worker: 'missing', cuda: 'attention',
+    config: 'found', python: 'attention', worker: 'missing', vc: 'attention', cuda: 'attention',
     model: 'attention', voice: 'attention', device: 'attention',
   })
   assert.ok(!JSON.stringify(results).includes('private-host'))
@@ -133,12 +133,15 @@ test('portable voice wizard without hardware or downloads', async t => {
     import { readFile } from 'node:fs/promises'
     export { removeDraft } from '${pathToFileURL(resolve('desktop/voiceProcess.mjs')).href}'
     export const runVoiceProcess = async () => '[]'
+    export let failure
+    export function failWith(value) { failure = value }
     export async function voiceCommand(args) {
       const config = JSON.parse(await readFile(args[args.indexOf('--config') + 1], 'utf8'))
       if (config.modelUrl !== 'builtin:cuetori') throw Error('preview must not require Live2D')
+      if (!args.includes('doctor') && failure === 'timer') throw new DOMException('expired', 'TimeoutError')
       return args.includes('doctor')
         ? { case: 'doctor', status: 'PASS', observed: { device: { name: 'test' } } }
-        : { case: 'tts-speak', status: 'COMPLETED' }
+        : { case: 'tts-speak', status: failure ? 'INCOMPLETE' : 'COMPLETED', failure }
     }
   `)
   const cwd = process.cwd(), exe = process.execPath, env = process.env, electron = process.versions.electron
@@ -165,6 +168,73 @@ test('portable voice wizard without hardware or downloads', async t => {
       progress() {},
     })
 
+    // Model the loader's two installation locations without touching Windows or loading test files.
+    const system = join(root, '模拟系统', 'System32')
+    process.env.SystemRoot = dirname(system)
+    await mkdir(system, { recursive: true })
+    const pe = Buffer.alloc(128)
+    pe.write('MZ')
+    pe.writeUInt32LE(64, 60)
+    pe.write('PE', 64)
+    pe.writeUInt16LE(0x8664, 68)
+    pe.writeUInt16LE(0x2000, 86)
+    pe.writeUInt16LE(0x20b, 88)
+    const common = ['msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll']
+    const omp = join(system, 'vcomp140.dll')
+    const ort = join(system, 'msvcp140_1.dll')
+    for (const path of [...common.map(name => join(system, name)), omp, ort]) await writeFile(path, pe)
+
+    await t.test('missing VC++ blocks affected actions before any download, picker or config write and recovers', async () => {
+      const maker = createVoiceSetup(() => assert.fail('unexpected picker'), new AbortController().signal, {
+        makerOnly: true, fetchModel() { assert.fail('unexpected download') },
+      })
+      for (const name of common) {
+        const file = join(system, name)
+        await rm(file)
+        const vc = (await setup.request('scan')).checks.vc
+        assert.equal(vc.state, 'missing')
+        assert.ok(vc.detail.includes(name) && vc.detail.includes('X64') && !vc.detail.includes(root))
+        for (const action of ['maker', 'downloadTools', 'importTools', 'wav', 'extract']) {
+          const blocked = await maker.request(action)
+          assert.ok(blocked.unavailable && blocked.vcHelp && !blocked.prepared)
+          assert.equal(blocked.error, vc.detail)
+        }
+        assert.deepEqual(await readdir(data), [])
+        await writeFile(file, pe)
+      }
+      await rm(ort)
+      assert.equal((await setup.request('scan')).checks.vc.state, 'found')
+      assert.match((await setup.request('maker')).error, /msvcp140_1\.dll/)
+      await writeFile(ort, pe)
+      await rm(omp)
+      assert.match((await setup.request('scan')).checks.vc.detail, /vcomp140\.dll/)
+      assert.deepEqual(await maker.request('maker'), { prepared: false })
+      await writeFile(omp, pe)
+      assert.equal((await setup.request('scan')).checks.vc.state, 'found')
+    })
+
+    await t.test('rejects invalid or shadowing runtime files and accepts an app-local x64 DLL', async () => {
+      const local = join(bin, 'vcomp140.dll')
+      const check = async () => (await setup.request('scan')).checks.vc
+      const x86 = Buffer.from(pe)
+      x86.writeUInt16LE(0x14c, 68)
+      for (const bytes of [Buffer.alloc(0), x86]) {
+        await writeFile(local, bytes)
+        const vc = await check()
+        assert.equal(vc.state, 'attention')
+        assert.equal(vc.vcHelp, false)
+        assert.match(vc.detail, /重新解压/)
+      }
+      await rm(omp)
+      await writeFile(local, pe)
+      assert.equal((await check()).state, 'found')
+      await rm(local)
+      await mkdir(omp)
+      assert.equal((await check()).state, 'attention')
+      await rmdir(omp)
+      await writeFile(omp, pe)
+    })
+
     await t.test('accepts PCM, float and extensible WAV, rejects bad lengths and invalid subformats', async () => {
       for (const valid of [wave(1), wave(3, 30), wave(1, 3, true), wave(3, 3, true), Buffer.concat([wave(1), Buffer.alloc(8)])]) {
         await writeFile(wav, valid)
@@ -179,6 +249,44 @@ test('portable voice wizard without hardware or downloads', async t => {
       for (const bad of [wave(1, 2), wave(1, 31), wave(1).subarray(0, -1), badGuid, badChunk]) {
         await writeFile(wav, bad)
         assert.match((await setup.request('wav')).error, /重新导出/)
+      }
+    })
+
+    await t.test('rechecking maker dependencies preserves only the same recording in both modes', async () => {
+      const standalone = createVoiceSetup(() => wav, new AbortController().signal, { makerOnly: true })
+      for (const session of [setup, standalone]) {
+        const bytes = wave(1)
+        await writeFile(wav, bytes)
+        assert.equal((await session.request('wav')).wav.name, '录音.wav')
+        await rm(ort)
+        try {
+          for (const action of ['extract', 'wav', 'recheckMaker'])
+            assert.ok((await session.request(action, action === 'extract' ? '测试' : undefined)).unavailable)
+        } finally {
+          await writeFile(ort, pe)
+        }
+        assert.deepEqual(await session.request('recheckMaker'), { prepared: false })
+        assert.match((await session.request('extract', '测试')).error, /提取模型/)
+        bytes[44] = 1 // Even another valid WAV with the same name and length needs fresh consent.
+        await writeFile(wav, bytes)
+        const changed = await session.request('recheckMaker')
+        assert.equal(changed.prepared, false)
+        assert.equal(changed.wav, null)
+        assert.match(changed.error, /重新选择/)
+        assert.match((await session.request('extract', '测试')).error, /WAV/)
+        await session.request('wav')
+        bytes[44] = 2
+        await writeFile(wav, bytes)
+        assert.equal((await session.request('extract', '测试')).wav, null)
+        await session.request('wav')
+        await rm(wav)
+        assert.equal((await session.request('recheckMaker')).wav, null)
+        await writeFile(wav, bytes)
+        await session.request('wav')
+        await rm(wav)
+        await mkdir(wav)
+        assert.equal((await session.request('extract', '测试')).wav, null)
+        await rmdir(wav)
       }
     })
 
@@ -271,6 +379,30 @@ test('portable voice wizard without hardware or downloads', async t => {
       header.writeBigUInt64LE(4n, 8)
       header.writeBigUInt64LE(1n, 16)
       for (const name of ['CosyVoice3-2512_F16.gguf', 'reference.gguf']) await writeFile(join(assets, name), header)
+      const { failWith } = await import(pathToFileURL(join(app, 'desktop/voiceProcess.mjs')).href)
+      const stale = make()
+      await stale.request('scan')
+      await rm(omp)
+      assert.equal((await stale.request('verify', null)).checks.vc.state, 'missing')
+      await writeFile(omp, pe)
+      await stale.request('scan')
+      assert.equal((await stale.request('verify', null)).verified, 'test')
+      await rm(omp)
+      assert.equal((await stale.request('preview')).checks.vc.state, 'missing')
+      await writeFile(omp, pe)
+      assert.match((await stale.request('preview')).error, /请先检查/)
+      assert.match((await stale.request('save')).error, /请先完成/)
+      assert.equal(await readFile(file, 'utf8'), original)
+      const retry = make()
+      await retry.request('scan')
+      for (const [failure, message] of [['model', '语音权重'], ['voice', '参考音色'], ['worker', '语音引擎'],
+        ['device', '播放设备'], ['timeout', '超时'], ['timer', '试听超时'], ['other', '播放不完整']]) {
+        failWith(failure)
+        await retry.request('verify', null)
+        assert.ok((await retry.request('preview')).error.includes(message))
+        assert.match((await retry.request('save')).error, /请先完成/)
+      }
+      failWith(undefined)
       for (const first of ['model', 'voice']) {
         const wizard = make()
         await wizard.request('scan')

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { EventEmitter, once } from 'node:events'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
@@ -6,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
+import { promisify } from 'node:util'
 import type { Payload, ServerPayloads } from '../contracts/index'
 import { ContextManager } from '../server/ContextManager'
 import { CosyEngine } from '../server/CosyEngine'
@@ -136,6 +138,105 @@ for await (const line of createInterface({input:process.stdin})) {
   }
 })
 
+test('single-shot speech reports the first worker exit without waiting for live recovery', async t => {
+  const dir = await fixtureDir(t)
+  const ttsModel = join(dir, '模拟工作进程.mjs')
+  const path = join(dir, 'config.json')
+  const out = join(dir, 'retry.pcm')
+  const script = 'process.exit(Number(process.argv[2]))'
+  await writeFile(ttsModel, script)
+  for (const [code, failure] of [[10, 'model'], [11, 'voice'], [1, 'worker']] as const) {
+    await writeFile(path, JSON.stringify({
+      ttsExecutable: process.execPath, ttsModel, ttsSha256: createHash('sha256').update(script).digest('hex'),
+      cosyPrompt: String(code),
+    }))
+    await assert.rejects(promisify(execFile)(process.execPath, [
+      '--import', 'tsx', 'tools/speak.ts', '--config', path, '--text', '测试', '--out', out,
+    ], { timeout: 15000, windowsHide: true }), (err: { code: number; stdout: string }) => {
+      assert.equal(err.code, 2)
+      assert.deepEqual(JSON.parse(err.stdout), { case: 'tts-speak', status: 'INCOMPLETE', failure })
+      return true
+    })
+    await assert.rejects(readFile(out), { code: 'ENOENT' })
+  }
+})
+
+test('file synthesis creates output only for PCM and never overwrites another writer', async t => {
+  const dir = await fixtureDir(t)
+  const out = join(dir, '输出.pcm')
+  const path = join(dir, 'config.json')
+  const ttsModel = join(dir, 'worker.mjs')
+  const script = `
+import { writeFileSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+const send = frame => console.log(JSON.stringify(frame))
+send({type:'ready',sampleRate:24000,channels:1})
+for await (const line of createInterface({input:process.stdin})) {
+  const {type,id,index} = JSON.parse(line)
+  if (type !== 'synth') continue
+  if (process.argv[2] === 'empty') {
+    send({type:'end',id,index,samples:0,activeGenerationMs:10})
+    continue
+  }
+  if (process.argv[2] !== 'ok') writeFileSync(process.argv[2], 'other', {flag:'wx'})
+  for (const level of [0.1, -0.1]) {
+    const data = Buffer.from(new Float32Array(32).fill(level).buffer).toString('base64')
+    send({type:'pcm',id,index,sampleCount:32,data})
+  }
+  send({type:'end',id,index,samples:64,activeGenerationMs:10})
+}`
+  await writeFile(ttsModel, script)
+  async function run(cosyPrompt: string, target = out) {
+    await writeFile(path, JSON.stringify({
+      ttsExecutable: process.execPath, ttsModel, ttsSha256: createHash('sha256').update(script).digest('hex'), cosyPrompt,
+    }))
+    return promisify(execFile)(process.execPath,
+      ['--import', 'tsx', 'tools/speak.ts', '--config', path, '--text', '测试', '--out', target],
+      { timeout: 15000, windowsHide: true })
+  }
+  await assert.rejects(run('empty', join(dir, 'missing', 'out.pcm')), /ENOENT/)
+  await assert.rejects(run('empty', join(ttsModel, 'out.pcm')), /ENOTDIR/)
+  await assert.rejects(run('empty'), (err: { code: number; stdout: string }) => {
+    assert.equal(err.code, 2)
+    assert.equal(JSON.parse(err.stdout).evidence, null)
+    return true
+  })
+  await assert.rejects(readFile(out), { code: 'ENOENT' })
+  const report = JSON.parse((await run('ok')).stdout)
+  assert.equal(report.status, 'COMPLETED')
+  assert.equal(report.evidence, out)
+  assert.equal(report.observed.samples, 128)
+  const pcm = await readFile(out)
+  assert.equal(pcm.length, 128 * 4)
+  assert.ok(pcm.readFloatLE(32 * 4) > 0)
+  assert.ok(pcm.readFloatLE(96 * 4) < 0)
+  await assert.rejects(run('empty'), /EEXIST/)
+  assert.deepEqual(await readFile(out), pcm)
+  await rm(out)
+  await assert.rejects(run(out), /EEXIST/)
+  assert.equal(await readFile(out, 'utf8'), 'other')
+})
+
+test('a startup load error is observable and the live worker still restarts', async t => {
+  const script = `
+import { existsSync, writeFileSync } from 'node:fs'
+if (!existsSync(process.argv[2])) {
+  writeFileSync(process.argv[2], 'once')
+  process.exit(11)
+}
+console.log(JSON.stringify({type:'ready',sampleRate:24000,channels:1}))
+process.stdin.resume()
+`
+  const { engine, workerEvent } = await cosyFixture(t, script, { readyMs: 3000, progressMs: 3000 })
+  const exited = workerEvent('worker_exit')
+  const ready = workerEvent('ready')
+  await engine.start()
+  assert.equal((await exited)[0].code, 11)
+  await ready
+  assert.equal(engine.restarts, 1)
+  assert.equal(engine.ready, true)
+})
+
 test('B01 restarts a worker that never sends ready', async t => {
   const script = `
 import { existsSync, writeFileSync } from 'node:fs'
@@ -147,9 +248,11 @@ process.stdin.resume()
   await metrics.recap.open(dir, false)
   await metrics.recap.command({ action: 'start', id: null })
   const ready = workerEvent('ready')
+  const exited = workerEvent('worker_exit')
   await engine.start()
   const originalPid = engine.pid
   assert.equal(engine.ready, false)
+  assert.equal((await exited)[0].readyTimedOut, true)
   await ready
   assert.notEqual(engine.pid, originalPid)
   assert.equal(engine.ready, true)

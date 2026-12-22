@@ -25,6 +25,7 @@ const steps = {
   config: ['本地配置', '复制 config.example.json 为 config.local.json，已有配置请保留。'],
   python: ['音频环境', '安装 Python 组件，或在源码目录按说明准备虚拟环境。'],
   worker: ['语音程序', '解压 Cosy 组件，或从源码构建 cosy-worker。'],
+  vc: ['VC++ 运行库 · x64', '从微软安装 Visual C++ v14 可再发行组件，选择 X64。'],
   cuda: ['CUDA', '单独准备 CUDA 12.8，核对 cudaBin 指向的目录。'],
   model: ['语音权重', '自行准备 GGUF，核对 ttsModel 和 ttsSha256。'],
   voice: ['参考音色', '将有权使用的参考音色配置到 cosyPrompt。'],

@@ -6,7 +6,7 @@ import { pipeline } from 'node:stream/promises'
 import { removeDraft, runVoiceProcess } from './voiceProcess.mjs'
 import { voiceTranscript } from '../contracts/rehearsal.mjs'
 import { portableDataDir } from '../server/config-source.mjs'
-import { checkFile, probe } from './setupCheck.mjs'
+import { checkFile, checkVcRuntime, probe } from './setupCheck.mjs'
 
 const source = 'https://huggingface.co/Lourdle/Fun-CosyVoice3-0.5B-2512-GGUF/resolve/ab01740bbbfcc059fd748163787554f7c8977e64/frontend-onnx/'
 const models = [
@@ -24,7 +24,13 @@ async function localFile(file) {
   return state === 'found'
 }
 
-async function wavInfo(file) {
+async function sha256(stream) {
+  const hash = createHash('sha256')
+  for await (const chunk of stream) hash.update(chunk)
+  return hash.digest('hex')
+}
+
+async function wavInfo(file, signal) {
   if (!await localFile(file) || !/\.wav$/iu.test(file)) return
   const input = await open(file, 'r')
   try {
@@ -57,8 +63,10 @@ async function wavInfo(file) {
       } else if (tag(0) === 'data') {
         if (!frame || length % frame) return
         const seconds = length / frame / rate
-        if (seconds >= 3 && seconds <= 30) return { name: basename(file), seconds: seconds.toFixed(1) }
-        return
+        if (seconds < 3 || seconds > 30) return
+        // Tie the transcript and consent to the selected audio, not just its filename.
+        const digest = await sha256(input.createReadStream({ start: 0, end: size - 1, autoClose: false, signal }))
+        return { file, digest, info: { name: basename(file), seconds: seconds.toFixed(1) } }
       }
       pos += length + 8 + (length & 1)
     }
@@ -69,9 +77,7 @@ async function wavInfo(file) {
 
 async function valid(path, [, bytes, digest], signal) {
   if (await probe(path) !== 'found' || (await stat(path)).size !== bytes) return false
-  const hash = createHash('sha256')
-  for await (const data of createReadStream(path, { signal })) hash.update(data)
-  return hash.digest('hex') === digest
+  return await sha256(createReadStream(path, { signal })) === digest
 }
 
 async function prepare(dir, local, fetchModel, progress, signal) {
@@ -138,7 +144,10 @@ export function createVoiceMaker(choose, fetchModel, progress) {
     const { signal } = options
     if (action === 'maker') wav = undefined
     if (await probe(exe) !== 'found' || await probe(join(bin, 'onnxruntime.dll')) !== 'found')
-      return { unavailable: true, prepared: false, error: '缺少音色提取工具，请将新版 Cosy 包与主包解压到同一目录。' }
+      return { unavailable: true, prepared: false, error: '缺少音色提取工具或 ONNX 运行库。请重新解压完整 ZIP，或补齐新版 Cosy 组件。' }
+    const vc = await checkVcRuntime(exe, 'extract')
+    if (vc.state !== 'found')
+      return { unavailable: true, prepared: false, error: vc.detail, vcHelp: vc.vcHelp }
     if (action === 'maker') return { prepared: await ready(signal) }
     if (action === 'downloadTools' || action === 'importTools') {
       const local = action === 'importTools' ? await choose('onnx', signal) : undefined
@@ -150,22 +159,35 @@ export function createVoiceMaker(choose, fetchModel, progress) {
       const file = await choose('wav', signal)
       if (!file) return {}
       wav = undefined
-      const info = await wavInfo(file)
-      if (!info) return { error: invalid }
-      wav = file
-      return { wav: info }
+      wav = await wavInfo(file, signal)
+      return wav ? { wav: wav.info } : { error: invalid }
     }
-    const text = voiceTranscript(value)
-    if (!text) return { error: '请填写 1–300 字的录音原文，不含控制符或指令标签。' }
-    if (!wav || !await wavInfo(wav)) return { error: invalid }
-    if (!await ready(signal)) return { prepared: false, error: '提取模型缺失或校验失败，请重新下载或导入。' }
+    let text
+    if (action === 'extract') {
+      text = voiceTranscript(value)
+      if (!text) return { error: '请填写 1–300 字的录音原文，不含控制符或指令标签。' }
+      if (!wav) return { error: invalid }
+    }
+    // Verify the large models first so the recording is checked just before extraction.
+    const prepared = await ready(signal)
+    if (wav) {
+      const current = await wavInfo(wav.file, signal).catch(error => {
+        if (error.code !== 'LOCAL_PATH' && !error.syscall) throw error
+      })
+      if (current?.digest !== wav.digest) {
+        wav = undefined
+        return { prepared, wav: null, error: '录音已更改或无法读取，请重新选择 WAV。' }
+      }
+    }
+    if (action === 'recheckMaker') return { prepared }
+    if (!prepared) return { prepared, error: '提取模型缺失或校验失败，请重新下载或导入。' }
     const voices = join(portableDataDir, 'voices')
     if (await probe(voices, true) === 'missing') await mkdir(voices)
     if (await probe(voices, true) !== 'found') throw Error('Invalid voice directory')
     const name = 'voice-' + randomUUID().replaceAll('-', '').slice(0, 12) + '.gguf'
     const tmp = join(voices, name + '.part')
     try {
-      await runVoiceProcess(exe, [join(dir, models[1][0]), join(dir, models[0][0]), wav, tmp], options, { input: text })
+      await runVoiceProcess(exe, [join(dir, models[1][0]), join(dir, models[0][0]), wav.file, tmp], options, { input: text })
       if ((await checkFile('voice', tmp, 'voice', '')).state !== 'found') throw Error('Invalid output')
       signal.throwIfAborted()
       await copyFile(tmp, join(voices, name), constants.COPYFILE_EXCL)
