@@ -31,7 +31,7 @@ if ($LASTEXITCODE) { throw 'release check failed' }
 | `CueTori-ffmpeg-source-electron-44.9.1-2b68d2ba.zip` | 随主程序在同一位置提供的对应源码。 |
 | `SHA256SUMS.txt` | 两个 ZIP 的 SHA-256，每行以两个空格分隔摘要和文件名。 |
 
-版本取自根目录 `package.json`，须与 `package-lock.json` 顶层和根包版本一致。使用 `X.Y.Z` 或附加 `-alpha.N`、`-beta.N`、`-rc.N`，例如 `0.1.0-beta.1`。更新时可以使用 `npm version 0.1.0-beta.2 --no-git-tag-version`，复核并提交版本差异后重新构建。若已有同名本地标签 `v<版本>`，须指向当前提交。包内 `README.zh-CN.md` 和 `resources/app/package.json` 均记录版本及完整 Git 提交号。
+版本取自根目录 `package.json`，须与 `package-lock.json` 顶层和根包版本一致。使用 `X.Y.Z` 或附加 `-alpha.N`、`-beta.N`、`-rc.N`，例如 `0.1.0-beta.2`。更新时可以使用 `npm version 0.1.0-beta.3 --no-git-tag-version`，复核并提交版本差异后重新构建。若已有同名本地标签 `v<版本>`，须指向当前提交。包内 `README.zh-CN.md` 和 `resources/app/package.json` 均记录版本及完整 Git 提交号。
 
 **复核已有候选。** 第二条 npm 脚本只读输出目录，在同级临时目录重新准备组件。它验证附件名、清单、来源版本、ZIP 目录和重复项，解压后对照独立生成的组件清单逐文件核验，缺失或多余的文件都会报错。只对自己构建的候选运行，不把第三方提供的 ZIP 或清单当作可信输入。保留最后一行 JSON 和试验记录，放在交付目录之外。
 

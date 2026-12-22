@@ -50,7 +50,7 @@ function expect(actual, expected, name) {
 const ffmpeg = 'CueTori-ffmpeg-source-electron-44.9.1-2b68d2ba.zip'
 const sourceHash = '1e9bafab7268571ca2ee6e2c250d656e0d920b30a582c577f3f6b269fa3ff99e'
 const approved = {
-  cosy: values['cosy-sha256']?.toLowerCase() ?? '8fc2c0178c31345d9edf5349dc347e6c3a8a66fea828973ee59e6a3529c12295',
+  cosy: values['cosy-sha256']?.toLowerCase() ?? '58c482e7ac99c58844ea0958b5e524f4cc7561f38e4c549ee767a3ca56662377',
   python: values['python-sha256']?.toLowerCase() ?? '5c0a52895e8dc6ac4e35be22d47fd18e17d719c20c1e6e07499b691ba183d3d8',
 }
 const app = 'resources/app/'
