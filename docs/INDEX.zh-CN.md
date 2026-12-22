@@ -3,10 +3,11 @@
 | 要做的事 | 阅读 |
 | --- | --- |
 | 看项目能做什么、需要什么硬件 | [项目首页](../README.md) · [运行环境与硬件要求](../README.md#运行环境与硬件要求) |
+| 下载 Windows 便携版，完成第一次试听 | [下载整包](../README.md) · [首次使用](../README.md#首次使用) · [便携版指南](PORTABLE.zh-CN.md) |
 | 了解桌宠插件如何演变成独立直播 Agent | [CueTori 开发历程](HISTORY.zh-CN.md) |
 | 先看角色动起来，或导入自己的两张 PNG | [离线试播与 PNG 角色](REHEARSAL.zh-CN.md) |
-| 从零开始，听到第一句话 | [快速入门](QUICKSTART.zh-CN.md) · [预检与试听](QUICKSTART.zh-CN.md#预检与试听) |
-| 启动本地构建的 Windows 便携版 | [解压、选装组件、配置和导入模型](PORTABLE.zh-CN.md) · [完整发行候选与复核](PORTABLE-BUILD.zh-CN.md#构建完整发行候选) · [整包自动冒烟](PORTABLE-BUILD.zh-CN.md#整包自动冒烟) · [分包组装](PORTABLE-BUILD.zh-CN.md#一次组装并验证) |
+| 从源码开始，听到第一句话 | [快速入门](QUICKSTART.zh-CN.md) · [预检与试听](QUICKSTART.zh-CN.md#预检与试听) |
+| 构建和验证 Windows 便携版 | [完整发行候选与复核](PORTABLE-BUILD.zh-CN.md#构建完整发行候选) · [整包自动冒烟](PORTABLE-BUILD.zh-CN.md#整包自动冒烟) · [分包组装](PORTABLE-BUILD.zh-CN.md#一次组装并验证) |
 | 不装语音模型，先检查代码和前端 | [只验证源码](QUICKSTART.zh-CN.md#只验证源码) |
 | 从旧版升级，核对配置路径和窗口名 | [更名与兼容性](USAGE.zh-CN.md#更名与兼容性) |
 | 配置 Worker、Python、角色、桌面与 OBS | [安装与运行指南](USAGE.zh-CN.md) |
