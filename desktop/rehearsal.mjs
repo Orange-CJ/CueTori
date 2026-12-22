@@ -85,6 +85,10 @@ export async function openRehearsal(cli, { firstVisit, makerOnly, studioArgs, on
         shell.showItemInFolder(resolve(portableDataDir, 'voices', setup.created))
         return {}
       }
+      if (action === 'downloadVc') {
+        await shell.openExternal('https://learn.microsoft.com/zh-cn/cpp/windows/latest-supported-vc-redist?view=msvc-170')
+        return {}
+      }
       if (action === 'modelPage') {
         await shell.openExternal('https://huggingface.co/Lourdle/Fun-CosyVoice3-0.5B-2512-GGUF/tree/ab01740bbbfcc059fd748163787554f7c8977e64/frontend-onnx')
         return {}

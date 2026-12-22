@@ -6,7 +6,7 @@ import { pipeline } from 'node:stream/promises'
 import { removeDraft, runVoiceProcess } from './voiceProcess.mjs'
 import { voiceTranscript } from '../contracts/rehearsal.mjs'
 import { portableDataDir } from '../server/config-source.mjs'
-import { checkFile, probe } from './setupCheck.mjs'
+import { checkFile, checkVcRuntime, probe } from './setupCheck.mjs'
 
 const source = 'https://huggingface.co/Lourdle/Fun-CosyVoice3-0.5B-2512-GGUF/resolve/ab01740bbbfcc059fd748163787554f7c8977e64/frontend-onnx/'
 const models = [
@@ -138,7 +138,10 @@ export function createVoiceMaker(choose, fetchModel, progress) {
     const { signal } = options
     if (action === 'maker') wav = undefined
     if (await probe(exe) !== 'found' || await probe(join(bin, 'onnxruntime.dll')) !== 'found')
-      return { unavailable: true, prepared: false, error: '缺少音色提取工具，请将新版 Cosy 包与主包解压到同一目录。' }
+      return { unavailable: true, prepared: false, error: '缺少音色提取工具或 ONNX 运行库。请重新解压完整 ZIP，或补齐新版 Cosy 组件。' }
+    const vc = await checkVcRuntime(exe, 'extract')
+    if (vc.state !== 'found')
+      return { unavailable: true, prepared: false, error: vc.detail, vc: true }
     if (action === 'maker') return { prepared: await ready(signal) }
     if (action === 'downloadTools' || action === 'importTools') {
       const local = action === 'importTools' ? await choose('onnx', signal) : undefined

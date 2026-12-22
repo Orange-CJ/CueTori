@@ -72,7 +72,7 @@ test('offline setup reports missing or invalid explicit config without checking 
   await writeFile(file, JSON.stringify(config))
   const results = await checkSetup(file)
   assert.deepEqual(Object.fromEntries(results.map(item => [item.id, item.state])), {
-    config: 'found', python: 'attention', worker: 'missing', cuda: 'attention',
+    config: 'found', python: 'attention', worker: 'missing', vc: 'attention', cuda: 'attention',
     model: 'attention', voice: 'attention', device: 'attention',
   })
   assert.ok(!JSON.stringify(results).includes('private-host'))
@@ -166,6 +166,72 @@ test('portable voice wizard without hardware or downloads', async t => {
         return { ok: true, body: [Buffer.alloc(8654637)] }
       },
       progress() {},
+    })
+
+    // Model the loader's two installation locations without touching Windows or loading test files.
+    const system = join(root, '模拟系统', 'System32')
+    process.env.SystemRoot = dirname(system)
+    await mkdir(system, { recursive: true })
+    const pe = Buffer.alloc(128)
+    pe.write('MZ')
+    pe.writeUInt32LE(64, 60)
+    pe.write('PE', 64)
+    pe.writeUInt16LE(0x8664, 68)
+    pe.writeUInt16LE(0x2000, 86)
+    pe.writeUInt16LE(0x20b, 88)
+    const common = ['msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll']
+    const omp = join(system, 'vcomp140.dll')
+    const ort = join(system, 'msvcp140_1.dll')
+    for (const path of [...common.map(name => join(system, name)), omp, ort]) await writeFile(path, pe)
+
+    await t.test('missing VC++ blocks affected actions before any download, picker or config write and recovers', async () => {
+      const maker = createVoiceSetup(() => assert.fail('unexpected picker'), new AbortController().signal, {
+        makerOnly: true, fetchModel() { assert.fail('unexpected download') },
+      })
+      for (const name of common) {
+        const file = join(system, name)
+        await rm(file)
+        const vc = (await setup.request('scan')).checks.vc
+        assert.equal(vc.state, 'missing')
+        assert.ok(vc.detail.includes(name) && vc.detail.includes('X64') && !vc.detail.includes(root))
+        for (const action of ['maker', 'downloadTools', 'importTools', 'wav', 'extract']) {
+          const blocked = await maker.request(action)
+          assert.ok(blocked.unavailable && blocked.vc && !blocked.prepared)
+          assert.equal(blocked.error, vc.detail)
+        }
+        assert.deepEqual(await readdir(data), [])
+        await writeFile(file, pe)
+      }
+      await rm(ort)
+      assert.equal((await setup.request('scan')).checks.vc.state, 'found')
+      assert.match((await setup.request('maker')).error, /msvcp140_1\.dll/)
+      await writeFile(ort, pe)
+      await rm(omp)
+      assert.match((await setup.request('scan')).checks.vc.detail, /vcomp140\.dll/)
+      assert.deepEqual(await maker.request('maker'), { prepared: false })
+      await writeFile(omp, pe)
+      assert.equal((await setup.request('scan')).checks.vc.state, 'found')
+    })
+
+    await t.test('rejects invalid or shadowing runtime files and accepts an app-local x64 DLL', async () => {
+      const local = join(bin, 'vcomp140.dll')
+      const check = async () => (await setup.request('scan')).checks.vc
+      const x86 = Buffer.from(pe)
+      x86.writeUInt16LE(0x14c, 68)
+      for (const bytes of [Buffer.alloc(0), x86]) {
+        await writeFile(local, bytes)
+        const vc = await check()
+        assert.equal(vc.state, 'attention')
+        assert.match(vc.detail, /重新解压/)
+      }
+      await rm(omp)
+      await writeFile(local, pe)
+      assert.equal((await check()).state, 'found')
+      await rm(local)
+      await mkdir(omp)
+      assert.equal((await check()).state, 'attention')
+      await rmdir(omp)
+      await writeFile(omp, pe)
     })
 
     await t.test('accepts PCM, float and extensible WAV, rejects bad lengths and invalid subformats', async () => {
@@ -275,6 +341,19 @@ test('portable voice wizard without hardware or downloads', async t => {
       header.writeBigUInt64LE(1n, 16)
       for (const name of ['CosyVoice3-2512_F16.gguf', 'reference.gguf']) await writeFile(join(assets, name), header)
       const { failWith } = await import(pathToFileURL(join(app, 'desktop/voiceProcess.mjs')).href)
+      const stale = make()
+      await stale.request('scan')
+      await rm(omp)
+      assert.equal((await stale.request('verify', null)).checks.vc.state, 'missing')
+      await writeFile(omp, pe)
+      await stale.request('scan')
+      assert.equal((await stale.request('verify', null)).verified, 'test')
+      await rm(omp)
+      assert.equal((await stale.request('preview')).checks.vc.state, 'missing')
+      await writeFile(omp, pe)
+      assert.match((await stale.request('preview')).error, /请先检查/)
+      assert.match((await stale.request('save')).error, /请先完成/)
+      assert.equal(await readFile(file, 'utf8'), original)
       const retry = make()
       await retry.request('scan')
       for (const [failure, message] of [['model', '语音权重'], ['voice', '参考音色'], ['worker', '语音引擎'],

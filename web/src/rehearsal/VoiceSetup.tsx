@@ -2,9 +2,9 @@ import { useEffect, useRef, useState } from 'react'
 import { voiceTranscript } from '../../../contracts/rehearsal.mjs'
 import { ArrowRight, Check, ChevronLeft, ExternalLink, FolderOpen, LoaderCircle, RefreshCw, Volume2, X } from 'lucide-react'
 
-type Action = 'scan' | 'cuda' | 'model' | 'voice' | 'downloadCuda' | 'downloadModel' | 'verify' | 'preview' | 'cancel' | 'save'
+type Action = 'scan' | 'cuda' | 'model' | 'voice' | 'downloadCuda' | 'downloadVc' | 'downloadModel' | 'verify' | 'preview' | 'cancel' | 'save'
   | 'maker' | 'wav' | 'extract' | 'importTools' | 'downloadTools' | 'modelPage' | 'reveal'
-type Item = 'python' | 'worker' | 'cuda' | 'model' | 'voice'
+type Item = 'python' | 'worker' | 'vc' | 'cuda' | 'model' | 'voice'
 type Scan = {
   created?: string
   checks: Record<Item, { state: 'found' | 'attention' | 'missing'; detail: string; name?: string }>
@@ -12,11 +12,11 @@ type Scan = {
 }
 type Wav = { name: string; seconds: string }
 type Result = Partial<Scan> & { error?: string; verified?: string; played?: boolean; saved?: boolean
-  prepared?: boolean; unavailable?: boolean; wav?: Wav }
+  prepared?: boolean; unavailable?: boolean; vc?: boolean; wav?: Wav }
 export type SetupRequest = (action: Action, value?: number | string | null) => Promise<Result>
-const labels = { python: 'Python 音频组件', worker: 'Cosy 语音组件', cuda: 'CUDA 12.8', model: '语音权重', voice: '参考音色' }
+const labels = { python: 'Python 音频组件', worker: 'Cosy 语音组件', vc: 'VC++ 运行库 · x64', cuda: 'CUDA 12.8', model: '语音权重', voice: '参考音色' }
 const pages = ['检查环境', '准备音色', '试听并保存']
-const files: Item[][] = [['python', 'worker', 'cuda'], ['model', 'voice']]
+const files: Item[][] = [['python', 'worker', 'vc', 'cuda'], ['model', 'voice']]
 
 export function VoiceSetup({ request, close }: { request: SetupRequest; close(saved: boolean): void }) {
   const dialog = useRef<HTMLDialogElement>(null)
@@ -26,7 +26,7 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
   const [text, setText] = useState('')
   const [consent, setConsent] = useState(false)
   const [prepared, setPrepared] = useState(false)
-  const [unavailable, setUnavailable] = useState(false)
+  const [unavailable, setUnavailable] = useState<{ detail: string; vc?: boolean }>()
   const [progress, setProgress] = useState(0)
   const [standaloneVoice, setStandaloneVoice] = useState('')
   const [step, setStep] = useState(0)
@@ -77,7 +77,7 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
       let result = await request(action, action === 'verify' ? device : action === 'extract' ? transcript : undefined)
       if (result.prepared !== undefined) {
         setPrepared(result.prepared)
-        setUnavailable(!!result.unavailable)
+        setUnavailable(result.unavailable ? { detail: result.error || '无法使用音色提取工具。', vc: result.vc } : undefined)
       }
       if (action === 'wav' && (result.wav || result.error)) resetRecording(result.wav)
       if (action === 'extract' && result.created) {
@@ -103,9 +103,10 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
       if (cancelled.current && !result.created && !result.prepared) return setError(making ? '操作已停止。' : '已停止试听。')
       if (result.played) setPlayed(true)
       if (result.saved) setSaved(true)
-      if (result.error) setError(result.error)
+      if (result.error && !result.unavailable) setError(result.error)
     } catch {
-      setError('操作未完成，请重新检查或重启试播。')
+      setError(action === 'downloadVc' ? '未能打开浏览器，请在微软官网搜索 Visual C++ v14 可再发行组件。'
+        : '操作未完成，请重新检查或重启试播。')
     } finally {
       setBusy(undefined)
     }
@@ -130,6 +131,10 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
     : played ? '设备已完成播放。确认听到后再保存。'
     : step < 2 ? '保存前不会改变现有设置。' : '请先调低音量。试听不会连接直播间。')
 
+  const vcLink = <button className="file-link" disabled={!!busy} onClick={() => run('downloadVc')}>
+    前往微软下载页 · 选 X64<ExternalLink />
+  </button>
+
   return <dialog ref={dialog} className="voice-setup" aria-labelledby="voice-title"
     onCancel={event => { if (busy) event.preventDefault() }} onClose={() => close(saved)}>
     <div className="guide">
@@ -147,15 +152,21 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
           </> : <>
             <p>选一段 3–30 秒的清晰单人录音，建议 5–12 秒，避开音乐、回声和长停顿。</p>
             <div className="wav-picker">
-              <button className="secondary" disabled={!!busy || unavailable} onClick={() => run('wav')}><FolderOpen />{wav ? '更换 WAV' : '导入 WAV'}</button>
+              <button className="secondary" disabled={!!busy || !!unavailable} onClick={() => run('wav')}><FolderOpen />{wav ? '更换 WAV' : '导入 WAV'}</button>
               <strong>{wav ? wav.name + ' · ' + wav.seconds + ' 秒' : '尚未选择录音'}</strong>
             </div>
             <label className="output">录音原文
-              <textarea rows={3} value={text} maxLength={600} disabled={!!busy || unavailable || !wav} placeholder="逐字填写这段录音里的话，保留标点，无需添加角色设定。"
+              <textarea rows={3} value={text} maxLength={600} disabled={!!busy || !!unavailable || !wav} placeholder="逐字填写这段录音里的话，保留标点，无需添加角色设定。"
                 onChange={e => setText(e.target.value)} />
             </label>
             <div className="extra">{unavailable
-              ? <button className="secondary" disabled={!!busy} onClick={() => run('maker')}>重新检查组件</button>
+              ? <>
+                <p className="failure" role="alert">{unavailable.detail}</p>
+                <div className="model-actions">
+                  <button className="secondary" disabled={!!busy} onClick={() => run('maker')}>重新检查组件</button>
+                  {unavailable.vc && vcLink}
+                </div>
+              </>
               : prepared ? <strong>提取模型已就绪 · 可离线制作</strong> : <>
               <p>首次制作需要两份提取模型。可从 Hugging Face 下载，或导入已有的 INT8 文件。</p>
               <div className="model-actions">
@@ -165,7 +176,7 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
               </div>
               <p>campplus.int8.onnx 和 speech_tokenizer_v3.int8.onnx</p>
             </>}</div>
-            <label className="permission"><input type="checkbox" checked={consent} disabled={!!busy || unavailable || !wav}
+            <label className="permission"><input type="checkbox" checked={consent} disabled={!!busy || !!unavailable || !wav}
               onChange={e => setConsent(e.target.checked)} />这是我本人的录音，或我已获得语音合成授权。</label>
           </>}
         </div>
@@ -199,7 +210,8 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
                 <span className="check-icon">{ok ? <Check /> : <FolderOpen />}</span>
                 <div><strong>{labels[id]}</strong>
                   <p>{item?.name || (ok && id !== 'cuda' ? '已找到' : item?.detail || '正在检查…')}</p>
-                  {id === 'cuda' && !ok && <button className="file-link" disabled={!!busy} onClick={() => run('downloadCuda')}>前往 NVIDIA 下载<ExternalLink /></button>}
+                  {id === 'vc' && item && !ok && vcLink}
+                  {id === 'cuda' && item && !ok && <button className="file-link" disabled={!!busy} onClick={() => run('downloadCuda')}>前往 NVIDIA 下载<ExternalLink /></button>}
                   {id === 'model' && <button className="file-link" disabled={!!busy} onClick={() => run('downloadModel')}>下载指定 F16 权重 · 约 1.6 GB<ExternalLink /></button>}
                   {id === 'voice' && <button className="file-link" disabled={!!busy} onClick={() => run('maker')}>从 WAV 制作音色<ArrowRight /></button>}
                   {id === 'voice' && created && <button className="file-link" disabled={!!busy} onClick={() => run('reveal')}>打开文件位置<FolderOpen /></button>}
