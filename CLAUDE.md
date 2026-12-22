@@ -113,7 +113,7 @@ withdraws none of the rights granted by that license.
 If Anthropic substantially revises these policies, I will reconsider
 this request and may withdraw it.
 
-- [Maintainer's statement](README.md#关于-anthropic-的特别声明)
+- [Maintainer's statement](docs/AUTHOR-STATEMENT.zh-CN.md)
 - [Anthropic's announcement](https://www.anthropic.com/news/expanding-safeguards-ai-research)
 
 — Orange, creator of CueTori

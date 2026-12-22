@@ -20,6 +20,7 @@
 | 了解已支持的能力和环境限制 | [实现范围](../IMPLEMENTATION.zh-CN.md) |
 | 了解免费使用、素材授权和权益反馈方式 | [创作者权益声明](CREATOR-RIGHTS.zh-CN.md) · [MIT 许可](../LICENSE) |
 | 查找上游版本和资产边界 | [第三方说明](../THIRD_PARTY.md) |
+| 了解作者对 Anthropic 研究政策的立场和请求范围 | [作者声明](AUTHOR-STATEMENT.zh-CN.md) · [CLAUDE.md](../CLAUDE.md) |
 
 ## 实验性功能
 
