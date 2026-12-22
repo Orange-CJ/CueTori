@@ -15,10 +15,11 @@ body:
     attributes:
       label: 使用方式
       options:
+        - 其他或不确定
         - GitHub Release 便携版
         - 从源码运行
         - 自行打包的便携版
-        - 其他或不确定
+      default: 0
     validations:
       required: true
 
@@ -54,13 +55,14 @@ body:
       label: 本机语音合成和播放
       description: 请按 CosyVoice3 的实际试听或播音结果选择。只运行过预检、电子鸟鸣、本机朗读或 WAV 制音时，选「未测试」。
       options:
+        - 未测试
         - 连续播音正常
         - 短句能听到，未测连续播音
         - 能听到声音，但有断音、卡顿或异常退出
         - Worker 启动或加载模型失败
         - Worker 已就绪，但合成失败或听不到声音
         - 试听或播音失败，原因不明
-        - 未测试
+      default: 0
     validations:
       required: true
 
