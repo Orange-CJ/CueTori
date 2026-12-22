@@ -7,12 +7,12 @@ type Action = 'scan' | 'cuda' | 'model' | 'voice' | 'downloadCuda' | 'downloadVc
 type Item = 'python' | 'worker' | 'vc' | 'cuda' | 'model' | 'voice'
 type Scan = {
   created?: string
-  checks: Record<Item, { state: 'found' | 'attention' | 'missing'; detail: string; name?: string }>
+  checks: Record<Item, { state: 'found' | 'attention' | 'missing'; detail: string; name?: string; vcHelp?: boolean }>
   outputs: { name: string; index: number; default: boolean }[]
 }
 type Wav = { name: string; seconds: string }
 type Result = Partial<Scan> & { error?: string; verified?: string; played?: boolean; saved?: boolean
-  prepared?: boolean; unavailable?: boolean; vc?: boolean; wav?: Wav }
+  prepared?: boolean; unavailable?: boolean; vcHelp?: boolean; wav?: Wav }
 export type SetupRequest = (action: Action, value?: number | string | null) => Promise<Result>
 const labels = { python: 'Python 音频组件', worker: 'Cosy 语音组件', vc: 'VC++ 运行库 · x64', cuda: 'CUDA 12.8', model: '语音权重', voice: '参考音色' }
 const pages = ['检查环境', '准备音色', '试听并保存']
@@ -77,13 +77,18 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
       let result = await request(action, action === 'verify' ? device : action === 'extract' ? transcript : undefined)
       if (result.prepared !== undefined) {
         setPrepared(result.prepared)
-        setUnavailable(result.unavailable ? { detail: result.error || '无法使用音色提取工具。', vc: result.vc } : undefined)
+        setUnavailable(result.unavailable ? { detail: result.error || '无法使用音色提取工具。', vc: result.vcHelp } : undefined)
       }
       if (action === 'wav' && (result.wav || result.error)) resetRecording(result.wav)
       if (action === 'extract' && result.created) {
         resetRecording()
         if (standalone) setStandaloneVoice(result.created)
         else setMaking(false)
+      }
+      if (result.verified && !cancelled.current) {
+        setOutput(result.verified)
+        setBusy('preview')
+        result = await request('preview')
       }
       if (result.checks && result.outputs) {
         setScan({ checks: result.checks, outputs: result.outputs, created: result.created })
@@ -94,11 +99,6 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
         }
         const missing = files.findIndex(group => group.some(id => result.checks![id].state !== 'found'))
         if (missing >= 0 && missing < step) setStep(missing)
-      }
-      if (result.verified && !cancelled.current) {
-        setOutput(result.verified)
-        setBusy('preview')
-        result = await request('preview')
       }
       if (cancelled.current && !result.created && !result.prepared) return setError(making ? '操作已停止。' : '已停止试听。')
       if (result.played) setPlayed(true)
@@ -131,6 +131,7 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
     : played ? '设备已完成播放。确认听到后再保存。'
     : step < 2 ? '保存前不会改变现有设置。' : '请先调低音量。试听不会连接直播间。')
 
+  const refresh = <button className="file-link refresh" disabled={!!busy} onClick={() => run('scan')}><RefreshCw />{step === 2 ? '刷新设备' : '重新检查'}</button>
   const vcLink = <button className="file-link" disabled={!!busy} onClick={() => run('downloadVc')}>
     前往微软下载页 · 选 X64<ExternalLink />
   </button>
@@ -206,11 +207,11 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
             <ol>{files[step].map(id => {
               const item = scan?.checks[id]
               const ok = item?.state === 'found'
-              return <li key={id} data-check={item?.state}>
+              return <li key={id} data-component={id} data-check={item?.state}>
                 <span className="check-icon">{ok ? <Check /> : <FolderOpen />}</span>
                 <div><strong>{labels[id]}</strong>
                   <p>{item?.name || (ok && id !== 'cuda' ? '已找到' : item?.detail || '正在检查…')}</p>
-                  {id === 'vc' && item && !ok && vcLink}
+                  {id === 'vc' && item?.vcHelp && vcLink}
                   {id === 'cuda' && item && !ok && <button className="file-link" disabled={!!busy} onClick={() => run('downloadCuda')}>前往 NVIDIA 下载<ExternalLink /></button>}
                   {id === 'model' && <button className="file-link" disabled={!!busy} onClick={() => run('downloadModel')}>下载指定 F16 权重 · 约 1.6 GB<ExternalLink /></button>}
                   {id === 'voice' && <button className="file-link" disabled={!!busy} onClick={() => run('maker')}>从 WAV 制作音色<ArrowRight /></button>}
@@ -243,9 +244,10 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
                   <Volume2 />{played ? '再听一次' : '检查并试听'}</button>}
             </div>
           </>}
-          <button className="file-link refresh" disabled={!!busy} onClick={() => run('scan')}><RefreshCw />{step === 2 ? '刷新设备' : '重新检查'}</button>
+          {step > 0 && refresh}
         </div>
         <footer>
+          {step === 0 && refresh}
           {step > 0 && <button className="back" disabled={!!busy} onClick={() => { setError(''); setPlayed(false); setStep(step - 1) }}><ChevronLeft />上一步</button>}
           <p role="status" className={error ? 'failure' : ''}>{busy && <LoaderCircle />}{message}</p>
           {step < 2 ? <button className="primary" disabled={!!busy || !ready(step)} onClick={() => { setStep(step + 1); setError('') }}>

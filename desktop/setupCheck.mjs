@@ -32,7 +32,7 @@ export function voiceSetupBase() {
 const ids = /** @type {const} */ (['config', 'python', 'worker', 'vc', 'cuda', 'model', 'voice', 'device'])
 /** @typedef {typeof ids[number]} Id */
 /** @typedef {'found' | 'missing' | 'attention'} State */
-/** @typedef {{id: Id, state: State, detail: string}} Item */
+/** @typedef {{id: Id, state: State, detail: string, vcHelp?: boolean}} Item */
 
 /** @param {Id} id @param {State} state @param {string} detail @returns {Item} */
 function item(id, state, detail) {
@@ -77,7 +77,7 @@ async function x64Dll(file) {
 /** @param {string} exe @param {'worker'|'extract'} target @returns {Promise<Item>} */
 export async function checkVcRuntime(exe, target) {
   const root = process.env.SystemRoot || process.env.WINDIR
-  const repair = '请从微软安装或修复 Visual C++ v14 运行库（X64），再重新检查。'
+  const repair = '请安装或修复微软 Visual C++ v14（X64），再重新检查。'
   for (const name of ['msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll',
     target === 'worker' ? 'vcomp140.dll' : 'msvcp140_1.dll']) {
     // An incompatible DLL next to the executable can shadow a working system copy.
@@ -89,17 +89,17 @@ export async function checkVcRuntime(exe, target) {
       file = join(root, 'System32', name)
       state = await probe(file)
     }
-    if (state === 'missing') return item('vc', state, '缺少 ' + name + '。' + repair)
+    if (state === 'missing') return { ...item('vc', state, '缺少 ' + name + '。' + repair), vcHelp: true }
     const help = local ? '请将完整 ZIP 重新解压到空目录。' : repair
     if (state === 'found') {
       try {
         if (await x64Dll(file)) continue
-        return item('vc', 'attention', name + ' 不是有效的 x64 DLL。' + help)
+        return { ...item('vc', 'attention', name + ' 不是有效的 x64 DLL。' + help), vcHelp: !local }
       } catch {
         // Access denied or the file changed after probing. Never expose local paths.
       }
     }
-    return item('vc', 'attention', '无法读取 ' + name + '。' + help)
+    return { ...item('vc', 'attention', '无法读取 ' + name + '。' + help), vcHelp: !local }
   }
   return item('vc', 'found', '已找到 x64 运行库文件，未验证版本或实际加载。')
 }

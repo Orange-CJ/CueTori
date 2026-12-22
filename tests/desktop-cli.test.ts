@@ -196,7 +196,7 @@ test('portable voice wizard without hardware or downloads', async t => {
         assert.ok(vc.detail.includes(name) && vc.detail.includes('X64') && !vc.detail.includes(root))
         for (const action of ['maker', 'downloadTools', 'importTools', 'wav', 'extract']) {
           const blocked = await maker.request(action)
-          assert.ok(blocked.unavailable && blocked.vc && !blocked.prepared)
+          assert.ok(blocked.unavailable && blocked.vcHelp && !blocked.prepared)
           assert.equal(blocked.error, vc.detail)
         }
         assert.deepEqual(await readdir(data), [])
@@ -222,6 +222,7 @@ test('portable voice wizard without hardware or downloads', async t => {
         await writeFile(local, bytes)
         const vc = await check()
         assert.equal(vc.state, 'attention')
+        assert.equal(vc.vcHelp, false)
         assert.match(vc.detail, /重新解压/)
       }
       await rm(omp)

@@ -183,7 +183,8 @@ dialog::backdrop { background: #241b4766; backdrop-filter: blur(4px) }
 .voice-setup .file-link:hover { text-decoration: underline }
 .voice-setup li .file-link + .file-link { margin-left: 14px }
 .voice-setup .file-link svg, .steps svg { width: 14px; height: 14px }
-.voice-setup .refresh, .voice-setup .extra { margin-top: 14px }
+.voice-setup .guide-body .refresh, .voice-setup .extra { margin-top: 14px }
+.voice-setup footer .refresh { margin-top: 0; white-space: nowrap }
 .voice-setup .output { display: grid; gap: 8px; font-weight: 600 }
 .voice-setup :is(select, textarea) { width: 100%; min-width: 0; border: 1px solid #c8c3e2; background: white; border-radius: 10px; padding: 12px }
 .voice-maker { display: grid; gap: 15px; overflow-wrap: anywhere }

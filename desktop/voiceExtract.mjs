@@ -141,7 +141,7 @@ export function createVoiceMaker(choose, fetchModel, progress) {
       return { unavailable: true, prepared: false, error: '缺少音色提取工具或 ONNX 运行库。请重新解压完整 ZIP，或补齐新版 Cosy 组件。' }
     const vc = await checkVcRuntime(exe, 'extract')
     if (vc.state !== 'found')
-      return { unavailable: true, prepared: false, error: vc.detail, vc: true }
+      return { unavailable: true, prepared: false, error: vc.detail, vcHelp: vc.vcHelp }
     if (action === 'maker') return { prepared: await ready(signal) }
     if (action === 'downloadTools' || action === 'importTools') {
       const local = action === 'importTools' ? await choose('onnx', signal) : undefined
