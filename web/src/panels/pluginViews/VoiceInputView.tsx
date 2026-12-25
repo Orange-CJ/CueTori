@@ -135,12 +135,14 @@ export function VoiceInputView({ locked, callAdmin, visible = true }: PluginAdmi
     const blur = () => { if (current.current?.mode === 'talk') cancel() }
     const hide = () => { if (document.hidden) blur() }
     window.addEventListener('blur', blur)
+    window.addEventListener('desktop-control-close', cancel)
     window.addEventListener('pagehide', cancel)
     document.addEventListener('visibilitychange', hide)
     return () => {
       disposed = true
       clearTimeout(timer)
       window.removeEventListener('blur', blur)
+      window.removeEventListener('desktop-control-close', cancel)
       window.removeEventListener('pagehide', cancel)
       document.removeEventListener('visibilitychange', hide)
       cancel()

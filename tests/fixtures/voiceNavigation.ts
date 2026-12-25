@@ -75,13 +75,22 @@ async function voiceTest() {
   if (mic()!.options.length !== 1 || document.body.textContent?.includes('test preview')) throw new Error('stale status')
   release()
   muted = false
+  await click('开始监听')
+  await until(() => header().includes('语音监听中'), 'second listen failed')
+  render(false)
+  window.dispatchEvent(new Event('blur'))
+  const since = calls.length
+  await until(() => calls.slice(since).includes('pulse'), 'blur stopped background listening')
+  window.dispatchEvent(new Event('desktop-control-close'))
+  await until(() => !session && !document.querySelector('#studio-listen-status button'), 'close kept listening')
+  render(true)
   await click('按键对话')
   await until(() => !!button('按住说话'), 'device choice lost')
   button('按住说话')!.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, code: 'Space' }))
   await until(() => !!session, 'press failed')
   render(false)
   await until(() => !session, 'press not cancelled')
-  if (calls.filter(a => a === 'cancel').length !== 2 || calls.includes('finish')) throw new Error('wrong release')
+  if (calls.filter(a => a === 'cancel').length !== 3 || calls.includes('finish')) throw new Error('wrong release')
   root.unmount()
   store.dispose()
 }

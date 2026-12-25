@@ -154,7 +154,7 @@ test('operator renders ten panels and isolates operator tools from viewers and s
 })
 
 // Opt in on a desktop with Electron installed. Static markup cannot test reconciliation or portals.
-test('voice navigation preserves listening, stops from the header and cancels push-to-talk', {
+test('voice navigation preserves listening until header stop or desktop close, and cancels push-to-talk', {
   skip: process.env.VTUBER_TEST_VOICE_UI !== '1',
 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'vtuber-voice-ui-'))

@@ -444,6 +444,12 @@ if (owner) app.whenReady().then(async () => {
   control.on('close', event => {
     if (shuttingDown) return
     event.preventDefault()
+    // Hiding keeps the page alive. Only an explicit close should release background listening.
+    void control.webContents.executeJavaScript("window.dispatchEvent(new Event('desktop-control-close'))")
+      .catch(error => {
+        console.error('desktop.control.close', String(error))
+        if (!shuttingDown && !control.isDestroyed()) control.show()
+      })
     control.hide()
   })
   subtitle.on('close', event => {
