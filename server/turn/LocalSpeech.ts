@@ -6,6 +6,7 @@ import type { CoordinatorDeps, PlaybackHost } from './types'
 
 interface LocalPlayback {
   id: string
+  run: Promise<void>
   abort: AbortController
   playback: PlaybackSession
   readonly demoText: string | null
@@ -23,7 +24,6 @@ interface LocalHost extends PlaybackHost {
 /** Previews show their caption immediately. Demo captions wait for device playback. */
 export class LocalSpeech {
   private current: LocalPlayback | null = null
-  private running: Promise<void> | null = null
 
   constructor(
     private readonly deps: Pick<CoordinatorDeps, 'config' | 'device' | 'tts' | 'observe'>,
@@ -34,7 +34,7 @@ export class LocalSpeech {
   get busy(): boolean { return this.current !== null }
   get id(): string | null { return this.current?.id ?? null }
   get demoId(): string | null { return this.current?.demoText == null ? null : this.current.id }
-  get activeRun(): Promise<void> | null { return this.running }
+  get activeRun(): Promise<void> | null { return this.current?.run ?? null }
 
   interrupt(reason: 'priority' | 'operator'): void {
     const turn = this.current
@@ -60,30 +60,12 @@ export class LocalSpeech {
     })
   }
 
-  async play(id: string, text: string, voice: string, emotion: EmotionTag, demo = false): Promise<boolean> {
-    if (this.host.shuttingDown()) return false
-    this.host.stopFiller()
-    let settleLocalRun!: () => void
-    const localRun = new Promise<void>(resolve => {
-      settleLocalRun = resolve
-    })
-    this.running = localRun
-    const turn: LocalPlayback = {
-      id,
-      abort: new AbortController(),
-      playback: new PlaybackSession(id, this.deps.device),
-      demoText: demo ? text : null,
-      captionSent: false,
-      emotion,
-    }
-    this.current = turn
+  private prepare(turn: LocalPlayback, text: string, voice: string): TTSPipeline {
+    const { id, emotion } = turn
+    const demo = turn.demoText !== null
     this.deps.tts.voice = voice
     this.host.publishStatus()
 
-    const sentence = { id, index: 0, text, emotion }
-    const input = async function* () {
-      yield sentence
-    }
     this.host.emit({
       type: 'control',
       id,
@@ -109,8 +91,30 @@ export class LocalSpeech {
     )
 
     pipeline.failure.addEventListener('abort', () => { void turn.playback.cutoff() }, { once: true })
+    return pipeline
+  }
+
+  async play(id: string, text: string, voice: string, emotion: EmotionTag, demo = false): Promise<boolean> {
+    if (this.host.shuttingDown()) return false
+    this.host.stopFiller()
+    let settleLocalRun!: () => void
+    const turn: LocalPlayback = {
+      id,
+      run: new Promise<void>(resolve => { settleLocalRun = resolve }),
+      abort: new AbortController(),
+      playback: new PlaybackSession(id, this.deps.device),
+      demoText: demo ? text : null,
+      captionSent: false,
+      emotion,
+    }
+    const input = async function* () {
+      yield { id, index: 0, text, emotion }
+    }
+    let pipeline: TTSPipeline | undefined
     let succeeded = false
+    this.current = turn
     try {
+      pipeline = this.prepare(turn, text, voice)
       const cutoff = this.host.pendingCutoff()
       if (cutoff !== null) await cutoff
       const submitted = await turn.playback.pump(pipeline, input(), this.host.pendingCutoff)
@@ -120,19 +124,22 @@ export class LocalSpeech {
       succeeded = ended && !turn.playback.stopped
       return succeeded
     } catch (error) {
-      await turn.playback.cutoff()
+      // Setup alone owns no device audio. Don't replace a pending filler cutoff.
+      if (pipeline || turn.playback.stopped) await turn.playback.cutoff()
       throw error
     } finally {
-      this.host.emitSpeakDone({
-        id,
-        ok: succeeded,
-        cancelled: turn.abort.signal.aborted,
-        firstAudioMs: null,
-      })
-      this.current = null
-      this.host.settled()
-      if (this.running === localRun) this.running = null
-      settleLocalRun()
+      try {
+        this.host.emitSpeakDone({
+          id,
+          ok: succeeded,
+          cancelled: turn.abort.signal.aborted,
+          firstAudioMs: null,
+        })
+      } finally {
+        this.current = null
+        settleLocalRun()
+        this.host.settled()
+      }
     }
   }
 }

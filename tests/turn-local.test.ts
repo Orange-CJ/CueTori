@@ -145,6 +145,32 @@ for (const source of ['live', 'preview'] as const) {
   }
 }
 
+for (const demo of [false, true]) for (const phase of ['control', 'speak_done'] as const) {
+  test(`${demo ? 'demo' : 'preview'} releases its waiter and queued SC when ${phase} throws`, async t => {
+    const turn = await setupTurn(t, (req, res) => {
+      req.resume()
+      writeDelta(res, firstSentence)
+      finishStream(res)
+    })
+    const { coordinator, window } = turn
+    let released = false
+    turn.notices.once(phase, () => {
+      void coordinator.waitForActiveTurn().then(() => { released = true })
+      window.accept(makeEvent({ tags: ['sc'] }))
+      window.flush()
+      throw new Error('local notification failed')
+    })
+    await assert.rejects(coordinator.playLocal('local', firstSentence, 'bench', 'neutral', demo), /local notification failed/)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.ok(released)
+    await coordinator.waitForActiveTurn()
+    assert.equal(coordinator.operatorStatus.busy, false)
+    assert.deepEqual(coordinator.operatorStatus.recentPaid.map(r => r.outcome), ['replied'])
+    assert.equal(turn.deviceCalls.includes('cutoff'), false)
+    assert.deepEqual(turn.events.flatMap(e => e.type === 'speak_done' ? [e.ok] : []), [phase === 'speak_done', true])
+  })
+}
+
 for (const phase of ['kernel-abort', 'after-close-and-wait']) {
   test(`local playback rejects demo and PREVIEW during ${phase}`, async t => {
     const shutdown = new AbortController()
