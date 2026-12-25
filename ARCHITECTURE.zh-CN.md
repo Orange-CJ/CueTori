@@ -9,10 +9,11 @@
 | 输入 | [DanmakuInputManager](server/DanmakuInputManager.ts) 管理 Web 与 BliveChat。[DanmakuClient](server/DanmakuClient.ts) 处理事件和录制。[入口参数](server/config-source.mjs)区分真实输入和录制回放。 |
 | 选题 | [Window](server/Window.ts) 聚合消息并选出候选。[ReplyQueue](server/ReplyQueue.ts) 负责优先级、付费顺序、合并、过期和结算。[TurnCoordinator](server/TurnCoordinator.ts) 调度当前轮、抢占、暖场和付费重试。 |
 | 上下文 | [ContextManager](server/ContextManager.ts) 管理历史和撤回。[ViewerProfiles](server/memory/ViewerProfiles.ts) 维护观众画像。[提示词组装](server/memory/prompt.ts) 组合设定、记忆和事件。 |
-| 生成 | [LiveReply](server/turn/LiveReply.ts) 处理流式回复，按播放回执确认写入记忆的正文。默认由 [LLMStreamWorker](server/LLMStreamWorker.ts) 请求回复。启用[实验性 Astra](docs/ASTRA.zh-CN.md) 后，通过 `ReplyProvider` 调用 [Astra](server/Astra.ts)，原模型负责降级。[TurnWatchdog](server/TurnWatchdog.ts) 分别计时建连、首 token、正文停顿与整轮时限。 |
+| 生成 | [LiveReply](server/turn/LiveReply.ts) 协调整轮回复，初始化失败时也会通知调度器释放当前轮。[ReplyModel](server/turn/ReplyModel.ts) 默认通过 [LLMStreamWorker](server/LLMStreamWorker.ts) 请求回复。启用[实验性 Astra](docs/ASTRA.zh-CN.md) 后，通过 `ReplyProvider` 调用 [Astra](server/Astra.ts)，原模型负责降级。[TurnWatchdog](server/TurnWatchdog.ts) 分别计时建连、首 token、正文停顿与整轮时限。 |
 | 流式正文 | [TurnTextStream](server/TurnTextStream.ts) 拆出表情标记，按[内容过滤](server/ContentSafety.ts)放行的前缀同步字幕、表情和[分句](server/SentenceStream.ts)。思考片段只发给操作员。 |
-| 语音 | [LocalSpeech](server/turn/LocalSpeech.ts) 负责试听与演示的播放和打断。[TTSPipeline](server/TTSPipeline.ts) 管理合成和缓冲。[CosyEngine](server/CosyEngine.ts) 连接[原生 Worker](workers/cosy-worker.cpp)。[DeviceSink](server/DeviceSink.ts) 把音频提交给[设备进程](workers/device.py)。 |
+| 语音 | [ReplyOutput](server/turn/ReplyOutput.ts) 同步字幕和分句，正文结束后可在等待模型尾包时完成播放。[LocalSpeech](server/turn/LocalSpeech.ts) 负责试听与演示的播放和打断。[TTSPipeline](server/TTSPipeline.ts) 管理合成和缓冲。[CosyEngine](server/CosyEngine.ts) 连接[原生 Worker](workers/cosy-worker.cpp)。[DeviceSink](server/DeviceSink.ts) 把音频提交给[设备进程](workers/device.py)。 |
 | 回执 | [PlaybackSession](server/PlaybackSession.ts) 跟踪设备提交、起播、结束与打断。要确认一段已播完，需看到后续片段已到起播时刻，或当前播放正常结束。已发字幕与已确认播出分开记录。 |
+| 结算 | 模型和播放都结束后，[ReplySettlement](server/turn/ReplySettlement.ts) 根据播放回执判断回复结果、记忆写入方式和观众冷却。调度器释放当前轮，只有设备尚未接受音频的付费消息才可能重新入队。 |
 | 表现 | [WS 服务](server/StandaloneWSServer.ts) 分发舞台事件与操作员状态。[控制帧解码](server/transport/control.ts) 校验输入，[OperatorCommands](server/OperatorCommands.ts) 处理操作台命令、配置写入与回执。[舞台控制器](web/src/stageController.ts) 同步模型、视口和校准。[舞台入口](web/src/stageEntry.ts)按角色选择 [Canvas 2D](web/src/png/PngStage.ts) 或 [Live2D](web/src/Live2DHost.ts)。两者共用播放时钟、音量曲线和视口坐标。 |
 
 - `blockedWords` 按归一化后的子串匹配。短词可能误拦，例如 `ass` 会命中 `class`，“死”会命中“游戏死机了”。过滤保留句子和分句边界，建议在词表里使用更具体的词组。

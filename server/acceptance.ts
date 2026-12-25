@@ -122,10 +122,11 @@ function makeBaselineSettings(): Settings {
 }
 
 export async function runInspectAcceptance(rootDir = process.cwd()): Promise<AcceptanceReport> {
-  const [serverMain, coordinator, liveReply, live2dHost, webMain, stageEntry, controlCenter, contractsIndex] = await Promise.all([
+  const [serverMain, coordinator, liveReply, replyModel, live2dHost, webMain, stageEntry, controlCenter, contractsIndex] = await Promise.all([
     readFile(join(rootDir, 'server', 'main.ts'), 'utf8'),
     readFile(join(rootDir, 'server', 'TurnCoordinator.ts'), 'utf8'),
     readFile(join(rootDir, 'server', 'turn', 'LiveReply.ts'), 'utf8'),
+    readFile(join(rootDir, 'server', 'turn', 'ReplyModel.ts'), 'utf8'),
     readFile(join(rootDir, 'web', 'src', 'Live2DHost.ts'), 'utf8'),
     readFile(join(rootDir, 'web', 'src', 'main.ts'), 'utf8'),
     readFile(join(rootDir, 'web', 'src', 'stageEntry.ts'), 'utf8'),
@@ -137,7 +138,8 @@ export async function runInspectAcceptance(rootDir = process.cwd()): Promise<Acc
   const panels = ['ViewportPanel', 'ModelPanel', 'RoutingPanel', 'CalibrationPanel', 'ThinkingPanel', 'MemoryPanel']
   const checks = {
     input: serverMain.includes('DanmakuInputManager'),
-    llm: coordinator.includes('new LiveReply') && liveReply.includes('new LLMStreamWorker') && serverMain.includes('makeSummarizer('),
+    llm: coordinator.includes('new LiveReply') && liveReply.includes('new ReplyModel') &&
+      replyModel.includes('new LLMStreamWorker') && serverMain.includes('makeSummarizer('),
     tts: serverMain.includes('new CosyEngine'),
     layers: layers.every(layer => live2dHost.includes(`new ${layer}`)),
     subscribers: webMain.includes('new Bus()') && stageEntry.includes('new Live2DHost'),
@@ -154,7 +156,7 @@ export async function runInspectAcceptance(rootDir = process.cwd()): Promise<Acc
     status: allOk ? 'INCOMPLETE' : 'FAIL',
     observed: {
       input: 'server/main.ts DanmakuInputManager',
-      llm: 'server/turn/LiveReply.ts new LLMStreamWorker + server/main.ts makeSummarizer',
+      llm: 'server/turn/LiveReply.ts new ReplyModel + server/turn/ReplyModel.ts new LLMStreamWorker + server/main.ts makeSummarizer',
       tts: 'server/main.ts new CosyEngine',
       layers: 'web/src/Live2DHost.ts layers (Physiology, Emotion, GazeSpring, Mouth, Beat)',
       subscribers: 'web/src/main.ts bus + web/src/stageEntry.ts Live2DHost',

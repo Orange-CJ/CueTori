@@ -1,12 +1,13 @@
-import type { Mood, OperatorStatus, ServerPayloads, StreamEvent } from '../../contracts/index'
+import type { Mood, OperatorStatus, PaidOutcome, ServerPayloads, Settings, StreamEvent } from '../../contracts/index'
 import type { Config } from '../config'
-import type { ContextManager } from '../ContextManager'
+import type { ContextManager, PromptSources } from '../ContextManager'
 import type { LlmEndpoint, RequestTrace } from '../LLMStreamWorker'
 import type { Metrics } from '../Metrics'
 import type { OperatorDeps } from '../OperatorCommands'
-import type { PlaybackDevice } from '../PlaybackSession'
+import type { PlaybackDevice, PlaybackSession } from '../PlaybackSession'
 import type { PluginHost } from '../PluginHost'
 import type { Prompt, SentenceEngine, StreamEngine, Submit } from '../types'
+import type { Decision } from '../Window'
 
 type TtsWorker = SentenceEngine & { ready: boolean; voice: string }
 
@@ -43,4 +44,37 @@ export interface PlaybackHost {
   emitSpeakDone(result: ServerPayloads['speak_done']): void
   getMood(priority?: number): Mood
   pendingCutoff(): Promise<void> | null
+}
+
+export interface ActiveTurn {
+  decision: Decision
+  abort: AbortController
+  tailAbort?: AbortController
+  started: number
+  playback: PlaybackSession
+  filteredWithoutReply?: boolean
+  revoked?: boolean
+  // Edits affect prompts that could still be resent. Revocations also cover playback and commit.
+  promptSources?: PromptSources
+  promptSealed?: boolean
+  sourceRevoked?: boolean
+  retryUnplayedPaid?: boolean
+}
+
+export interface ReplyHost extends PlaybackHost {
+  requestKey(): string | undefined
+  authFailed(turn: ActiveTurn): Promise<void> | null
+  backoff(until: number): void
+  canRetryPaid(): boolean
+  hasFiller(id: string): boolean
+  settled(turn: ActiveTurn, outcome: PaidOutcome, requeue: boolean): void
+}
+
+export type ReplyDeps = Pick<CoordinatorDeps, 'config' | 'tts' | 'context' | 'plugins' | 'metrics' | 'observe'
+  | 'replyProvider' | 'onProviderUsage' | 'requestBudget'>
+
+export interface ReplyContext {
+  session: string | undefined
+  settings: Settings
+  others: Decision['others'] | undefined
 }
