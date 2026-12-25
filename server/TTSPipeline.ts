@@ -58,7 +58,8 @@ export class TTSPipeline {
   private readonly fatal = new AbortController()
   readonly failure = this.fatal.signal
   readonly playbackSignal: AbortSignal
-  private readonly fail = (error: unknown) => {
+  // A failed input flush must also stop any in-flight synthesis, even before the first PCM.
+  readonly fail = (error: unknown) => {
     if (!this.signal.aborted) this.fatal.abort(error)
   }
 

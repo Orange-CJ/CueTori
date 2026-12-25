@@ -164,243 +164,253 @@ export class LiveReply {
 
   async run(turn: ActiveTurn, window: Pick<Window, 'markReplied' | 'tryFiller'>): Promise<void> {
     const { decision, playback } = turn
-    const traces = this.deps.metrics.traces
-    const { recap } = this.deps.metrics
-    const session = decision.proactive ? recap.idle() : traces.start(decision.selected, decision.id)
-    const observeRequest = traces.requestObserver(decision.selected)
-    const { sentences, modelAbort, text, cancelModel } = this.createTextStream(turn, visible => {
-      this.host.emit({ type: 'control', ...control(), text_chunk: visible })
-    })
-
-    const snapshot: Settings = structuredClone(this.commands.settings)
-    // A queue pause or plugin filter can span a topic change. Still answer the
-    // selected message, but don't seed the new discussion with the old window.
-    const currentWindow = decision.arrived >= this.commands.discussionStartedAt
-    const others = currentWindow ? decision.others : []
-    if (
-      snapshot.longQuestionLow &&
-      snapshot.thinking === 'disabled' &&
-      Array.from(decision.selected.text).length >= 80 &&
-      /为什么|推导|算一下/u.test(decision.selected.text)
-    ) {
-      snapshot.thinking = 'low'
-    }
-
-    this.host.getMood(decision.priority)
-    const control = () => ({
-      id: decision.id,
-      ...this.host.getMood(),
-      emotion_tag: text.emotion,
-      mood_baseline: snapshot.mood_baseline,
-      // Keep reading through reasoning, emotion tags and held text. Face the
-      // audience as soon as the first visible reply reaches the stage.
-      gaze_target: decision.proactive || /\S/u.test(text.caption) ? ('camera' as const) : ('danmaku_box' as const),
-      half_life_ms: initial.halfLifeMs,
-    })
-
-    this.host.emit({ type: 'STATE_THINKING', id: decision.id })
-    this.host.emit({ type: 'control', ...control() })
-
-    // Local previews and demos keep their own playback path without the live word list.
-    this.deps.tts.voice = snapshot.voice
-    const pipeline = new TTSPipeline(
-      this.deps.tts,
-      turn.abort.signal,
-      this.host.emit,
-      this.deps.config,
-      event => this.deps.observe('pipeline', event),
-      undefined,
-      this.safety.active ? { filter: this.safety, onBlock: text.block } : undefined,
-      traces,
-    )
-
-    let thinkingEnded = false
-    let ending: 'done' | 'truncated' | 'interrupted' = 'truncated'
-    let paidOutcome: PaidOutcome = 'failed'
+    let output: ReturnType<LiveReply['createTextStream']> | undefined
+    let activeWatchdog: TurnWatchdog | undefined
+    let settlement: { ok: boolean; cancelled: boolean; captionOnly: boolean; paidOutcome: PaidOutcome } | undefined
     const retryPaid = () => turn.retryUnplayedPaid && this.host.canRetryPaid() &&
-      !turn.revoked && !text.blocked && decision.priority >= 3 && playback.firstAccepted === null
-    let usedFallback = false
-    let retryIfUndelivered = false
-    let usage: TurnMetrics['usage'] = null
-    let audioError: unknown = null
-
-    const endThinking = () => {
-      if (!thinkingEnded) {
-        thinkingEnded = true
-        this.host.emit({ type: 'THINKING_END', id: decision.id })
-      }
-    }
-
-    const failAudio = (error: unknown) => {
-      if (audioError !== null) return
-      traces.note(decision.id, 'audio_error')
-      recap.alert('audioError', session)
-      audioError = error
-      console.error('audio.pipeline', String(error))
-      if (playback.firstPcm !== null || this.host.hasFiller(decision.id)) void turn.playback.cutoff()
-      sentences.cancel()
-    }
-    pipeline.failure.addEventListener('abort', () => failAudio(pipeline.failure.reason), { once: true })
-    const watchdog = new TurnWatchdog({
-      started: turn.started,
-      modelAbort,
-      metrics: this.deps.metrics,
-      backpressureMs: now => sentences.backpressureMs(now),
-      onSlow: decision.proactive ? undefined : () => window.tryFiller(decision.id),
-      onTimeout: (reason, elapsedMs) => {
-        this.llmFailure = 'timeout'
-        recap.alert('timeout', session)
-        traces.note(decision.id, reason === 'first_token' ? 'timeout_token' : reason === 'first_text' ? 'timeout_text' : reason)
-        this.deps.observe('llm', { type: 'watchdog_abort', id: decision.id, reason, elapsedMs })
-      },
-    })
-    const audio = playback.pump(pipeline, sentences, this.host.pendingCutoff, at => {
-      if (watchdog.firstToken !== null) this.deps.metrics.sample('firstTokenToPcm', at - watchdog.firstToken)
-    }).then(submitted => {
-      if (!submitted) failAudio(new Error('device lost during audio submission'))
-    }).catch(failAudio)
-
-    let audioFinished: Promise<boolean> | undefined
-    const finishAudio = async (complete: boolean) => {
-      endThinking()
-      if (!turn.abort.signal.aborted) {
-        await text.finish(complete)
-        // No caption after the final safety check means no fallback was queued for synthesis.
-        turn.filteredWithoutReply = text.blocked && !text.caption
-      }
-      if (playback.stopped || audioError !== null) sentences.cancel()
-      else await sentences.end()
-      await audio
-      const finished = await playback.finish(pipeline)
-      if (!playback.ended && !playback.stopped && playback.firstPcm !== null &&
-          !pipeline.playbackSignal.aborted && audioError === null) recap.alert('audioError', session)
-      return finished
-    }
+      !turn.revoked && !output?.text.blocked && decision.priority >= 3 && playback.firstAccepted === null
 
     try {
-      const key = this.host.requestKey()
-      const { replyProvider } = this.deps
-      if (!key && !replyProvider) return traces.note(decision.id, 'no_key')
-      const plugins = decision.proactive ? null : this.deps.plugins
-      if (plugins) traces.note(decision.id, 'references')
-      const references = plugins ? await plugins.references(decision.selected, modelAbort.signal) : undefined
-      if (modelAbort.signal.aborted) return
-      if (plugins) traces.note(decision.id, 'references_done')
-      const tools = !replyProvider && plugins && llmToolsEnabled(this.llmEndpoint, snapshot.thinking) ? plugins.modelTools() : []
-      const prompt = this.deps.context.assemble(
-        decision.selected,
-        others,
-        snapshot,
-        {
-          proactiveTopic: decision.proactive ? decision.idleTopic ?? decision.selected.text : undefined,
-          references, hasTools: tools.length > 0,
-          trackSources: sources => { turn.promptSources = sources },
-        }
+      const traces = this.deps.metrics.traces
+      const { recap } = this.deps.metrics
+      const session = decision.proactive ? recap.idle() : traces.start(decision.selected, decision.id)
+      const observeRequest = traces.requestObserver(decision.selected)
+      output = this.createTextStream(turn, visible => {
+        this.host.emit({ type: 'control', ...control(), text_chunk: visible })
+      })
+
+      const { sentences, modelAbort, text } = output
+      const snapshot: Settings = structuredClone(this.commands.settings)
+      // A queue pause or plugin filter can span a topic change. Still answer the
+      // selected message, but don't seed the new discussion with the old window.
+      const currentWindow = decision.arrived >= this.commands.discussionStartedAt
+      const others = currentWindow ? decision.others : []
+      if (
+        snapshot.longQuestionLow &&
+        snapshot.thinking === 'disabled' &&
+        Array.from(decision.selected.text).length >= 80 &&
+        /为什么|推导|算一下/u.test(decision.selected.text)
+      ) {
+        snapshot.thinking = 'low'
+      }
+
+      this.host.getMood(decision.priority)
+      const control = () => ({
+        id: decision.id,
+        ...this.host.getMood(),
+        emotion_tag: text.emotion,
+        mood_baseline: snapshot.mood_baseline,
+        // Keep reading through reasoning, emotion tags and held text. Face the
+        // audience as soon as the first visible reply reaches the stage.
+        gaze_target: decision.proactive || /\S/u.test(text.caption) ? ('camera' as const) : ('danmaku_box' as const),
+        half_life_ms: initial.halfLifeMs,
+      })
+
+      this.host.emit({ type: 'STATE_THINKING', id: decision.id })
+      this.host.emit({ type: 'control', ...control() })
+
+      // Local previews and demos keep their own playback path without the live word list.
+      this.deps.tts.voice = snapshot.voice
+      const pipeline = new TTSPipeline(
+        this.deps.tts,
+        turn.abort.signal,
+        this.host.emit,
+        this.deps.config,
+        event => this.deps.observe('pipeline', event),
+        undefined,
+        this.safety.active ? { filter: this.safety, onBlock: text.block } : undefined,
+        traces,
       )
-      let continuing = false
-      const trace = (event: RequestTrace) => {
-        const now = performance.now()
-        watchdog.trace(event, now)
-        if (event.type === 'response_progress') return
-        observeRequest(event)
-        if (event.type === 'tool_tail') {
-          continuing = true
-        } else if (event.type === 'response_headers' && (!tools.length || continuing)) {
-          // Only tool selection can still issue a new request after receiving headers.
-          turn.promptSealed = true
-        } else if (event.type === 'content_finished') {
-          turn.tailAbort = modelAbort
-          turn.promptSealed = true
-          watchdog.stop()
+
+      let thinkingEnded = false
+      let ending: 'done' | 'truncated' | 'interrupted' = 'truncated'
+      let usedFallback = false
+      let retryIfUndelivered = false
+      let usage: TurnMetrics['usage'] = null
+      let audioFailed = false
+
+      const endThinking = () => {
+        if (!thinkingEnded) {
+          thinkingEnded = true
+          this.host.emit({ type: 'THINKING_END', id: decision.id })
         }
-        this.deps.observe('llm', { ...event, id: decision.id, elapsedMs: Math.round(now - turn.started) })
       }
-      const worker = key ? new LLMStreamWorker(key, snapshot, modelAbort.signal, this.llmEndpoint, trace, tools) : null
-      this.requestPhase = 'requesting'
-      // Drain audio while the provider sends usage or an error. Only the terminal
-      // stream result can commit history, award reply credit or publish speak_done.
-      const tail = (reason: string) => {
-        audioFinished = finishAudio(reason === 'stop').catch(error => {
-          failAudio(error)
-          return false
-        })
+
+      const failAudio = (error: unknown) => {
+        if (audioFailed) return
+        audioFailed = true
+        traces.note(decision.id, 'audio_error')
+        recap.alert('audioError', session)
+        console.error('audio.pipeline', String(error))
+        if (playback.firstPcm !== null || this.host.hasFiller(decision.id)) void turn.playback.cutoff()
+        sentences.cancel()
       }
-      const selectedText = replyProvider && !decision.proactive && ['chat', 'sc'].includes(viewerKind(decision.selected))
-        ? decision.selected.text : undefined
-      traces.note(decision.id, replyProvider ? 'astra' : 'http')
-      const stream = replyProvider ? replyProvider.stream(prompt, selectedText, modelAbort.signal, trace, {
-        async *stream(messages, onTail) {
-          traces.note(decision.id, 'fallback')
-          recap.alert('fallback', session)
-          usedFallback = true
-          if (worker) yield* worker.stream(messages, onTail)
-          else if (!replyProvider.ready) retryIfUndelivered = true
-          // A ready provider declined this input. Requeueing would immediately pick the same route.
-          else yield { type: 'error', status: null, code: 'fallback_unavailable', message: 'no HTTP fallback', retriable: false }
+      pipeline.failure.addEventListener('abort', () => failAudio(pipeline.failure.reason), { once: true })
+      const watchdog = new TurnWatchdog({
+        started: turn.started,
+        modelAbort,
+        metrics: this.deps.metrics,
+        backpressureMs: now => sentences.backpressureMs(now),
+        onSlow: decision.proactive ? undefined : () => window.tryFiller(decision.id),
+        onTimeout: (reason, elapsedMs) => {
+          this.llmFailure = 'timeout'
+          recap.alert('timeout', session)
+          traces.note(decision.id, reason === 'first_token' ? 'timeout_token' : reason === 'first_text' ? 'timeout_text' : reason)
+          this.deps.observe('llm', { type: 'watchdog_abort', id: decision.id, reason, elapsedMs })
         },
-      }, tail) : worker!.stream(prompt, tail)
-      for await (const event of stream) {
-        if (modelAbort.signal.aborted) break
-        if (event.type === 'text' || event.type === 'reasoning') {
-          if (watchdog.firstToken === null) {
-            traces.note(decision.id, 'first_token')
-            this.requestPhase = 'receiving'
+      })
+      activeWatchdog = watchdog
+      const audio = playback.pump(pipeline, sentences, this.host.pendingCutoff, at => {
+        if (watchdog.firstToken !== null) this.deps.metrics.sample('firstTokenToPcm', at - watchdog.firstToken)
+      }).then(submitted => {
+        if (!submitted) failAudio(new Error('device lost during audio submission'))
+      }).catch(failAudio)
+
+      let audioFinished: Promise<boolean> | undefined
+      const finishAudio = async (complete: boolean) => {
+        try {
+          endThinking()
+          if (!turn.abort.signal.aborted) {
+            await text.finish(complete)
+            // No caption after the final safety check means no fallback was queued for synthesis.
+            turn.filteredWithoutReply = text.blocked && !text.caption
           }
-          // Visible text belongs to the final answer. No prompt can be resent.
-          if (event.type === 'text' && watchdog.firstText === null) {
-            traces.note(decision.id, 'first_text')
-            turn.promptSealed = true
-          }
-          watchdog.token(event.type)
-          if (event.type === 'reasoning') {
-            this.host.emit({ type: 'control', ...control(), reasoning_chunk: event.delta }, 'operator')
-          } else {
-            endThinking()
-            watchdog.beginAppend()
-            try {
-              await text.append(event.delta)
-            } finally {
-              watchdog.endAppend()
-            }
-          }
-        } else if (event.type === 'done') {
-          this.llmFailure = event.finishReason === 'stop' ? null : 'error'
-          usage = event.usage ?? null
-          this.deps.metrics.faults.delete('llm_http')
-          if (event.finishReason === 'stop') {
-            if (!text.clamped) ending = 'done'
-            this.deps.metrics.faults.delete('llm_cut')
-          } else {
-            this.deps.metrics.faults.add('llm_cut')
-            traces.note(decision.id, 'incomplete')
-            this.deps.metrics.count('llm.incomplete')
-            this.deps.observe('llm', { type: 'incomplete', id: decision.id, finishReason: event.finishReason })
-          }
-        } else {
-          this.deps.metrics.count(`llm.error.${event.code}`)
-          this.llmFailure = event.status === 408 || event.status === 504 ? 'timeout' : 'error'
-          if (this.llmFailure === 'timeout') recap.alert('timeout', session)
-          this.deps.metrics.faults.add(event.code === 'llm_cut' ? 'llm_cut' : 'llm_http')
-          traces.note(decision.id, 'llm_error', { status: event.status ?? undefined })
-          const http = !replyProvider || usedFallback
-          const auth = http && (event.status === 401 || event.status === 403)
-          const limited = http && (event.status === 429 || (event.retriable && event.retryAfterMs !== undefined))
-          // Only a fallback auth error has another route. Never replay a completed stream or spin on a zero delay.
-          retryIfUndelivered = !turn.tailAbort && (auth ? usedFallback : limited && event.retryAfterMs !== 0)
-          if (auth) {
-            const cutoff = this.host.authFailed(turn)
-            if (cutoff) await cutoff
-          } else if (limited) {
-            const delayMs = event.retryAfterMs ?? timing.llmRateLimitBackoffMs
-            this.host.backoff(performance.now() + delayMs)
-            traces.note(decision.id, 'cooldown', { delayMs })
-          }
-          console.error(JSON.stringify({ type: 'llm.error', id: decision.id, code: event.code, status: event.status }))
-          break
+          if (playback.stopped || audioFailed) sentences.cancel()
+          else await sentences.end()
+        } catch (error) {
+          pipeline.fail(error)
+          throw error
         }
+        await audio
+        const finished = await playback.finish(pipeline)
+        if (!playback.ended && !playback.stopped && playback.firstPcm !== null &&
+            !pipeline.playbackSignal.aborted && !audioFailed) recap.alert('audioError', session)
+        return finished
       }
-    } finally {
+
       try {
+        const key = this.host.requestKey()
+        const { replyProvider } = this.deps
+        if (!key && !replyProvider) return traces.note(decision.id, 'no_key')
+        const plugins = decision.proactive ? null : this.deps.plugins
+        if (plugins) traces.note(decision.id, 'references')
+        const references = plugins ? await plugins.references(decision.selected, modelAbort.signal) : undefined
+        if (modelAbort.signal.aborted) return
+        if (plugins) traces.note(decision.id, 'references_done')
+        const tools = !replyProvider && plugins && llmToolsEnabled(this.llmEndpoint, snapshot.thinking) ? plugins.modelTools() : []
+        const prompt = this.deps.context.assemble(
+          decision.selected,
+          others,
+          snapshot,
+          {
+            proactiveTopic: decision.proactive ? decision.idleTopic ?? decision.selected.text : undefined,
+            references, hasTools: tools.length > 0,
+            trackSources: sources => { turn.promptSources = sources },
+          }
+        )
+        let continuing = false
+        const trace = (event: RequestTrace) => {
+          const now = performance.now()
+          watchdog.trace(event, now)
+          if (event.type === 'response_progress') return
+          observeRequest(event)
+          if (event.type === 'tool_tail') {
+            continuing = true
+          } else if (event.type === 'response_headers' && (!tools.length || continuing)) {
+            // Only tool selection can still issue a new request after receiving headers.
+            turn.promptSealed = true
+          } else if (event.type === 'content_finished') {
+            turn.tailAbort = modelAbort
+            turn.promptSealed = true
+            watchdog.stop()
+          }
+          this.deps.observe('llm', { ...event, id: decision.id, elapsedMs: Math.round(now - turn.started) })
+        }
+        const worker = key ? new LLMStreamWorker(key, snapshot, modelAbort.signal, this.llmEndpoint, trace, tools) : null
+        this.requestPhase = 'requesting'
+        // Drain audio while the provider sends usage or an error. Only the terminal
+        // stream result can commit history, award reply credit or publish speak_done.
+        const tail = (reason: string) => {
+          audioFinished ??= finishAudio(reason === 'stop').catch(error => {
+            failAudio(error)
+            return false
+          })
+        }
+        const selectedText = replyProvider && !decision.proactive && ['chat', 'sc'].includes(viewerKind(decision.selected))
+          ? decision.selected.text : undefined
+        traces.note(decision.id, replyProvider ? 'astra' : 'http')
+        const stream = replyProvider ? replyProvider.stream(prompt, selectedText, modelAbort.signal, trace, {
+          async *stream(messages, onTail) {
+            traces.note(decision.id, 'fallback')
+            recap.alert('fallback', session)
+            usedFallback = true
+            if (worker) yield* worker.stream(messages, onTail)
+            else if (!replyProvider.ready) retryIfUndelivered = true
+            // A ready provider declined this input. Requeueing would immediately pick the same route.
+            else yield { type: 'error', status: null, code: 'fallback_unavailable', message: 'no HTTP fallback', retriable: false }
+          },
+        }, tail) : worker!.stream(prompt, tail)
+        for await (const event of stream) {
+          if (modelAbort.signal.aborted) break
+          if (event.type === 'text' || event.type === 'reasoning') {
+            if (watchdog.firstToken === null) {
+              traces.note(decision.id, 'first_token')
+              this.requestPhase = 'receiving'
+            }
+            // Visible text belongs to the final answer. No prompt can be resent.
+            if (event.type === 'text' && watchdog.firstText === null) {
+              traces.note(decision.id, 'first_text')
+              turn.promptSealed = true
+            }
+            watchdog.token(event.type)
+            if (event.type === 'reasoning') {
+              this.host.emit({ type: 'control', ...control(), reasoning_chunk: event.delta }, 'operator')
+            } else {
+              endThinking()
+              watchdog.beginAppend()
+              try {
+                await text.append(event.delta)
+              } finally {
+                watchdog.endAppend()
+              }
+            }
+          } else if (event.type === 'done') {
+            this.llmFailure = event.finishReason === 'stop' ? null : 'error'
+            usage = event.usage ?? null
+            this.deps.metrics.faults.delete('llm_http')
+            if (event.finishReason === 'stop') {
+              if (!text.clamped) ending = 'done'
+              this.deps.metrics.faults.delete('llm_cut')
+            } else {
+              this.deps.metrics.faults.add('llm_cut')
+              traces.note(decision.id, 'incomplete')
+              this.deps.metrics.count('llm.incomplete')
+              this.deps.observe('llm', { type: 'incomplete', id: decision.id, finishReason: event.finishReason })
+            }
+          } else {
+            this.deps.metrics.count(`llm.error.${event.code}`)
+            this.llmFailure = event.status === 408 || event.status === 504 ? 'timeout' : 'error'
+            if (this.llmFailure === 'timeout') recap.alert('timeout', session)
+            this.deps.metrics.faults.add(event.code === 'llm_cut' ? 'llm_cut' : 'llm_http')
+            traces.note(decision.id, 'llm_error', { status: event.status ?? undefined })
+            const http = !replyProvider || usedFallback
+            const auth = http && (event.status === 401 || event.status === 403)
+            const limited = http && (event.status === 429 || (event.retriable && event.retryAfterMs !== undefined))
+            // Only a fallback auth error has another route. Never replay a completed stream or spin on a zero delay.
+            retryIfUndelivered = !turn.tailAbort && (auth ? usedFallback : limited && event.retryAfterMs !== 0)
+            if (auth) {
+              const cutoff = this.host.authFailed(turn)
+              if (cutoff) await cutoff
+            } else if (limited) {
+              const delayMs = event.retryAfterMs ?? timing.llmRateLimitBackoffMs
+              this.host.backoff(performance.now() + delayMs)
+              traces.note(decision.id, 'cooldown', { delayMs })
+            }
+            console.error(JSON.stringify({ type: 'llm.error', id: decision.id, code: event.code, status: event.status }))
+            break
+          }
+        }
+      } finally {
         this.requestPhase = 'idle'
         turn.promptSealed = true
         watchdog.stop()
@@ -416,10 +426,7 @@ export class LiveReply {
           ending = 'done'
         }
         const completed = ending === 'done' || text.clamped
-        const ok = completed && !playback.stopped && !text.midTurnBlocked && audioError === null && deviceEndedOk
-        // A backup failure has no Astra conversation to discard. Invalidating it
-        // would also retire an unrelated warmup before it can take the queue.
-        if (!usedFallback && (!ok || text.blocked || turn.revoked || text.clamped)) this.deps.replyProvider?.invalidate()
+        const ok = completed && !playback.stopped && !text.midTurnBlocked && !audioFailed && deviceEndedOk
         if (!ok && ending === 'done') ending = 'truncated'
         // finishAudio may have published a final caption held by the safety filter.
         const hasCaption = !!text.caption.trim()
@@ -428,7 +435,12 @@ export class LiveReply {
         const said = playback.confirmedText(pipeline)
         const captionOnly = !ok && !turn.abort.signal.aborted && playback.firstAccepted === null &&
           !text.blocked && hasCaption
-        paidOutcome = text.blocked ? 'filtered' : ok ? 'replied' : ending === 'interrupted' ? 'interrupted' : 'failed'
+        const cancelled = ending === 'interrupted'
+        const paidOutcome = text.blocked ? 'filtered' : ok ? 'replied' : cancelled ? 'interrupted' : 'failed'
+        settlement = { ok, cancelled, captionOnly, paidOutcome }
+        // A backup failure has no Astra conversation to discard. Invalidating it
+        // would also retire an unrelated warmup before it can take the queue.
+        if (!usedFallback && (!ok || text.blocked || turn.revoked || text.clamped)) this.deps.replyProvider?.invalidate()
         let delivery: MemoryChatPair['delivery']
         if (!text.blocked && !turn.revoked && !turn.sourceRevoked && !requeuePaid && hasCaption) {
           delivery = said ? (playback.ended && !pipeline.hasSentenceFailure ? 'spoken' : 'partial')
@@ -465,25 +477,31 @@ export class LiveReply {
           }
         }
         this.recordTimings(turn, watchdog, pipeline, ok ? 'ok' : ending === 'interrupted' ? 'interrupted' : 'incomplete', usage, session, delivery)
+      }
+    } finally {
+      // Setup can fail before the provider or audio pump starts. Always release the admitted turn.
+      try {
+        if (!settlement) {
+          activeWatchdog?.stop()
+          output?.cancelModel()
+          // Let startRun register this turn before settling the next. A preemption may start a cutoff meanwhile.
+          await Promise.resolve()
+          if (playback.stopped || playback.firstPcm !== null || this.host.hasFiller(decision.id)) {
+            await playback.cutoff().catch(error => console.error('turn.cutoff', decision.id, String(error)))
+          }
+        }
+        // Telemetry errors cannot undo an acknowledged delivery.
         this.host.emitSpeakDone({
           id: decision.id,
-          ok,
-          cancelled: ending === 'interrupted',
-          ...(captionOnly ? { captionOnly: true } : {}),
+          ok: settlement?.ok ?? false,
+          cancelled: settlement?.cancelled ?? (turn.abort.signal.aborted && !output?.text.midTurnBlocked),
+          ...(settlement?.captionOnly ? { captionOnly: true } : {}),
           firstAudioMs: playback.firstAccepted === null ? null : playback.firstAccepted - turn.started,
         })
-      } catch (error) {
-        await turn.playback.cutoff()
-        this.host.emitSpeakDone({
-          id: decision.id,
-          ok: false,
-          cancelled: turn.abort.signal.aborted && !text.midTurnBlocked,
-          firstAudioMs: playback.firstAccepted === null ? null : playback.firstAccepted - turn.started,
-        })
-        throw error
       } finally {
-        turn.abort.signal.removeEventListener('abort', cancelModel)
-        this.host.settled(turn, paidOutcome, Boolean(retryPaid()))
+        if (output) turn.abort.signal.removeEventListener('abort', output.cancelModel)
+        // An operator clear or revocation during publication can still cancel a pending retry.
+        this.host.settled(turn, settlement?.paidOutcome ?? 'failed', Boolean(retryPaid()))
       }
     }
   }

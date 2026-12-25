@@ -505,10 +505,15 @@ export class TurnCoordinator {
 
   private startRun(decision: Decision): void {
     const run = this.run(decision).catch(error => {
-      this.deps.metrics.traces.finish(decision.selected, 'failed')
+      // The queue owns the terminal trace. A failed attempt may already be queued for retry.
       this.deps.metrics.count('turn.error')
       console.error(JSON.stringify({ type: 'turn.error', id: decision.id, message: String(error) }))
-      this.deps.observe('turn', { type: 'error', id: decision.id, message: String(error) })
+      try {
+        this.deps.observe('turn', { type: 'error', id: decision.id, message: String(error) })
+      } catch (reportError) {
+        // The observer itself may have failed during setup. Keep the tracked run awaitable.
+        console.error('turn.observe', decision.id, String(reportError))
+      }
     }).finally(() => {
       // run() can start the next turn before this promise settles.
       if (this.activeRun === run) this.activeRun = null

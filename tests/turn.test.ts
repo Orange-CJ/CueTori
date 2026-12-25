@@ -9,6 +9,76 @@ import { baseSettings, makeDummyConfig, makeEvent } from './fixtures'
 import { writeDelta, finishStream } from './fixtures/sse'
 import { firstSentence, secondSentence, longSentence, samples, deferred, setupTurn } from './fixtures/turn'
 
+for (const preempt of [false, true]) test('failed initial control releases the paid turn, preempt=' + preempt, async t => {
+  const ack = deferred()
+  let fail = true
+  const turn = await setupTurn(t, (req, res) => {
+    req.resume()
+    writeDelta(res, firstSentence)
+    finishStream(res)
+  }, {
+    cutoffAcknowledged: ack.promise,
+    observe(source, event) {
+      if (fail && source === 'hub' && event.type === 'control') {
+        fail = false
+        throw new Error('synthetic initial control failure')
+      }
+    },
+  })
+  const { window, coordinator, metrics } = turn
+  window.accept(makeEvent({ tags: ['gift'] }))
+  window.flush()
+  if (preempt) {
+    window.accept(makeEvent({ uid: '2002', tags: ['sc'] }))
+    window.flush()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.deepEqual(turn.deviceCalls, ['cutoff'])
+  }
+  ack.resolve()
+  await coordinator.waitForActiveTurn()
+  if (preempt) {
+    await coordinator.waitForActiveTurn() // SC
+    await coordinator.waitForActiveTurn() // retried gift
+  }
+  const { busy, recentPaid } = coordinator.operatorStatus
+  assert.equal(busy, false)
+  assert.equal(metrics.counters.get('turn.error'), 1)
+  assert.deepEqual(recentPaid.map(row => [row.kind, row.outcome, metrics.traces.read(row.id)?.outcome]),
+    preempt ? [['gift', 'replied', 'replied'], ['sc', 'replied', 'replied']] : [['gift', 'failed', 'failed']])
+  assert.deepEqual(turn.events.flatMap(e => e.type === 'speak_done' ? [e.ok] : []), preempt ? [false, true, true] : [false])
+  if (!preempt) assert.equal((await turn.start(makeEvent({ uid: '2002' }))).ok, true)
+})
+
+test('a failed final caption cancels synthesis before late PCM can reach the device', async t => {
+  const started = deferred()
+  const release = deferred()
+  let signal!: AbortSignal
+  let captions = 0
+  const turn = await setupTurn(t, async (req, res) => {
+    req.resume()
+    writeDelta(res, firstSentence + secondSentence + '留在安全过滤器里的尾段')
+    await started.promise
+    finishStream(res)
+  }, {
+    blockedWords: ['不会匹配'],
+    observe(source, event) {
+      if (source === 'hub' && event.type === 'control' && event.text_chunk && ++captions === 2)
+        throw new Error('synthetic final caption failure')
+    },
+    async *synthesize(_, abort) {
+      signal = abort
+      started.resolve()
+      await release.promise
+      yield { samples, sampleRate: audioFormat.sampleRate }
+    },
+  })
+  const done = await turn.start().finally(release.resolve)
+  assert.equal(done.ok, false)
+  assert.equal(signal.aborted, true)
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.deepEqual(turn.deviceCalls, ['speak_done'])
+})
+
 test('operator latency distinguishes reasoning, first PCM, acceptance and the first scheduled playout', async t => {
   const turn = await setupTurn(t, (_, response) => {
     response.write('data: {"choices":[{"delta":{"reasoning_content":"thinking"}}]}\n\n')
