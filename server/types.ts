@@ -61,6 +61,9 @@ export class Channel<T> implements AsyncIterable<T> {
   get maxCapacity(): number {
     return this.capacity
   }
+  get hasWaitingWriter(): boolean {
+    return this.writers.length > 0
+  }
   async push(value: T): Promise<void> {
     while (!this.closed && this.values.length >= this.capacity)
       await new Promise<void>(r => this.writers.push(r))

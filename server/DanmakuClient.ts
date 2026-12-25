@@ -323,6 +323,7 @@ export class DanmakuClient {
     let failures = 0
     while (!signal.aborted) {
       const queue = new Channel<WorldEvent>(64)
+      let exited = false
       this.metrics.faults.add('bili_down')
       const worker = new WorkerProcess(
         this.config.python,
@@ -336,7 +337,7 @@ export class DanmakuClient {
           if (signal.aborted && e.type !== 'raw') return
           if (e.type === 'heartbeatReply') {
             failures = 0
-            this.metrics.faults.delete('bili_down')
+            if (!exited) this.metrics.faults.delete('bili_down')
             this.metrics.count('bili.heartbeatReply')
           } else if (e.type === 'authenticated') this.metrics.count('bili.authenticated')
           else if (e.type === 'disconnected') this.metrics.faults.add('bili_down')
@@ -361,18 +362,23 @@ export class DanmakuClient {
           }
         },
         reason => {
+          exited = true
           if (!signal.aborted) {
             this.metrics.faults.add('bili_down')
             console.error('bili.exit', reason)
           }
-          queue.close()
+          void worker.close()
         },
-        { BILI_COOKIE: process.env.BILI_COOKIE ?? '' }
+        { BILI_COOKIE: process.env.BILI_COOKIE ?? '' },
+        { stdoutBackpressured: () => queue.hasWaitingWriter }
       )
       worker.start()
+      // Exit can precede the last stdout frames. Surface any drain error in finally below.
+      const closeQueue = () => queue.close()
+      void worker.stdoutDrained.then(closeQueue, closeQueue)
       const stop = () => {
-        void worker.close()
         queue.close()
+        void worker.close()
       }
       signal.addEventListener('abort', stop, { once: true })
       try {

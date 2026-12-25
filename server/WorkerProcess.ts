@@ -27,6 +27,7 @@ export class WorkerProcess {
       isolatedEnv?: boolean
       pluginJobPython?: string
       maxFrameBytes?: number
+      stdoutBackpressured?: () => boolean
       writeTimeoutMs?: number
       stderr?: Writable
       stderrMaxBytesPerSec?: number
@@ -233,7 +234,10 @@ export class WorkerProcess {
           }
         }
       }
-      if (await Promise.race([completed, delay(shutdownMs.workerDrain, false, { ref: false })])) return
+      // A full input channel can pause stdout even after exit. Its owner unblocks writes on abort.
+      do {
+        if (await Promise.race([completed, delay(shutdownMs.workerDrain, false, { ref: false })])) return
+      } while (this.options.stdoutBackpressured?.())
       child.stdin.destroy()
       child.stdout.destroy()
       child.stderr.destroy()

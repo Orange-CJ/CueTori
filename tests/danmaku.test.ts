@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -10,6 +11,7 @@ import { ReplyQueue } from '../server/ReplyQueue'
 import { TurnCoordinator } from '../server/TurnCoordinator'
 import { PlaybackSession } from '../server/PlaybackSession'
 import { Metrics } from '../server/Metrics'
+import { WorkerProcess } from '../server/WorkerProcess'
 import { ContextManager } from '../server/ContextManager'
 import { DanmakuClient, normalizeRevocations, normalizeWorld, Recorder, ReplayInput } from '../server/DanmakuClient'
 import { baseSettings, makeDummyConfig, makeEvent } from './fixtures'
@@ -560,6 +562,33 @@ for (const source of ['bilibili', 'blivechat-open']) {
     ])
   })
 }
+
+test('Web worker exit drains queued SCs in order and a trailing heartbeat cannot restore online status', async t => {
+  const starts = t.mock.method(WorkerProcess.prototype, 'start')
+  const metrics = new Metrics()
+  const script = `
+    for (let id = 1; id <= 68; id++) {
+      if (id === 68) console.log(JSON.stringify({ type: 'heartbeatReply' }))
+      console.log(JSON.stringify({ type: 'raw', ts: id,
+        raw: { cmd: 'SUPER_CHAT_MESSAGE', data: { id, uname: 'viewer', message: 'hello' } } }))
+    }
+  `
+  const client = new DanmakuClient(makeDummyConfig(), metrics, null, ['-e', script], 10)
+  const ids: string[] = []
+  for await (const event of client.events(AbortSignal.timeout(5000))) {
+    if (!ids.length) {
+      // Suspend consumption until exit. The 64-slot channel cannot admit all the frames yet.
+      const { child } = starts.mock.calls[0]!.this as WorkerProcess
+      if (child.exitCode === null) await once(child, 'exit')
+    }
+    ids.push(event.id)
+    if (ids.length === 68) break
+  }
+  assert.equal(starts.mock.callCount(), 1)
+  assert.deepEqual(ids, Array.from({ length: 68 }, (_, i) => 'bilibili:12345:sc:' + (i + 1)))
+  assert.equal(metrics.counters.get('bili.heartbeatReply'), 1)
+  assert.ok(metrics.faults.has('bili_down'))
+})
 
 test('Web input drains SC deletions emitted on stdin EOF before returning', async () => {
   const revoked: string[] = []
