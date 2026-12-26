@@ -88,6 +88,23 @@ test('model change holds the queue through cutoff, keeps paid work and restores 
   assert.equal(c.operatorStatus.paused, true)
 })
 
+test('model change waits for filler cutoff even when an outstanding run fails first', async t => {
+  const gate = deferred()
+  const device = { ready: true, pid: 42, filler: () => true, async submit() {}, async end() {}, cutoff: () => gate.promise }
+  const { coordinator: c } = await setupTurn(t, () => assert.fail(), { device })
+  t.after(() => gate.resolve())
+  assert.ok(c.canTriggerFiller('intro'))
+  Object.assign(c, { activeRun: Promise.reject(Error('run failed')) })
+  let settled = false
+  const stopped = assert.rejects(c.holdForModelChange(), /run failed/).then(() => { settled = true })
+  await new Promise(done => setImmediate(done))
+  assert.equal(settled, false)
+  gate.resolve()
+  await stopped
+  c.resumeAfterModelChange()
+  assert.equal(c.operatorStatus.paused, false)
+})
+
 test('model change does not certify a cutoff completed by device replacement', async t => {
   const device = { ready: true, pid: 1, filler: () => true, async submit() {}, async end() {}, async cutoff() { this.pid++ } }
   const { coordinator: c } = await setupTurn(t, () => assert.fail(), { device })

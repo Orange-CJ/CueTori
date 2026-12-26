@@ -323,7 +323,10 @@ export class TurnCoordinator {
     this.pausedBeforeModelChange = this.queue.paused
     this.queue.setPaused(true)
     this.clearIdleTimer()
-    await Promise.all([this.activeRun, this.local.activeRun, this.operatorInterrupt(false)])
+    // A failed run must not release the hold while another cutoff is still pending.
+    const results = await Promise.allSettled([this.activeRun, this.local.activeRun, this.operatorInterrupt(false)])
+    const failure = results.find(result => result.status === 'rejected')
+    if (failure) throw failure.reason
     // A lost device also resolves pending cutoff promises. Only the original worker can confirm this cut.
     if (cutting && (!pid || !device.ready || device.pid !== pid)) throw Error('Audio device changed during cutoff')
   }

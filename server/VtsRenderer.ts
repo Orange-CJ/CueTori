@@ -90,18 +90,25 @@ export class VtsRenderer {
     if (action === 'prepare') {
       if (this.status.state !== 'ready') return 'busy'
       this.change = 'preparing'
+      const hold = speech.holdForModelChange().then(() => true, () => {
+        console.warn('vts.cutoff_failed')
+        return false
+      })
       let timer: NodeJS.Timeout | undefined
-      try {
-        await Promise.race([speech.holdForModelChange(), new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(Error('Speech cutoff timeout')), 4000)
-        })])
-      } catch {
-        if (this.child !== child) return 'lost'
-        this.change = undefined
-        speech.resumeAfterModelChange()
-        return 'audio'
-      } finally { clearTimeout(timer) }
+      const stopped = await Promise.race([hold, new Promise<false>(resolve => {
+        timer = setTimeout(() => resolve(false), 4000)
+      })])
+      clearTimeout(timer)
       if (this.child !== child) return 'lost'
+      if (!stopped) {
+        // Bound the desktop reply, not the cutoff. A late completion can only undo this hold.
+        void hold.then(() => {
+          if (this.child !== child || this.change !== 'preparing') return
+          this.change = undefined
+          speech.resumeAfterModelChange()
+        }).catch(() => console.error('vts.speech_resume_failed'))
+        return 'audio'
+      }
     } else {
       if (this.change !== 'prepared' && this.change !== 'unconfirmed') return 'busy'
       this.change = 'resuming'

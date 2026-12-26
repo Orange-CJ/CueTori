@@ -21,6 +21,7 @@ import { inspectVts } from '../tools/vts-bridge/inspect'
 import { checkVtsProfile, DEFAULT_MAPPING, parseMapping, readProfile } from '../tools/vts-bridge/profile.mjs'
 import { baseSettings, waitForWorker } from './fixtures'
 import { fixtureDir } from './fixtures/workspace'
+import { deferred } from './fixtures/turn'
 
 const mood = { valence: 0.5, arousal: 0.4 }
 const control = { type: 'control', id: 'turn', ...mood, mood_baseline: mood, emotion_tag: 'happy',
@@ -144,6 +145,37 @@ test('bridge shutdown keeps the previous exit until a replacement confirms ready
       t.mock.timers.tick(10_000)
       assert.equal(children.length, phase === 'backoff' ? count : count + 1)
     }
+  }
+})
+
+test('model change timeout keeps admission closed until cutoff settles and never parks late', async t => {
+  const { dir } = await fixture(t)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const outcome of ['success', 'failure', 'shutdown']) {
+    const renderer = await VtsRenderer.load(dir, 1)
+    const send = t.mock.fn()
+    Object.assign(renderer, { child: { connected: true, send }, workerStatus: { state: 'ready' } })
+    const gate = deferred()
+    const speech = {
+      holdForModelChange: t.mock.fn(async () => {
+        await gate.promise
+        if (outcome !== 'success') throw Error('late device change')
+      }),
+      resumeAfterModelChange: t.mock.fn(),
+    }
+    const result = renderer.changeModel('prepare', speech)
+    t.mock.timers.tick(4000)
+    assert.equal(await result, 'audio')
+    assert.equal(speech.resumeAfterModelChange.mock.callCount(), 0)
+    assert.equal(await renderer.changeModel('prepare', speech), 'busy')
+    assert.equal(speech.holdForModelChange.mock.callCount(), 1)
+    if (outcome === 'shutdown') await renderer.close()
+    gate.resolve()
+    await new Promise(done => setImmediate(done))
+    assert.equal(send.mock.callCount(), 0)
+    assert.equal(speech.resumeAfterModelChange.mock.callCount(), outcome === 'shutdown' ? 0 : 1)
+    if (outcome !== 'shutdown') assert.equal(renderer.status.state, 'ready')
+    await renderer.close()
   }
 })
 

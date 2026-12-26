@@ -23,7 +23,7 @@ export function changeVtsModel(kernel, action, signal) {
       kernel.off('exit', lost)
       kernel.off('disconnect', lost)
       if (result === (action === 'resume' ? 'ready' : 'prepared')) return resolve({ ok: true })
-      const message = result === 'audio' ? '当前播报未能及时停止，未开始换模。请稍后重试。'
+      const message = result === 'audio' ? '未确认播报已停止，未开始换模。打断结束后会恢复原队列状态，请稍后重试。'
         : action === 'check' ? '换模准备尚未确认。请取消配置，检查桥接连接并完成「准备换模」后再应用档案。'
         : result === 'busy' ? '桥接状态已变化，请等连接就绪后重试。'
         : result === 'lost' ? '未收到桥接确认，请勿换模。请检查连接，必要时重新启动桌面。'
