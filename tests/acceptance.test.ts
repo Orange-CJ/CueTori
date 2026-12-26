@@ -208,6 +208,12 @@ test('acceptance excludes alternate loopback spellings from remote evidence', ()
 const candidateFiles = [
   'package.json', 'tsconfig.json', 'workers/device.py', 'workers/bili.py', 'workers/blivechat.py', 'workers/plugin-job.py',
   'tools/accept.mjs', 'tools/run-acceptance.ts', 'tools/speak.ts',
+  'tools/vts-bridge/main.ts', 'tools/vts-bridge/api.ts', 'tools/vts-bridge/driver.ts', 'tools/vts-bridge/profile.mjs',
+  'tools/vts-bridge/inspect.ts', 'tools/vts-bridge/portable.mjs', 'tools/vts-bridge/vts.example.json',
+  'tools/vts-bridge/spout.json', 'tools/vts-bridge/check-spout.ts',
+  'web/src/bus.ts', 'web/src/calibration.ts', 'web/src/FrameState.ts', 'web/src/EnvelopePlayer.ts',
+  'web/src/layers/Beat.ts', 'web/src/layers/Emotion.ts', 'web/src/layers/GazeSpring.ts',
+  'web/src/layers/Mouth.ts', 'web/src/layers/Physiology.ts',
   'plugins/meme-wiki/plugin.json', 'plugins/meme-wiki/index.mjs', 'plugins/meme-wiki/lookup.mjs', 'plugins/meme-wiki/entries.json',
   'plugins/voice-input/plugin.json', 'plugins/voice-input/index.py', 'plugins/voice-input/sensevoice.py', 'plugins/voice-input/requirements.txt',
   'plugins/vision-input/plugin.json', 'plugins/vision-input/index.py', 'plugins/vision-input/model.py', 'plugins/vision-input/windows.py',
@@ -305,7 +311,8 @@ test('candidate staging preserves nested source paths and rejects directory link
   for (const script of ['server/runtimeFiles.mjs', 'tools/stage-sources.mjs'])
     await copyFile(script, join(root, script))
   const files = ['server/turn/stream/index.ts', 'contracts/wire/index.ts', 'desktop/shell/index.mjs', ...candidateFiles]
-  const ignored = ['server/turn/private.json', 'plugins/voice-input/model.onnx', 'plugins/meme-wiki/personal.json', '.env', 'config.local.json']
+  const ignored = ['server/turn/private.json', 'plugins/voice-input/model.onnx', 'plugins/meme-wiki/personal.json', '.env', 'config.local.json',
+    'tools/vts-bridge/vts.json', 'tools/vts-bridge/vts-token', 'tools/vts-bridge/vts-token.bak', 'runtime/desktop-token']
   for (const file of [...files, ...ignored]) {
     await mkdir(dirname(join(root, file)), { recursive: true })
     await writeFile(join(root, file), file)
@@ -313,7 +320,10 @@ test('candidate staging preserves nested source paths and rejects directory link
   const options = { cwd: root, stdio: 'pipe', windowsHide: true, timeout: 10_000 } as const
   const stage = (target: string) => execFileSync(process.execPath, ['tools/stage-sources.mjs', target], options)
   assert.throws(() => stage('server/turn'), /候选目录/)
+  await mkdir(join(root, 'out/web/dist'), { recursive: true })
+  await writeFile(join(root, 'out/web/dist/index.html'), 'built')
   stage('out')
+  assert.equal(await readFile(join(root, 'out/web/dist/index.html'), 'utf8'), 'built')
   for (const file of files) assert.equal(await readFile(join(root, 'out', file), 'utf8'), file)
   for (const file of ignored) await assert.rejects(readFile(join(root, 'out', file)), { code: 'ENOENT' })
   await t.test('junction is never followed', async t => {

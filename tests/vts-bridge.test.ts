@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { EventEmitter, once } from 'node:events'
-import { rm, writeFile } from 'node:fs/promises'
+import { cp, rm, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { createServer } from 'node:net'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { WebSocketServer } from 'ws'
 import { Metrics } from '../server/Metrics'
@@ -63,6 +64,27 @@ async function fixture(t: TestContext) {
   await writeFile(join(dir, 'vts-token'), 'offline-fixture')
   return { dir, api, profile }
 }
+
+test('staged bridge imports its entire motion stack and exits on early IPC loss', async t => {
+  const { dir, api } = await fixture(t)
+  const stage = await fixtureDir(t, 'vtuber-bridge-stage-')
+  execFileSync(process.execPath, ['tools/stage-sources.mjs', stage], { windowsHide: true, timeout: 10_000 })
+  const ws = dirname(createRequire(import.meta.url).resolve('ws/package.json'))
+  await cp(ws, join(stage, 'node_modules/ws'), { recursive: true })
+  const connected = t.mock.fn()
+  api.on('connection', connected)
+  const child = spawn(process.execPath, [
+    '--import', 'tsx', join(stage, 'tools/vts-bridge/main.ts'), '--managed', '--runtime-dir', dir, '--stage-port', '1',
+  ], { windowsHide: true, stdio: ['ignore', 'ignore', 'inherit', 'ipc'] })
+  const exit = once(child, 'exit')
+  try {
+    child.disconnect()
+    assert.deepEqual(await waitForWorker(exit, 5000), [0, null])
+    assert.equal(connected.mock.callCount(), 0)
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+  }
+})
 
 test('shutdown interrupts a pending VTS handshake', async t => {
   const server = createServer()

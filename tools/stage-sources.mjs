@@ -1,5 +1,5 @@
 // @ts-check
-import { constants, copyFile, mkdir, realpath } from 'node:fs/promises'
+import { constants, copyFile, lstat, mkdir, realpath } from 'node:fs/promises'
 import { dirname, join, relative, sep } from 'node:path'
 import { checkedFile, runtimeSources, sourceDirectories, supportFiles } from '../server/runtimeFiles.mjs'
 
@@ -11,7 +11,14 @@ const parent = relative(root, target).split(sep, 1)[0]
 const folders = new Set([...sourceDirectories, ...supportFiles.filter(key => key.includes('/')).map(key => key.split('/')[0])])
 if (folders.has(parent.toLowerCase())) throw new Error('候选目录不能放在源码目录内')
 // Never merge with a stale source tree or follow a junction at the destination.
-for (const folder of folders) await mkdir(join(target, folder))
+for (const folder of folders) {
+  const dir = join(target, folder)
+  // build-candidate builds web/dist first. Only web/src must be fresh in that tree.
+  await mkdir(dir).catch(async error => {
+    if (folder !== 'web' || error.code !== 'EEXIST' || !(await lstat(dir)).isDirectory()) throw error
+  })
+  if (folder === 'web') await mkdir(join(dir, 'src'))
+}
 async function* candidateFiles() {
   yield* runtimeSources(root)
   for (const key of supportFiles) yield { key, file: await checkedFile(root, key) }

@@ -85,6 +85,18 @@
 
 在「皮套 → 舞台角色」输入 `/models/star/star.pngtuber.json` 并点「加载模型」。可再加 `happy`、`sad`、`angry`、`surprised`、`pout` 表情，以及 `blink`、`talkBlink` 闭眼图。单张 PNG 最多 16 MiB、每边最多 4096 像素，全套最多 33,554,432 像素。PNG 无需使用下方的 Live2D 导入命令。
 
+## 可选的 VTube Studio 舞台
+
+含 `VTS.cmd` 的便携版可直接配对和探测，无需另装 Node.js 或 npm。在解压目录打开 PowerShell。以下以专用 VTS 端口 8002 为例，请先核对目标实例的插件 API 端口，第一次配对时在该窗口点允许。
+
+```powershell
+$VtsPort = 8002
+.\VTS.cmd pair --vts-port $VtsPort
+.\VTS.cmd inspect --vts-port $VtsPort
+```
+
+将探测结果中的 `suggestedProfile` 对象存为 `data/runtime/vts.json`，保留同目录的私有 `vts-token`。已配对时跳过第一条配对命令。先在正式控制台加载一个可用的原生角色，再在「皮套 → 渲染端」选择 VTS。切换会重启桌面与托管内核，先保存修改并暂停播报。详细步骤见 [VTS 桥接与 OBS 指南](../tools/vts-bridge/README.md)。
+
 ## 可选的 Live2D 舞台
 
 1. 在控制台打开「皮套 → Live2D 组件」。阅读并确认授权协议，点击「安装 Framework 和适配器」。程序会从 jsDelivr 下载固定版本的 pixi-live2d-display 0.5.0-beta，校验 SHA-256 后在本机安装其中的适配器与 Cubism Web Framework。失败可重试。

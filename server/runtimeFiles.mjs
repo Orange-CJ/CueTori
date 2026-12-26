@@ -38,6 +38,13 @@ export const supportFiles = [
   'package.json', 'tsconfig.json',
   'workers/device.py', 'workers/bili.py', 'workers/blivechat.py', 'workers/plugin-job.py',
   'tools/accept.mjs', 'tools/run-acceptance.ts', 'tools/speak.ts',
+  'tools/vts-bridge/main.ts', 'tools/vts-bridge/api.ts', 'tools/vts-bridge/driver.ts', 'tools/vts-bridge/profile.mjs',
+  'tools/vts-bridge/inspect.ts', 'tools/vts-bridge/portable.mjs', 'tools/vts-bridge/vts.example.json',
+  'tools/vts-bridge/spout.json', 'tools/vts-bridge/check-spout.ts',
+  // The external renderer reuses the device clock and motion layers without a browser or Cubism.
+  'web/src/bus.ts', 'web/src/calibration.ts', 'web/src/FrameState.ts', 'web/src/EnvelopePlayer.ts',
+  'web/src/layers/Beat.ts', 'web/src/layers/Emotion.ts', 'web/src/layers/GazeSpring.ts',
+  'web/src/layers/Mouth.ts', 'web/src/layers/Physiology.ts',
   'plugins/meme-wiki/plugin.json', 'plugins/meme-wiki/index.mjs', 'plugins/meme-wiki/lookup.mjs', 'plugins/meme-wiki/entries.json',
   'plugins/voice-input/plugin.json', 'plugins/voice-input/index.py', 'plugins/voice-input/sensevoice.py', 'plugins/voice-input/requirements.txt',
   'plugins/vision-input/plugin.json', 'plugins/vision-input/index.py', 'plugins/vision-input/model.py', 'plugins/vision-input/windows.py',

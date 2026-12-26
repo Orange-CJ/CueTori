@@ -63,11 +63,12 @@ async function checkDesktop(files) {
     'tools/prepare-assets.mjs', 'configs/emotions.extended.example.json', 'LICENSE', 'NOTICE', 'THIRD_PARTY.md',
     'LICENSES/Apache-2.0.txt', 'LICENSES/blivedm-MIT.txt', 'LICENSES/cosyvoice.cpp-MIT.txt', 'LICENSES/Web-Licenses.txt'])
   for await (const { key } of runtimeSources(root)) required.add(key)
+  const guidesAndLaunchers = ['README.zh-CN.md', 'Import-Model.cmd', 'Make-Voice.cmd', 'VTS.cmd', 'VTS.zh-CN.md']
   const runtime = [], modules = []
   for (const entry of files) {
     const [key] = entry
     if (!key.startsWith(app)) {
-      if (!['data/config.example.json', 'README.zh-CN.md', 'Import-Model.cmd', 'Make-Voice.cmd'].includes(key)) runtime.push(entry)
+      if (key !== 'data/config.example.json' && !guidesAndLaunchers.includes(key)) runtime.push(entry)
       continue
     }
     const name = key.slice(app.length)
@@ -76,7 +77,7 @@ async function checkDesktop(files) {
       throw Error('Unexpected application file: ' + name)
   }
   if (required.size) throw Error('Missing application files: ' + [...required].join(', '))
-  for (const key of ['README.zh-CN.md', 'Import-Model.cmd', 'Make-Voice.cmd']) if (!files.has(key)) throw Error('Missing ' + key)
+  for (const key of guidesAndLaunchers) if (!files.has(key)) throw Error('Missing ' + key)
   expect(files.get('ffmpeg.dll'), '0b7b23d16bf1ef722fb3c132e1e5a9f0973db0c287630f96122acd6660dc8f27', 'ffmpeg.dll')
   expect(files.get('data/config.example.json'), 'afe0807e84634626e3b0ee944c539dbce659758d6fc8f988eea3fb3bd9a81168', 'public configuration')
   expect(sha(lines(runtime)), '42b0d5b9083e6e834f308faa7d3e04d301e5390d73615450effdcab764442ea2', 'Electron files')
@@ -104,7 +105,7 @@ async function checkInput(component, directory) {
     // remain pinned by both the dependency inventory and the component hash.
     const protocol = component === 'python' &&
       /^\.venv\/Lib\/site-packages\/blivedm\/models\/(?:__init__|open_live|pb|web)\.py$/u.test(path)
-    if ((!protocol && /(?:^|\/)(?:\.env[^/]*|config(?:\.[^/]*)?\.json|runtime|recordings|desktop-profile|rehearsal-profile|models|weights|voices|private|secrets|dependencies|live2d|__pycache__|[^/]*\.local\.[^/]*)(?:\/|$)/iu.test(path)) ||
+    if ((!protocol && /(?:^|\/)(?:\.env[^/]*|config(?:\.[^/]*)?\.json|runtime|recordings|desktop-profile|rehearsal-profile|(?:operator-token|desktop-token|vts-token|vts\.json)(?:[.-][^/]*)?|models|weights|voices|private|secrets|dependencies|live2d|__pycache__|[^/]*\.local\.[^/]*)(?:\/|$)/iu.test(path)) ||
         /\.(?:gguf|onnx|safetensors|pth|pt|ckpt|moc3|model3\.json|pngtuber\.json|png|jpe?g|webp|wav|mp[34]|flac|ogg|pcm|pem|key|log|jsonl|pyc|[cm]?js|tsx?|html?)$/iu.test(path))
       throw Error('Refusing to package: ' + path)
     let target

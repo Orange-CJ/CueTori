@@ -32,7 +32,7 @@ for (const base of [root, input]) {
 }
 await mkdir(app, { recursive: true })
 // runtimeFiles yields files only. Match private directory names at any depth.
-const denied = /(?:^|\/)(?:\.env[^/]*|config\.local\.json|runtime|recordings|desktop-profile|rehearsal-profile|\.git|__pycache__|operator-token|desktop-token|live2dcubismcore[^/]*\.js|cubism4(?:\.min)?\.js|(?:cudart|cublas(?:Lt)?|nvcuda)[^/]*\.dll)(?:\/|$)|\.(?:gguf|onnx|safetensors|pth|pt|ckpt|moc3|model3\.json|pngtuber\.json|png|jpe?g|webp|wav|flac|mp[34]|pdb|pem|key|log|jsonl|pyc)$/iu
+const denied = /(?:^|\/)(?:\.env[^/]*|config\.local\.json|runtime|recordings|desktop-profile|rehearsal-profile|\.git|__pycache__|(?:operator-token|desktop-token|vts-token|vts\.json)(?:[.-][^/]*)?|live2dcubismcore[^/]*\.js|cubism4(?:\.min)?\.js|(?:cudart|cublas(?:Lt)?|nvcuda)[^/]*\.dll)(?:\/|$)|\.(?:gguf|onnx|safetensors|pth|pt|ckpt|moc3|model3\.json|pngtuber\.json|png|jpe?g|webp|wav|flac|mp[34]|pdb|pem|key|log|jsonl|pyc)$/iu
 function checkPath(key) {
   if (denied.test(key)) throw Error('Refusing to package: ' + key)
 }
@@ -81,10 +81,19 @@ async function desktop() {
   await writeFile(join(app, notice), portableText, { flag: 'wx' })
   const guide = 'docs/PORTABLE.zh-CN.md'
   check(guide)
-  const instructions = await readFile(await checkedFile(root, guide), 'utf8')
+  const instructions = (await readFile(await checkedFile(root, guide), 'utf8'))
+    .replaceAll('../tools/vts-bridge/README.md', 'VTS.zh-CN.md')
+  const vtsGuide = 'tools/vts-bridge/README.md'
+  check(vtsGuide)
+  const vtsText = (await readFile(await checkedFile(root, vtsGuide), 'utf8'))
+    .replace(/\]\((vts\.example\.json|spout\.json)\)/gu, '](resources/app/tools/vts-bridge/$1)')
+    .replace(/\]\(\.\.\/\.\.\/(docs\/[^)]+)\)/gu, '](https://github.com/Orange-CJ/CueTori/blob/' + revision + '/$1)')
+  await writeFile(join(top, 'VTS.zh-CN.md'), vtsText, { flag: 'wx' })
   await writeFile(join(top, 'README.zh-CN.md'), 'CueTori v' + version + ' · Git ' + revision + '\n\n' + instructions, { flag: 'wx' })
   await copy(root, 'tools/Import-Model.cmd', join(top, 'Import-Model.cmd'))
   await copy(root, 'tools/Make-Voice.cmd', join(top, 'Make-Voice.cmd'))
+  check('tools/VTS.cmd')
+  await copy(root, 'tools/VTS.cmd', join(top, 'VTS.cmd'))
   await mkdir(join(top, 'data'))
   const example = await json(join(root, 'config.example.json'))
   for (const key of ['ttsModel', 'cosyPrompt']) example[key] = '../../data/' + example[key]
