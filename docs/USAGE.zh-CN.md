@@ -86,6 +86,8 @@ powershell -NoProfile -File tools/build-cosy-worker.ps1
 powershell -NoProfile -File tools/build-loopback.ps1
 ```
 
+在 Git 检出中直接构建时，Worker 默认记录当前 `HEAD` 和实际源码摘要。无 `.git` 的独立副本需要同时指定 `-SourceRepository` 和 `-SourceRevision`，可先用 `-VerifySourceOnly` 检查。详见[独立构建步骤](PORTABLE-BUILD.zh-CN.md#在独立目录构建-cosy-worker)。
+
 原生语音仅支持 CosyVoice3，`ttsEngine` 填 `cosy`。采样率从 24 kHz 转为 48 kHz 后送往输出设备。
 
 ### 准备语音权重和参考音色

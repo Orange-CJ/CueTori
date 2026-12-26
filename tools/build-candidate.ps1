@@ -1,9 +1,19 @@
 param(
     [Parameter(Mandatory)][string]$Destination,
-    [ValidateNotNullOrEmpty()][string]$CudaArch
+    [ValidateNotNullOrEmpty()][string]$CudaArch,
+    [ValidateNotNullOrEmpty()][string]$SourceRevision,
+    [ValidateNotNullOrEmpty()][string]$SourceRepository
 )
 $ErrorActionPreference = 'Stop'
 $workspace = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+$workerOptions = @()
+if ($SourceRevision) { $workerOptions += @('-SourceRevision', $SourceRevision) }
+if ($SourceRepository) { $workerOptions += @('-SourceRepository', $SourceRepository) }
+# Check detached inputs before the long CUDA build and again at worker compilation.
+if ($workerOptions.Count -or -not (Test-Path -LiteralPath (Join-Path $workspace '.git'))) {
+    & (Get-Process -Id $PID).Path -NoProfile -File (Join-Path $PSScriptRoot 'build-cosy-worker.ps1') -VerifySourceOnly @workerOptions
+    if ($LASTEXITCODE -ne 0) { throw 'Candidate worker source verification failed' }
+}
 $target = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
 # A fresh directory prevents stale DLLs and partially rebuilt candidates.
 $target = (New-Item -ItemType Directory -Path $target).FullName
@@ -13,6 +23,7 @@ $source = Join-Path $workspace 'dependencies/cosyvoice-cpp'
 if ($LASTEXITCODE -ge 8) { throw 'Could not stage cosyvoice-cpp' }
 foreach ($component in 'cosy-native', 'cosy-worker', 'loopback') {
     $options = @()
+    if ($component -eq 'cosy-worker') { $options = $workerOptions }
     if ($component -eq 'cosy-native' -and $PSBoundParameters.ContainsKey('CudaArch')) {
         $options = @('-CudaArch', $CudaArch)
     }

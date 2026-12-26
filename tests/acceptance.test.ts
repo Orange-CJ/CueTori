@@ -35,6 +35,46 @@ test('portable version must be safe in tags and filenames and match both lockfil
     assert.throws(() => portableVersion({ version }, lock), /release version/)
 })
 
+test('detached Cosy worker checks the pinned commit and both raw inputs before compiling', {
+  skip: process.platform !== 'win32',
+}, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'cuetori-cosy-source-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const tools = join(dir, 'tools'), workers = join(dir, 'workers')
+  await mkdir(tools)
+  await mkdir(workers)
+  const worker = join(tools, 'build-cosy-worker.ps1')
+  const candidate = join(tools, 'build-candidate.ps1')
+  await copyFile('tools/build-cosy-worker.ps1', worker)
+  await copyFile('tools/build-candidate.ps1', candidate)
+  const rev = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+  const hash = (data: Buffer | string) => createHash('sha256').update(data).digest('hex')
+  const hashes = []
+  for (const file of ['cosy-worker.cpp', 'cosy-declick.h']) {
+    const data = execFileSync('git', ['show', rev + ':workers/' + file])
+    await writeFile(join(workers, file), data)
+    hashes.push(hash(data))
+  }
+  const run = (script: string, ...args: string[]) => execFileSync('powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-File', script, ...args],
+    // Let Windows PowerShell resolve its own modules when Node was launched from pwsh.
+    { encoding: 'utf8', stdio: 'pipe', timeout: 15000, windowsHide: true, env: { ...process.env, PSModulePath: undefined } })
+  const check = (...args: string[]) => run(worker, '-VerifySourceOnly', ...args)
+  const source = ['-SourceRepository', process.cwd(), '-SourceRevision']
+  assert.equal(check(...source, rev.toUpperCase()).trim(),
+    'Cosy worker baseRevision=' + rev + ' sourceSha256=' + hash(hashes.join('\n')))
+  assert.throws(() => check(), /Detached builds/)
+  assert.throws(() => check('-SourceRevision', rev), /Detached builds/)
+  assert.throws(() => check('-SourceRepository', process.cwd()), /requires an explicit/)
+  assert.throws(() => check(...source, rev.slice(0, 8)), /ParameterArgumentValidationError/)
+  assert.throws(() => check(...source, '0'.repeat(40)), /does not match/)
+  await writeFile(join(workers, 'cosy-declick.h'), 'different header')
+  assert.throws(() => check(...source, rev), /cosy-declick\.h/)
+  const target = join(dir, 'candidate')
+  assert.throws(() => run(candidate, '-Destination', target, ...source, rev), /cosy-declick\.h/)
+  assert.deepEqual((await readdir(dir)).sort(), ['tools', 'workers'])
+})
+
 test('portable ZIP inventory rejects unexpected, duplicate, missing and encrypted members', () => {
   const entry = (name: string, folder = '-') =>
     'Path = ' + name + '\r\nFolder = ' + folder + '\r\nEncrypted = -\r\n\r\n'
