@@ -33,6 +33,7 @@ async function voiceTest() {
   const calls: string[] = []
   let session = ''
   let muted = false
+  let failCancel = false
   let refresh: Promise<void> | undefined
   window.fetch = async (url, options) => {
     if (url === '/plugins') return Response.json({ config: 'test', busy: null, errors: [], plugins: [plugin] })
@@ -41,6 +42,7 @@ async function voiceTest() {
     if (action === 'status') await refresh
     if (action === 'begin') session = payload.session
     if (action !== 'status' && session !== payload.session) throw new Error('wrong session')
+    if (action === 'cancel' && failCancel) return new Response(null, { status: 504 })
     if (action === 'cancel') session = ''
     return Response.json({ ok: true, data: { state: session ? 'capturing' : 'ready', muted,
       devices: [{ index: 0, name: 'test mic' }], message: '', preview: 'test preview', senseVoiceError: '' } })
@@ -81,7 +83,17 @@ async function voiceTest() {
   window.dispatchEvent(new Event('blur'))
   const since = calls.length
   await until(() => calls.slice(since).includes('pulse'), 'blur stopped background listening')
-  window.dispatchEvent(new Event('desktop-control-close'))
+  const close = () => {
+    const detail: { release?: Promise<boolean> } = {}
+    window.dispatchEvent(new CustomEvent('desktop-control-close', { detail }))
+    return detail.release
+  }
+  failCancel = true
+  if (await close() !== false) throw new Error('failed cancellation was hidden')
+  await until(() => header().includes('停止失败'), 'missing retry control')
+  failCancel = false
+  const pending = close()
+  if (!pending || close() !== pending || !await pending) throw new Error('close did not await the same release')
   await until(() => !session && !document.querySelector('#studio-listen-status button'), 'close kept listening')
   render(true)
   await click('按键对话')
@@ -90,7 +102,7 @@ async function voiceTest() {
   await until(() => !!session, 'press failed')
   render(false)
   await until(() => !session, 'press not cancelled')
-  if (calls.filter(a => a === 'cancel').length !== 3 || calls.includes('finish')) throw new Error('wrong release')
+  if (calls.filter(a => a === 'cancel').length !== 4 || calls.includes('finish')) throw new Error('wrong release')
   root.unmount()
   store.dispose()
 }

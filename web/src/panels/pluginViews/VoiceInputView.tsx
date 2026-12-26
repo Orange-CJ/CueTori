@@ -15,7 +15,7 @@ type Status = {
   state: keyof typeof states; message: string; preview: string; muted: boolean; devices: Input[]; senseVoiceError: string
 }
 type Outcome = 'ok' | 'failed' | 'ended' | 'stale'
-type Capture = { session: string; mode: Mode; opened: Promise<Outcome>; ending: false | 'pending' | 'unconfirmed' }
+type Capture = { session: string; mode: Mode; opened: Promise<Outcome>; ending: false | Promise<boolean> | 'unconfirmed' }
 
 export function isVoiceStatus(data: unknown): data is Status {
   if (!data || typeof data !== 'object') return false
@@ -64,31 +64,33 @@ export function VoiceInputView({ locked, callAdmin, visible = true }: PluginAdmi
 
   const end = useCallback((action: 'finish' | 'cancel' | 'refresh') => {
     const capture = current.current
-    if (!capture || capture.ending === 'pending') return
+    if (!capture) return
+    if (capture.ending && capture.ending !== 'unconfirmed') return capture.ending
     // Keep the slot occupied so polling cannot supersede the release.
     if (capture.ending === 'unconfirmed') setError('')
-    capture.ending = 'pending'
     setPhase('stopping')
     // A fast release must not overtake begin on a second HTTP connection.
-    void capture.opened.then(async opened => {
+    capture.ending = capture.opened.then(async opened => {
       if (action !== 'refresh' && opened !== 'ended') {
         const result = await request(opened === 'ok' ? action : 'cancel', { session: capture.session })
         if (capture.mode === 'listen' && result === 'failed') {
           // Keep the stop control, but never renew a lease the operator tried to cancel.
           capture.ending = 'unconfirmed'
           setPhase('unconfirmed')
-          return
+          return false
         }
-        if (result !== 'ended') return
+        if (result !== 'ended') return result === 'ok'
       }
       // Keep device choices visible and block duplicate releases while refreshing.
       setStatus(previous => previous && { ...previous, state: 'closing', message: '', preview: '' })
       await request('status')
+      return true
     }).finally(() => {
       if (capture.ending === 'unconfirmed') return
       current.current = null
       setPhase('idle')
     })
+    return capture.ending
   }, [request])
 
   const begin = useCallback(() => {
@@ -132,17 +134,21 @@ export function VoiceInputView({ locked, callAdmin, visible = true }: PluginAdmi
     }
     void poll()
     const cancel = () => end('cancel')
+    const desktopClose = (event: Event) => {
+      const release = cancel()
+      if (event instanceof CustomEvent && event.detail) event.detail.release = release
+    }
     const blur = () => { if (current.current?.mode === 'talk') cancel() }
     const hide = () => { if (document.hidden) blur() }
     window.addEventListener('blur', blur)
-    window.addEventListener('desktop-control-close', cancel)
+    window.addEventListener('desktop-control-close', desktopClose)
     window.addEventListener('pagehide', cancel)
     document.addEventListener('visibilitychange', hide)
     return () => {
       disposed = true
       clearTimeout(timer)
       window.removeEventListener('blur', blur)
-      window.removeEventListener('desktop-control-close', cancel)
+      window.removeEventListener('desktop-control-close', desktopClose)
       window.removeEventListener('pagehide', cancel)
       document.removeEventListener('visibilitychange', hide)
       cancel()

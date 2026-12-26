@@ -9,7 +9,7 @@ import { voiceSetupBase } from './setupCheck.mjs'
 import { portableDataDir, readConfigSource, resolveBlivechatPort } from '../server/config-source.mjs'
 import { controlExternalUrl, createOperatorHeaderFilter, exchangeVerifiedSession, probeKernelHealth } from './auth.mjs'
 import { buildManagedKernelArgs, desktopAppArgs, parseDesktopArgs } from './cli.mjs'
-import { desktopExitCode, stopManagedKernel } from './shutdown.mjs'
+import { desktopExitCode, releaseControlCapture, stopManagedKernel } from './shutdown.mjs'
 
 process.chdir(fileURLToPath(new URL('..', import.meta.url)))
 const args = desktopAppArgs(process.argv, app.isPackaged)
@@ -79,6 +79,7 @@ const {
 const configSource = rehearsal ? null : await readConfigSource(configPath)
 
 let managedKernel = null
+let releaseExternalCapture = null
 let kernelLogClosed = Promise.resolve()
 
 async function forceStop(child) {
@@ -124,6 +125,8 @@ async function waitForClose(pending, name, timeoutMs) {
 async function exitApp(code = 0, failure = null) {
   if (shuttingDown) return
   shuttingDown = true
+  // An attached kernel survives menu quit and app.quit().
+  if (code === 0 && releaseExternalCapture) await releaseExternalCapture()
   if (stopRehearsal) {
     const drained = await waitForClose(stopRehearsal(), 'desktop.rehearsal', 5000)
     if (!drained) code ||= 1
@@ -441,16 +444,21 @@ if (owner) app.whenReady().then(async () => {
     window.webContents.on('will-frame-navigate', restrictPage)
     window.webContents.on('will-redirect', restrictPage)
   }
-  control.on('close', event => {
-    if (shuttingDown) return
+  let releasing
+  const releaseCapture = () => releasing ??= releaseControlCapture(control.webContents)
+    .then(() => true, error => {
+      console.error('desktop.control.close', String(error))
+      return false
+    })
+    .finally(() => { releasing = undefined })
+  if (managedKernel === null) releaseExternalCapture = () => !control.isDestroyed() && releaseCapture()
+  control.on('close', async event => {
     event.preventDefault()
-    // Hiding keeps the page alive. Only an explicit close should release background listening.
-    void control.webContents.executeJavaScript("window.dispatchEvent(new Event('desktop-control-close'))")
-      .catch(error => {
-        console.error('desktop.control.close', String(error))
-        if (!shuttingDown && !control.isDestroyed()) control.show()
-      })
+    if (shuttingDown) return
     control.hide()
+    const released = await releaseCapture()
+    if (shuttingDown || control.isDestroyed()) return
+    if (!released) control.show()
   })
   subtitle.on('close', event => {
     if (shuttingDown) return

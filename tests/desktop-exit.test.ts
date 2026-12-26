@@ -7,10 +7,20 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 import test from 'node:test'
-import { desktopExitCode, stopManagedKernel } from '../desktop/shutdown.mjs'
+import { desktopExitCode, releaseControlCapture, stopManagedKernel } from '../desktop/shutdown.mjs'
 import { attachChildSignals } from '../tools/accept.mjs'
 
 const unexpectedKill = () => assert.fail('unexpected forced stop')
+
+test('desktop close distinguishes confirmed, failed and unresponsive capture release', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  await releaseControlCapture({ executeJavaScript: async () => true })
+  await assert.rejects(releaseControlCapture({ executeJavaScript: async () => false }), /not confirmed/)
+  const pending = releaseControlCapture({ executeJavaScript: () => new Promise(() => {}) })
+  const timeout = assert.rejects(pending, /timed out/)
+  t.mock.timers.tick(1500)
+  await timeout
+})
 
 for (const code of [0, 1, 23]) {
   test(`AR03 desktop reports managed kernel exit ${code} after stop`, async () => {
