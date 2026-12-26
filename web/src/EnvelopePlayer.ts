@@ -36,6 +36,9 @@ export class EnvelopePlayer {
     this.visemes.push(...frames.map(([at, value]) => ({ at: now + at - sentAt, value })))
     this.visemes = this.visemes.slice(-150)
   }
+  isStale(now: number): boolean {
+    return now - this.lastAt > 220
+  }
   value(now: number, dt: number): { rms: number; viseme: VisemeId | undefined; low: number; high: number } {
     while (this.frames.length && this.frames[0].at <= now) {
       const frame = this.frames.shift()!
@@ -43,7 +46,7 @@ export class EnvelopePlayer {
       this.targetHigh = frame.high
       this.lastAt = frame.at
     }
-    if (now - this.lastAt > 220) {
+    if (this.isStale(now)) {
       this.target = 0
       this.targetHigh = 0
     }

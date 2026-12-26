@@ -8,6 +8,16 @@ web/public/assets-manifest.json
 build/
 .venv/
 runtime/
+desktop-profile/
+rehearsal-profile/
+desktop-token
+desktop-token.*
+operator-token.*
+vts-token
+vts-token.*
+vts-token-*
+vts.json
+vts.json.*
 /dependencies/
 /assets/
 /artifacts/

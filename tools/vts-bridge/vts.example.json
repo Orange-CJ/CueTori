@@ -1,0 +1,25 @@
+{
+  "model": "ReplaceWithModelIDOrNameFromVtsInspect",
+  "port": 8001,
+  "bufferMs": 15,
+  "expressions": {
+    "happy": "blush.exp3.json",
+    "sad": "tears.exp3.json",
+    "surprised": "shock.exp3.json",
+    "pout": "pout.exp3.json",
+    "angry": "angry.exp3.json"
+  },
+  "mapping": {
+    "mouthOpenScale": 1,
+    "jawOpenScale": 0.45,
+    "mouthSmileScale": 0.5,
+    "gazeXScale": -0.6,
+    "gazeYScale": -0.7,
+    "eyeOpenScale": 0.533,
+    "browCenter": 0.45,
+    "browScale": 0.15,
+    "cheekPuff": 0.85,
+    "fadeInSec": 0.12,
+    "voicedCornerLift": false
+  }
+}
