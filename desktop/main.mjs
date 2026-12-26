@@ -535,7 +535,8 @@ if (owner) app.whenReady().then(async () => {
     }
     const relaunchArgs = buildRelaunchArgs(studioArgs, target, app.isPackaged)
     switchingRenderer = true
-    setImmediate(() => { void exitApp(0, null, relaunchArgs) })
+    // Claim shutdown before returning to IPC so a concurrent quit cannot drop the relaunch.
+    void exitApp(0, null, relaunchArgs)
     return { ok: true }
   })
   control.once('closed', () => {
