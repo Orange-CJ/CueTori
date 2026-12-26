@@ -2,22 +2,25 @@ import { once } from 'node:events'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { WebSocket, type RawData } from 'ws'
+import { vtsCloseMs, vtsHandshakeMs, vtsRequestMs } from '../../contracts/vts.mjs'
 import { isRecord } from '../../server/types'
 import { readVtsToken, validateVtsToken } from './profile.mjs'
 
 const plugin = { pluginName: 'CueTori Stage Bridge', pluginDeveloper: 'CueTori' }
 // ws 8.23 destroys the socket after closeTimeout if the peer never replies.
-export const bridgeSocketOptions = { handshakeTimeout: 3000, closeTimeout: 300, perMessageDeflate: false }
+export const bridgeSocketOptions = { handshakeTimeout: vtsHandshakeMs, closeTimeout: vtsCloseMs, perMessageDeflate: false }
 type Data = Record<string, unknown>
 type Pending = { type: string; finish: (result: Data | Error) => void }
 
 // An explicit refusal is different from losing the reply to a write VTS may have applied.
 export class VtsApiError extends Error {}
+export class VtsTimeoutError extends Error {}
+export class VtsModelChangedError extends Error {}
 
 // The three VTS queries are separate snapshots. Never mix different avatars.
 export function checkResponseModel(data: Data, modelID: string) {
   if (data.modelLoaded !== true || data.modelID !== modelID)
-    throw Error('The VTS model changed or was unloaded. Retry with the target model loaded.')
+    throw new VtsModelChangedError('The VTS model changed or was unloaded. Retry with the target model loaded.')
 }
 
 export class Vts {
@@ -49,6 +52,9 @@ export class Vts {
       return client
     } catch (error) {
       client.close()
+      // ws 8.23 exposes no error code for the opening handshake deadline.
+      if (error instanceof Error && error.message === 'Opening handshake has timed out')
+        throw new VtsTimeoutError(error.message, { cause: error })
       throw error
     }
   }
@@ -58,6 +64,19 @@ export class Vts {
   close() {
     if (this.open) this.socket.close(1000)
     else if (this.socket.readyState === WebSocket.CONNECTING) this.socket.terminate()
+  }
+
+  async finishPreflight() {
+    if (!this.open) throw Error('VTS disconnected during preflight')
+    // A model event can follow the last response in the same batch of frames.
+    const closed = once(this.socket, 'close')
+    this.close()
+    const [code] = await closed
+    if (this.changedModel) throw new VtsModelChangedError('VTS model changed during preflight')
+    // ws reports an empty close frame as 1005 and a missing frame as 1006.
+    if (code === 1006) return false
+    if (code !== 1000 && code !== 1005) throw Error('VTS closed during preflight: ' + code)
+    return true
   }
 
   private receive(raw: RawData) {
@@ -82,7 +101,7 @@ export class Vts {
     } else entry.finish(msg.data)
   }
 
-  request(type: string, data: Data = {}, timeout = 2500): Promise<Data> {
+  request(type: string, data: Data = {}, timeout: number = vtsRequestMs): Promise<Data> {
     if (!this.open || this.pending.size >= 8) return Promise.reject(Error('VTS not available'))
     const requestID = String(++this.serial)
     const json = JSON.stringify({ apiName: 'VTubeStudioPublicAPI', apiVersion: '1.0',
@@ -94,7 +113,7 @@ export class Vts {
         if (result instanceof Error) reject(result)
         else resolve(result)
       }
-      const timer = setTimeout(() => finish(Error(type + ' timeout')), timeout)
+      const timer = setTimeout(() => finish(new VtsTimeoutError(type + ' timeout')), timeout)
       this.pending.set(requestID, { type, finish })
       this.socket.send(json, err => { if (err) finish(err) })
     })

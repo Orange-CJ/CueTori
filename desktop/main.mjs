@@ -5,6 +5,7 @@ import { mkdir, readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { shutdownMs } from '../contracts/shutdown.mjs'
+import { vtsPreflightMs } from '../contracts/vts.mjs'
 import { voiceSetupBase } from './setupCheck.mjs'
 import { isNativeStart, portableDataDir, readConfigSource, resolveBlivechatPort } from '../server/config-source.mjs'
 import { controlExternalUrl, createOperatorHeaderFilter, exchangeVerifiedSession, probeKernelHealth } from './auth.mjs'
@@ -108,13 +109,13 @@ function checkRenderer(target, port, signal, { candidateDir, nativeStart } = {})
       ...(configPath === undefined ? [] : ['--config', configPath]),
       ...(explicitPort === null ? [] : ['--port', String(port)])]
   return new Promise(resolveCheck => {
-    execFile(nodeBin, checkArgs, { env, signal, timeout: 8000, windowsHide: true, killSignal: 'SIGKILL' },
+    execFile(nodeBin, checkArgs, { env, signal, timeout: vts ? vtsPreflightMs : 8000, windowsHide: true, killSignal: 'SIGKILL' },
       (error, stdout) => {
         if (signal.aborted) return resolveCheck('已取消渲染端切换。')
-        if (error?.killed) return resolveCheck(vts ? 'VTS 预检超时，请检查插件 API 后重试。' : '原生舞台预检超时，请检查角色资源后重试。')
+        if (error?.killed) return resolveCheck(vts ? 'VTS 预检超时，当前舞台未切换。请等皮套加载完成后重试。' : '原生舞台预检超时，请检查角色资源后重试。')
         const status = stdout.trim()
         if (!error && status === 'ready') return resolveCheck(null)
-        if (candidateDir && status === 'model') return resolveCheck('皮套已更换、改名或卸载。请加载刚才核对的皮套，或返回上一步重新读取。')
+        if (candidateDir && (status === 'model' || status === 'model_changed')) return resolveCheck('皮套已更换、改名或卸载。请加载刚才核对的皮套，或返回上一步重新读取。')
         if (candidateDir && status === 'auth') return resolveCheck('授权失效，请返回上一步重新连接。')
         // Never forward stderr, credentials or arbitrary child output to the page.
         resolveCheck(vts ? vtsCheckMessage(status, app.isPackaged) : nativeCheckMessage(status))

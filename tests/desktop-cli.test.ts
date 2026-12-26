@@ -117,6 +117,8 @@ test('renderer selection is opt-in and survives managed desktop launch', () => {
   assert.throws(() => buildRelaunchArgs([], 'invalid' as 'vts', false), /--renderer/)
   assert.match(vtsCheckMessage('VTS_TOKEN_MISSING', true), /VTS\.cmd/)
   assert.match(vtsCheckMessage('VTS_TOKEN_MISSING'), /npm run vts:pair/)
+  assert.match(vtsCheckMessage('model_changed'), /皮套发生变化/)
+  assert.match(vtsCheckMessage('timeout'), /响应超时/)
   assert.doesNotMatch(vtsCheckMessage('unexpected child output'), /unexpected/)
 })
 

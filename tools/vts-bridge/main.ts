@@ -8,7 +8,7 @@ import { WebSocket } from 'ws'
 import { isVtsStatus, type VtsStatus } from '../../contracts/index'
 import { vtsReleaseUnconfirmed } from '../../contracts/shutdown.mjs'
 import { DEFAULT_MAPPING, checkVtsProfile, expressionMap, readProfile } from './profile.mjs'
-import { bridgeSocketOptions, checkResponseModel, Vts, VtsApiError } from './api'
+import { bridgeSocketOptions, checkResponseModel, Vts, VtsApiError, VtsModelChangedError, VtsTimeoutError } from './api'
 import { Driver } from './driver'
 
 const { values: opts } = parseArgs({ options: {
@@ -287,6 +287,7 @@ async function session(vts: Vts, setup: SessionSetup) {
 }
 
 async function main() {
+  let recheckId: string | undefined
   while (!shutdown.signal.aborted) {
     let vts: Vts | undefined
     phase = 'offline'
@@ -300,7 +301,15 @@ async function main() {
       const setup = await prepare(vts).finally(() => signal.removeEventListener('abort', cancelSetup))
       if (!setup || signal.aborted) return
       if (opts.check) {
-        if (!vts.open) throw Error('VTS disconnected during preflight')
+        if (recheckId && setup.modelID !== recheckId) throw new VtsModelChangedError('VTS model changed on recheck')
+        const confirmed = await vts.finishPreflight()
+        if (signal.aborted) return
+        // Some peers omit close replies. Revalidate once under the same desktop deadline.
+        if (!confirmed && !recheckId) {
+          console.warn('vts.preflight_recheck')
+          recheckId = setup.modelID
+          continue
+        }
         console.log('ready')
         return
       }
@@ -311,7 +320,12 @@ async function main() {
       report({ state: 'connecting' })
     } catch (error) {
       if (shutdown.signal.aborted) return
-      if (opts.check) console.log(vts?.open ? phase : 'offline')
+      if (opts.check) {
+        // A model event deliberately closes the socket. Preserve that cause over "offline".
+        if (vts?.modelChanged || error instanceof VtsModelChangedError) console.log('model_changed')
+        else if (error instanceof VtsTimeoutError) console.log('timeout')
+        else console.log(vts?.open ? phase : 'offline')
+      }
       if (!managed) throw error
       report({ state: vts?.open ? phase : 'offline' })
       console.warn('bridge.retry', String(error))

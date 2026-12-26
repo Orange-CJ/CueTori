@@ -8,6 +8,7 @@ import { dirname, join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { WebSocketServer } from 'ws'
 import { vtsReleaseUnconfirmed } from '../contracts/shutdown.mjs'
+import { vtsPreflightMs } from '../contracts/vts.mjs'
 import { prepareVtsSetup, vtsSetupState } from '../desktop/vtsSetup.mjs'
 import { Metrics } from '../server/Metrics'
 import { StandaloneWSServer } from '../server/StandaloneWSServer'
@@ -201,6 +202,7 @@ test('VTS profile bounds, mapping validation, and preflight codes fail before la
 test('desktop VTS preflight validates a live model without pairing, driving or taking expressions', async t => {
   const { dir, api } = await fixture(t)
   const requests: string[] = []
+  let fault = ''
   const replies = {
     Authentication: { authenticated: true },
     EventSubscription: {},
@@ -208,27 +210,48 @@ test('desktop VTS preflight validates a live model without pairing, driving or t
     InputParameterList: { modelID: 'test-model', modelLoaded: true, defaultParameters: [{ name: 'MouthOpen' }], customParameters: [] },
     ExpressionState: { modelID: 'test-model', modelLoaded: true, expressions: [{ file: 'test.exp3.json', active: false }] },
   }
+  const order = Object.keys(replies)
   api.on('connection', ws => ws.on('message', raw => {
     const req = JSON.parse(raw.toString())
     const type = req.messageType.slice(0, -'Request'.length) as keyof typeof replies
     requests.push(type)
-    ws.send(JSON.stringify({ ...req, messageType: type + 'Response', data: replies[type] }))
+    const changed = () => ws.send(JSON.stringify({ ...req, messageType: 'ModelLoadedEvent', data: {} }))
+    if (type === 'CurrentModel') {
+      if (fault === 'reload') return changed()
+      if (fault === 'offline' || (fault === 'gone' && requests.length > order.length)) return ws.close(1000)
+      if (fault === 'timeout') return
+    }
+    const data = type === 'InputParameterList' && fault === 'mismatch'
+      ? { ...replies[type], modelID: 'other' } : replies[type]
+    ws.send(JSON.stringify({ ...req, messageType: type + 'Response', data }), () => {
+      if (type !== 'ExpressionState') return
+      if (fault === 'late') changed()
+      if (fault === 'reset' || fault === 'gone') ws.terminate()
+    })
   }))
-  const check = async (status: string) => {
+  const check = async (status: string, scenario = '') => {
+    fault = scenario
     requests.length = 0
     const closed = once(api, 'connection').then(([socket]) => once(socket, 'close'))
     const child = spawn(process.execPath, ['--import', 'tsx', 'tools/vts-bridge/main.ts',
-      '--check', '--runtime-dir', dir, '--stage-port', '1'], { windowsHide: true, timeout: 8000 })
+      '--check', '--runtime-dir', dir, '--stage-port', '1'], { windowsHide: true, timeout: vtsPreflightMs })
     let output = ''
     child.stdout.on('data', chunk => { output += chunk })
     const [code] = await once(child, 'close')
     assert.equal(output.trim(), status)
     assert.equal(code, status === 'ready' ? 0 : 1)
-    assert.equal((await waitForWorker(closed, 1000))[0], 1000)
-    assert.deepEqual(requests, Object.keys(replies).slice(0, requests.length))
+    const retried = fault === 'reset' || fault === 'gone'
+    assert.equal((await waitForWorker(closed, 1000))[0], retried ? 1006 : 1000)
+    const allowed = retried ? [...order, ...order] : order
+    assert.deepEqual(requests, status === 'ready' ? allowed : allowed.slice(0, requests.length))
+    if (retried) assert.ok(requests.length > order.length)
   }
   await check('ready')
-  assert.deepEqual(requests, Object.keys(replies))
+  for (const scenario of ['reload', 'late', 'mismatch']) await check('model_changed', scenario)
+  await check('ready', 'reset')
+  await check('offline', 'offline')
+  await check('offline', 'gone')
+  await check('timeout', 'timeout')
   replies.ExpressionState.expressions[0].active = true
   await check('mapping')
   replies.CurrentModel.modelID = 'other'
@@ -280,7 +303,7 @@ test('VTS first setup previews without writing live files, checks the same ID an
   assert.deepEqual(await readdir(dir), [])
   const verify = async (scratch: string) => {
     const child = spawn(process.execPath, ['--import', 'tsx', 'tools/vts-bridge/main.ts',
-      '--check', '--check-id', '--runtime-dir', scratch, '--stage-port', '1'], { windowsHide: true, timeout: 8000 })
+      '--check', '--check-id', '--runtime-dir', scratch, '--stage-port', '1'], { windowsHide: true, timeout: vtsPreflightMs })
     let output = ''
     child.stdout.on('data', chunk => { output += chunk })
     const [code] = await once(child, 'close')
