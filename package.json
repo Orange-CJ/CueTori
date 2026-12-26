@@ -1,6 +1,6 @@
 {
   "name": "cuetori",
-  "version": "0.1.0-beta.3",
+  "version": "0.1.0-beta.4",
   "productName": "CueTori",
   "description": "CueTori — Every message is a cue. 本地 AI 虚拟主播，支持 Live2D、实时弹幕与 OBS。",
   "private": true,
