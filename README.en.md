@@ -1,6 +1,6 @@
 # CueTori
 
-[简体中文](README.md) · [Download for Windows x64](https://github.com/Orange-CJ/CueTori/releases/download/v0.1.0-beta.3/CueTori-v0.1.0-beta.3-win-x64.zip) · [v0.1.0-beta.3 pre-release](https://github.com/Orange-CJ/CueTori/releases/tag/v0.1.0-beta.3) · [SHA-256 checksums](https://github.com/Orange-CJ/CueTori/releases/download/v0.1.0-beta.3/SHA256SUMS.txt)
+[简体中文](README.md) · [Download for Windows x64](https://github.com/Orange-CJ/CueTori/releases/download/v0.1.0-beta.4/CueTori-v0.1.0-beta.4-win-x64.zip) · [v0.1.0-beta.4 pre-release](https://github.com/Orange-CJ/CueTori/releases/tag/v0.1.0-beta.4) · [SHA-256 checksums](https://github.com/Orange-CJ/CueTori/releases/download/v0.1.0-beta.4/SHA256SUMS.txt)
 
 CueTori is an open-source virtual host for Bilibili live streams. Pin a chat message, let your language model draft a reply and hear CosyVoice3 speak it locally. You can interrupt a reply mid-sentence. CueTori tracks playback so the next turn can account for how much the audience heard.
 
@@ -10,7 +10,7 @@ CueTori is an open-source virtual host for Bilibili live streams. Pin a chat mes
 
 The interface and full guides are in Chinese. Look for the button labels below.
 
-1. Download the **Windows x64 ZIP** (about 228 MiB). This pre-release is unsigned. You can check its SHA-256 against the linked manifest. Skip the FFmpeg source archive and GitHub’s source downloads.
+1. Download `CueTori-v0.1.0-beta.4-win-x64.zip` (about 228 MiB). This pre-release is unsigned. You can check its SHA-256 against the linked manifest. Skip the FFmpeg source archive and GitHub’s source downloads.
 2. Extract the entire ZIP into a new writable local folder. Open `CueTori` and double-click `CueTori.exe`. The app includes Python and runs without a separate Node.js installation.
 3. Rehearsal starts muted. Choose **本机朗读** (Windows Mandarin voice) or **电子鸟鸣** (bird sounds), then click **开始试播** (start). If Mandarin speech is unavailable, you’ll hear bird sounds.
 
@@ -26,7 +26,12 @@ For local CosyVoice3 synthesis, you’ll need an AVX2 CPU, the x64 Visual C++ ru
 
 ## Go live
 
-Configure your [model service and Bilibili room](docs/PORTABLE.zh-CN.md#配置和资源) before enabling live replies. Use the built-in bird, [your own PNGs](docs/PORTABLE.zh-CN.md#用自己的-png-角色) or an [optional Live2D character](docs/PORTABLE.zh-CN.md#可选的-live2d-舞台). In OBS, add `http://127.0.0.1:8787/?mode=obs` as a browser source for visuals and captions. Capture audio separately, just once.
+Configure your [model service and Bilibili room](docs/PORTABLE.zh-CN.md#配置和资源) before enabling live replies.
+
+- **Native stage (default).** Use the built-in bird, [your own PNGs](docs/PORTABLE.zh-CN.md#用自己的-png-角色) or a [Live2D character](docs/PORTABLE.zh-CN.md#可选的-live2d-舞台). In OBS, add `http://127.0.0.1:8787/?mode=obs` as a browser source for the character and captions.
+- **VTube Studio (optional).** Follow the [VTS bridge guide](tools/vts-bridge/README.md) to pair and configure your model. In the console, select **皮套 → 渲染端 → VTS 桥接**. Confirming restarts the desktop app and its managed server. In OBS, use Spout2 for the transparent character and `http://127.0.0.1:8787/?mode=subtitle` as a browser source for captions.
+
+Both URLs use the default port. Capture audio separately, just once.
 
 ## Get involved
 

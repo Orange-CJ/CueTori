@@ -13,9 +13,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Orange-CJ/CueTori/releases/download/v0.1.0-beta.3/CueTori-v0.1.0-beta.3-win-x64.zip"><strong>下载 Windows x64 便携版（预发布，约 228 MiB）</strong></a> ·
-  <a href="https://github.com/Orange-CJ/CueTori/releases/tag/v0.1.0-beta.3">v0.1.0-beta.3 发行说明</a> ·
-  <a href="https://github.com/Orange-CJ/CueTori/releases/download/v0.1.0-beta.3/SHA256SUMS.txt">SHA-256 校验清单</a>
+  <a href="https://github.com/Orange-CJ/CueTori/releases/download/v0.1.0-beta.4/CueTori-v0.1.0-beta.4-win-x64.zip"><strong>下载 Windows x64 便携版（预发布，约 228 MiB）</strong></a> ·
+  <a href="https://github.com/Orange-CJ/CueTori/releases/tag/v0.1.0-beta.4">v0.1.0-beta.4 发行说明</a> ·
+  <a href="https://github.com/Orange-CJ/CueTori/releases/download/v0.1.0-beta.4/SHA256SUMS.txt">SHA-256 校验清单</a>
 </p>
 
 <p align="center">
@@ -34,7 +34,7 @@
 
 ## 首次使用
 
-**离线试播只需下载 `CueTori-v0.1.0-beta.3-win-x64.zip`。** FFmpeg 源码包和 GitHub 的 `Source code` 都可以跳过。这个预发布版尚未签名，可按[便携版指南](docs/PORTABLE.zh-CN.md)核对 SHA-256。
+**离线试播只需下载 `CueTori-v0.1.0-beta.4-win-x64.zip`。** FFmpeg 源码包和 GitHub 的 `Source code` 都可以跳过。这个预发布版尚未签名，可按[便携版指南](docs/PORTABLE.zh-CN.md)核对 SHA-256。
 
 1. **解压并打开。** 把整个 ZIP 解压到本机可写的空目录，打开 `CueTori` 文件夹，双击 `CueTori.exe`。请勿在压缩包内运行。无需另装 Node.js 或 Python。
 2. **离线试播。** 默认静音。想听声音，先选「本机朗读」或「电子鸟鸣」，再点「开始试播」。如果 Windows 的普通话朗读不可用，程序会自动切换到鸟鸣。
@@ -89,7 +89,10 @@ flowchart LR
     E -->|单独采集声音| G
 ```
 
-OBS 浏览器源负责画面和字幕，声音单独采集一次，避免重音。[查看完整架构](ARCHITECTURE.zh-CN.md)
+- **默认使用原生舞台。** 在 OBS 添加浏览器源 `http://127.0.0.1:8787/?mode=obs`，同时显示角色和字幕。
+- **也可以用 VTube Studio 渲染角色。** 按 [VTS 桥接指南](tools/vts-bridge/README.md) 完成配对和配置，在控制台「皮套 → 渲染端」选择「VTS 桥接」。确认后会重启桌面和托管内核。在 OBS 用 Spout2 采集透明画面，字幕单独使用浏览器源 `http://127.0.0.1:8787/?mode=subtitle`。
+
+以上地址使用默认端口。两种模式都要单独采集声音，采集一次即可。[查看完整架构](ARCHITECTURE.zh-CN.md)
 
 ## 运行环境与硬件要求
 
