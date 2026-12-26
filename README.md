@@ -13,9 +13,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Orange-CJ/CueTori/releases/download/v0.1.0-beta.4/CueTori-v0.1.0-beta.4-win-x64.zip"><strong>下载 Windows x64 便携版（预发布，约 228 MiB）</strong></a> ·
-  <a href="https://github.com/Orange-CJ/CueTori/releases/tag/v0.1.0-beta.4">v0.1.0-beta.4 发行说明</a> ·
-  <a href="https://github.com/Orange-CJ/CueTori/releases/download/v0.1.0-beta.4/SHA256SUMS.txt">SHA-256 校验清单</a>
+  <a href="https://github.com/Orange-CJ/CueTori/releases/download/v0.1.0-beta.5/CueTori-v0.1.0-beta.5-win-x64.zip"><strong>下载 Windows x64 便携版（预发布，约 228 MiB）</strong></a> ·
+  <a href="https://github.com/Orange-CJ/CueTori/releases/tag/v0.1.0-beta.5">v0.1.0-beta.5 发行说明</a> ·
+  <a href="https://github.com/Orange-CJ/CueTori/releases/download/v0.1.0-beta.5/SHA256SUMS.txt">SHA-256 校验清单</a>
 </p>
 
 <p align="center">
@@ -34,7 +34,7 @@
 
 ## 首次使用
 
-**离线试播只需下载 `CueTori-v0.1.0-beta.4-win-x64.zip`。** FFmpeg 源码包和 GitHub 的 `Source code` 都可以跳过。这个预发布版尚未签名，可按[便携版指南](docs/PORTABLE.zh-CN.md)核对 SHA-256。
+**离线试播只需下载 `CueTori-v0.1.0-beta.5-win-x64.zip`。** FFmpeg 源码包和 GitHub 的 `Source code` 都可以跳过。这个预发布版尚未签名，可按[便携版指南](docs/PORTABLE.zh-CN.md)核对 SHA-256。
 
 1. **解压并打开。** 把整个 ZIP 解压到本机可写的空目录，打开 `CueTori` 文件夹，双击 `CueTori.exe`。请勿在压缩包内运行。无需另装 Node.js 或 Python。
 2. **离线试播。** 默认静音。想听声音，先选「本机朗读」或「电子鸟鸣」，再点「开始试播」。如果 Windows 的普通话朗读不可用，程序会自动切换到鸟鸣。
@@ -90,9 +90,22 @@ flowchart LR
 ```
 
 - **默认使用原生舞台。** 在 OBS 添加浏览器源 `http://127.0.0.1:8787/?mode=obs`，同时显示角色和字幕。
-- **也可以用 VTube Studio 渲染角色。** 按 [VTS 桥接指南](tools/vts-bridge/README.md) 完成配对和配置，在控制台「皮套 → 渲染端」选择「VTS 桥接」。确认后会重启桌面和托管内核。在 OBS 用 Spout2 采集透明画面，字幕单独使用浏览器源 `http://127.0.0.1:8787/?mode=subtitle`。
+- **VTube Studio（VTS，可选）。** 在 OBS [用 Spout2 采集透明角色画面](tools/vts-bridge/README.md#5-在-obs-加入-spout2)，另加浏览器源 `http://127.0.0.1:8787/?mode=subtitle` 显示字幕。
 
 以上地址使用默认端口。两种模式都要单独采集声音，采集一次即可。[查看完整架构](ARCHITECTURE.zh-CN.md)
+
+### 连接 VTS 和切换皮套
+
+首次连接可用[桌面向导](tools/vts-bridge/README.md#首次使用桌面向导)，无需打开终端或编辑 JSON。已有的 `vts.json` 可以继续使用。
+
+1. 在 VTS 加载皮套，开启插件 API，确认 `MouthOpen` 已映射到开口参数。
+2. 在托管内核的桌面控制台打开「皮套 → 渲染端 → VTS 桥接」，核对端口，点「配对并读取皮套」，在目标 VTS 窗口允许连接。
+3. 核对皮套名称和口型输入，点「确认保存并重启」。预检失败会保留原舞台和配置。通过后，CueTori 会保存配置并重启桌面和托管内核。重启会中断播报并断开直播间，建议在开播前操作。
+
+CueTori 按模型 ID 分开保存[皮套档案](tools/vts-bridge/README.md#管理多套皮套)。同名皮套也可以单独备份和恢复。新档案使用默认动作参数，不会自动[绑定表情](tools/vts-bridge/README.md#绑定表情)。
+
+- **换模**时，先点「准备换模 → 确认打断并准备」。等界面提示可以换模后，在同一 VTS 窗口手动加载新皮套，再点「管理皮套档案 → 识别当前皮套」。核对档案后确认保存并重启。
+- **取消换模**或预检失败后，若已完成准备，播报会保持暂停。请在 VTS 加载原皮套，再点「恢复原档案」继续播报。
 
 ## 运行环境与硬件要求
 
@@ -121,7 +134,7 @@ AMD 和 Intel 显卡暂未适配 GPU 语音推理。其他 NVIDIA 显卡可查�
 | 试播或换自己的角色 | [离线试播](docs/PORTABLE.zh-CN.md#先离线试播) · [自定义 PNG](docs/PORTABLE.zh-CN.md#用自己的-png-角色) · [导入 Live2D](docs/PORTABLE.zh-CN.md#可选的-live2d-舞台) |
 | 在便携版里试听或制作音色 | [首次语音配置](docs/PORTABLE.zh-CN.md#首次语音配置) · [单独制作音色](docs/PORTABLE.zh-CN.md#从-wav-制作音色)（双击 `Make-Voice.cmd`） |
 | 从源码启动 | [第一次开口](docs/QUICKSTART.zh-CN.md) · [准备 Electron](docs/USAGE.zh-CN.md#环境准备) 后双击 `启动桌面.cmd` · [导入 Live2D 角色](docs/USAGE.zh-CN.md#模型导入) |
-| 用 VTube Studio 60 fps + Spout2 渲染 | [VTS 桥接与 Spout2 指南](tools/vts-bridge/README.md)（源码版和便携版配对、桌面切换、表情与口型标定） |
+| 用 VTube Studio 60 fps + Spout2 渲染 | [首次连接](tools/vts-bridge/README.md#首次使用桌面向导) · [管理多套皮套](tools/vts-bridge/README.md#管理多套皮套) · [口型与表情标定](tools/vts-bridge/README.md#4-按皮套标定) · [接入 OBS](tools/vts-bridge/README.md#5-在-obs-加入-spout2) |
 | 让角色回复弹幕 | [便携版配置](docs/PORTABLE.zh-CN.md#配置和资源) · [源码版配置与启动](docs/USAGE.zh-CN.md#配置与启动) · [队列、打断与暖场](docs/USAGE.zh-CN.md#舞台与控制台特性) |
 | 把角色放进 OBS | 默认浏览器源为 `http://127.0.0.1:8787/?mode=obs`，详见[运行模式](docs/USAGE.zh-CN.md#常用运行模式)。 |
 | 只验证源码 | [安装依赖、运行快速测试并构建前端](docs/QUICKSTART.zh-CN.md#只验证源码)。 |
