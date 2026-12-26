@@ -186,7 +186,7 @@ async function exitApp(code = 0, failure = null, relaunchArgs = null) {
     dialog.showMessageBoxSync({
       type: 'warning', title: 'VTS 释放未确认',
       message: '请在 VTS 中检查嘴部和映射表情。再次使用桥接前，只关闭确认由桥接遗留的表情。',
-      buttons: [relaunchArgs ? '继续切回原生舞台' : '退出桌面'],
+      buttons: [relaunchArgs ? '继续重启' : '退出桌面'],
     })
   }
   if (relaunchArgs !== null) {
@@ -526,7 +526,7 @@ if (owner) app.whenReady().then(async () => {
     }
   })
   let setup
-  const setupUnavailable = () => usingVts || !managedKernel || shuttingDown || switchingRenderer || promptingSetup
+  const setupUnavailable = () => !managedKernel || shuttingDown || switchingRenderer || promptingSetup
   const cancelSetup = () => {
     if (!setup) return
     setup = undefined
@@ -537,7 +537,7 @@ if (owner) app.whenReady().then(async () => {
   const ipc = control.webContents.ipc
   ipc.handle('desktop:vts-setup-state', async event => {
     assertControlSender(event)
-    if (setupUnavailable()) return { ok: false, message: '请从托管的原生舞台打开首次配置。' }
+    if (usingVts || setupUnavailable()) return { ok: false, message: '请从托管的原生舞台打开首次配置。' }
     try {
       const { vtsSetupState } = await import('./vtsSetup.mjs')
       return await vtsSetupState(runtimeDir)
@@ -545,25 +545,37 @@ if (owner) app.whenReady().then(async () => {
       return { ok: false, message: '无法读取 VTS 配置，请检查桌面组件。' }
     }
   })
+  ipc.handle('desktop:vts-profiles', async (event, edit) => {
+    assertControlSender(event)
+    try {
+      const { vtsProfiles } = await import('./vtsProfiles.mjs')
+      if (!isControlSender(event) || setupUnavailable() || rendererCheck || setup)
+        return { ok: false, message: '请先结束正在进行的预检或配置。' }
+      return vtsProfiles(runtimeDir, edit)
+    } catch {
+      return { ok: false, message: '无法打开皮套档案，请检查桌面组件。' }
+    }
+  })
   ipc.on('desktop:vts-setup-cancel', (event, id) => {
     if (isControlSender(event) && setup?.id === id) cancelSetup()
   })
-  ipc.handle('desktop:vts-setup-preview', async (event, id, vtsPort, mode) => {
+  ipc.handle('desktop:vts-setup-preview', async (event, id, vtsPort, mode, choice) => {
     assertControlSender(event)
     if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id) || !Number.isInteger(vtsPort))
       return { ok: false, message: '无效的 VTS 配置请求。' }
-    if (setupUnavailable() || rendererCheck) return { ok: false, message: '当前无法配置，请稍后重试。' }
+    if (setupUnavailable() || rendererCheck || setup || (usingVts && mode !== 'profiles'))
+      return { ok: false, message: '当前无法配置，请稍后重试。' }
     rendererCheck = new AbortController()
     const { signal } = rendererCheck
     setup = { id }
     try {
       setupJob = import('./vtsSetup.mjs').then(({ prepareVtsSetup }) => prepareVtsSetup({
-        ...nodeRuntime(), dir: runtimeDir, port: vtsPort, stagePort: port, signal, mode,
+        ...nodeRuntime(), dir: runtimeDir, port: vtsPort, stagePort: port, signal, mode, choice,
         approveReuse: async destination => {
           signal.throwIfAborted()
           const { response } = await dialog.showMessageBox(control, {
             type: 'question', signal, message: '使用已有的 VTS 授权？',
-            detail: '还没有记录授权对应的端口。请确认本机端口 ' + destination + ' 是你打开的 VTube Studio 插件 API。',
+            detail: '无法从当前配置确认授权端口。请确认本机端口 ' + destination + ' 是你打开的 VTube Studio 插件 API。',
             buttons: ['取消', '确认并连接'], defaultId: 0, cancelId: 0,
           })
           return response === 1
@@ -592,8 +604,9 @@ if (owner) app.whenReady().then(async () => {
       return { ok: false, message: '当前连接外部内核，无法由桌面端重启；请先停止旧内核，再用 --renderer 参数启动。' }
     }
     const current = usingVts ? 'vts' : 'live2d'
-    if (target === current) return { ok: false, message: '当前已处于所选渲染端。' }
     const draft = setup?.draft
+    if (target === current && !(usingVts && draft?.preview.archive))
+      return { ok: false, message: '当前已处于所选渲染端。' }
     if ((setupId !== undefined || setup) && (target !== 'vts' || !draft || setup.id !== setupId))
       return { ok: false, message: '配置预览已失效，请重新读取皮套。' }
     const relaunchArgs = buildRelaunchArgs(studioArgs, target, app.isPackaged, nativeStart)

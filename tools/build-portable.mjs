@@ -105,7 +105,7 @@ async function checkInput(component, directory) {
     // remain pinned by both the dependency inventory and the component hash.
     const protocol = component === 'python' &&
       /^\.venv\/Lib\/site-packages\/blivedm\/models\/(?:__init__|open_live|pb|web)\.py$/u.test(path)
-    if ((!protocol && /(?:^|\/)(?:\.env[^/]*|config(?:\.[^/]*)?\.json|runtime|recordings|desktop-profile|rehearsal-profile|(?:operator-token|desktop-token|vts-token|vts\.json)(?:[.-][^/]*)?|models|weights|voices|private|secrets|dependencies|live2d|__pycache__|[^/]*\.local\.[^/]*)(?:\/|$)/iu.test(path)) ||
+    if ((!protocol && /(?:^|\/)(?:\.env[^/]*|config(?:\.[^/]*)?\.json|runtime|recordings|desktop-profile|rehearsal-profile|(?:operator-token|desktop-token|vts-token|vts(?:-profiles)?\.json)(?:[.-][^/]*)?|models|weights|voices|private|secrets|dependencies|live2d|__pycache__|[^/]*\.local\.[^/]*)(?:\/|$)/iu.test(path)) ||
         /\.(?:gguf|onnx|safetensors|pth|pt|ckpt|moc3|model3\.json|pngtuber\.json|png|jpe?g|webp|wav|mp[34]|flac|ogg|pcm|pem|key|log|jsonl|pyc|[cm]?js|tsx?|html?)$/iu.test(path))
       throw Error('Refusing to package: ' + path)
     let target

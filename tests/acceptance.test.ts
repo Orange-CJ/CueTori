@@ -352,7 +352,8 @@ test('candidate staging preserves nested source paths and rejects directory link
     await copyFile(script, join(root, script))
   const files = ['server/turn/stream/index.ts', 'contracts/wire/index.ts', 'desktop/shell/index.mjs', ...candidateFiles]
   const ignored = ['server/turn/private.json', 'plugins/voice-input/model.onnx', 'plugins/meme-wiki/personal.json', '.env', 'config.local.json',
-    'tools/vts-bridge/vts.json', 'tools/vts-bridge/vts-token', 'tools/vts-bridge/vts-token.bak', 'runtime/desktop-token']
+    'tools/vts-bridge/vts.json', 'tools/vts-bridge/vts-profiles.json', 'tools/vts-bridge/vts-profiles.json.tmp',
+    'tools/vts-bridge/vts-token', 'tools/vts-bridge/vts-token.bak', 'runtime/desktop-token']
   for (const file of [...files, ...ignored]) {
     await mkdir(dirname(join(root, file)), { recursive: true })
     await writeFile(join(root, file), file)

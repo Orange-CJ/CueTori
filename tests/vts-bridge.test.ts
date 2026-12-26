@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import childProcess, { execFileSync, spawn } from 'node:child_process'
 import { EventEmitter, once } from 'node:events'
+import fs from 'node:fs'
 import { cp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { createRequire, syncBuiltinESMExports } from 'node:module'
 import { createServer } from 'node:net'
@@ -9,6 +10,7 @@ import test, { type TestContext } from 'node:test'
 import { WebSocketServer } from 'ws'
 import { vtsReleaseUnconfirmed } from '../contracts/shutdown.mjs'
 import { vtsPreflightMs } from '../contracts/vts.mjs'
+import { vtsProfiles } from '../desktop/vtsProfiles.mjs'
 import { prepareVtsSetup, vtsSetupState } from '../desktop/vtsSetup.mjs'
 import { Metrics } from '../server/Metrics'
 import { StandaloneWSServer } from '../server/StandaloneWSServer'
@@ -260,7 +262,7 @@ test('desktop VTS preflight validates a live model without pairing, driving or t
   await check('auth')
 })
 
-test('VTS first setup previews without writing live files, checks the same ID and never overwrites settings', async t => {
+async function setupPeer(t: TestContext, drive = false) {
   const { dir, api, profile } = await fixture(t)
   const file = join(dir, 'vts.json'), token = join(dir, 'vts-token')
   const options = {
@@ -274,6 +276,7 @@ test('VTS first setup previews without writing live files, checks the same ID an
     const type = request.messageType.slice(0, -'Request'.length)
     calls.push(type)
     const replies = {
+      ...(drive && { InjectParameterData: {}, Statistics: { framerate: 60 } }),
       AuthenticationToken: { authenticationToken: 'test-only-credential' },
       Authentication: { authenticated: true },
       EventSubscription: {},
@@ -284,6 +287,46 @@ test('VTS first setup previews without writing live files, checks the same ID an
     assert.ok(Object.hasOwn(replies, type), 'setup must not drive the model')
     ws.send(JSON.stringify({ ...request, messageType: type + 'Response', data: replies[type as keyof typeof replies] }))
   }))
+  const verify = async (scratch: string, preview = true) => {
+    const child = spawn(process.execPath, ['--import', 'tsx', 'tools/vts-bridge/main.ts',
+      '--check', ...(preview ? ['--check-id'] : []), '--runtime-dir', scratch, '--stage-port', '1'], { windowsHide: true, timeout: vtsPreflightMs })
+    let output = ''
+    child.stdout.on('data', chunk => { output += chunk })
+    const [code] = await once(child, 'close')
+    assert.equal(code, output.trim() === 'ready' ? 0 : 1)
+    return output.trim()
+  }
+  return { dir, file, token, profile, options, calls, model, verify, api }
+}
+
+test('managed bridge with a legacy model name rejects a different ID on reconnect', { timeout: 16_000 }, async t => {
+  const { file, profile, model, dir, api, calls } = await setupPeer(t, true)
+  await writeFile(file, JSON.stringify({ ...profile, model: model.modelName, expressions: {} }))
+  const stage = new StandaloneWSServer({
+    settings: baseSettings, metrics: new Metrics(), voices: [], token: 'test', modelUrl: '',
+    getVtsStatus: () => ({ state: 'connecting' }), onCommand: async () => {},
+  })
+  await stage.listen(0)
+  t.after(() => stage.close())
+  const renderer = await VtsRenderer.load(dir, stage.boundPort)
+  const started = new Promise<void>(resolve => api.once('connection', ws => ws.on('message', raw => {
+    if (JSON.parse(raw.toString()).messageType === 'InjectParameterDataRequest') resolve()
+  })))
+  renderer.start()
+  try {
+    await waitForWorker(started, 6000)
+    const retried = new Promise<void>(resolve => api.once('connection', ws => ws.once('close', () => resolve())))
+    model.modelID = 'different'
+    for (const ws of api.clients) ws.terminate()
+    const count = calls.length
+    await waitForWorker(retried, 8000)
+    assert.ok(calls.slice(count).includes('CurrentModel'))
+    assert.ok(!calls.slice(count).includes('InjectParameterData'))
+  } finally { await renderer.close() }
+})
+
+test('VTS first setup previews without writing live files, checks the same ID and never overwrites settings', async t => {
+  const { dir, file, token, profile, options, calls, model, verify } = await setupPeer(t)
   assert.equal((await vtsSetupState(dir)).mode, 'configured')
   assert.equal((await prepareVtsSetup(options)).ok, false)
   await rm(file)
@@ -301,15 +344,6 @@ test('VTS first setup previews without writing live files, checks the same ID an
   assert.deepEqual(draft.preview, { name: 'Demo', port: profile.port, expressions: 1 })
   assert.doesNotMatch(JSON.stringify(draft), /test-only-credential|model-one|local\.exp3/)
   assert.deepEqual(await readdir(dir), [])
-  const verify = async (scratch: string) => {
-    const child = spawn(process.execPath, ['--import', 'tsx', 'tools/vts-bridge/main.ts',
-      '--check', '--check-id', '--runtime-dir', scratch, '--stage-port', '1'], { windowsHide: true, timeout: vtsPreflightMs })
-    let output = ''
-    child.stdout.on('data', chunk => { output += chunk })
-    const [code] = await once(child, 'close')
-    assert.equal(code, output.trim() === 'ready' ? 0 : 1)
-    return output.trim()
-  }
   // The new model's display name even matches the previous ID. An ordinary name fallback is unsafe.
   model.modelName = model.modelID
   model.modelID = 'model-two'
@@ -342,6 +376,169 @@ test('VTS first setup previews without writing live files, checks the same ID an
   assert.equal(await paired.preflight(verify), 'ready')
   assert.equal(paired.save(), null)
   assert.equal(await readFile(file, 'utf8'), edited)
+})
+
+function profileList(dir: string) {
+  const result = vtsProfiles(dir)
+  assert.ok('profiles' in result)
+  return result
+}
+
+test('VTS profiles isolate two IDs with the same name, preflight the selection and restore its own backup', async t => {
+  const { dir, file, token, profile, options, calls, model, verify } = await setupPeer(t)
+  const original = JSON.stringify({ ...profile, model: model.modelName, bufferMs: 42,
+    mapping: { mouthOpenScale: 1.4, voicedCornerLift: true }, expressions: { happy: 'local.exp3.json' } })
+  await writeFile(file, original)
+  const preview = (index: number | null = null, restore = false, port = profile.port) =>
+    prepareVtsSetup({ ...options, mode: 'profiles', port, approveReuse: async () => false,
+      choice: { revision: profileList(dir).revision, index, restore } })
+  const initial = profileList(dir)
+  assert.equal(initial.profiles.length, 1)
+  assert.equal((await preview(99)).ok, false)
+  assert.equal((await preview(null, false, profile.port === 65535 ? 65534 : profile.port + 1)).ok, false)
+  assert.equal(calls.length, 0)
+  const first = await preview()
+  assert.ok(first.ok && first.preview && first.preflight && first.save)
+  assert.ok(first.preview.archive?.byName)
+  assert.equal(await first.preflight(verify), 'ready')
+  assert.equal(first.save(), null)
+  assert.equal((await readProfile(dir)).model, model.modelID)
+  // A direct start must not interpret a confirmed ID as another skin's display name.
+  const bound = { ...model }
+  model.modelName = model.modelID
+  model.modelID = 'another-model'
+  assert.equal((await preview(0)).ok, false)
+  assert.equal(await verify(dir, false), 'model')
+  Object.assign(model, bound)
+  const savedLegacy = (await readdir(dir)).find(name => name.endsWith('.bak'))
+  assert.ok(savedLegacy)
+  assert.equal(await readFile(join(dir, savedLegacy), 'utf8'), original)
+  assert.equal(vtsProfiles(dir, { revision: initial.revision, index: 0, action: 'remove' }).ok, false)
+  assert.ok(vtsProfiles(dir, { revision: profileList(dir).revision, index: 0, action: 'backup' }).ok)
+  const custom = JSON.stringify({ ...JSON.parse(await readFile(file, 'utf8')), bufferMs: 30 })
+  await writeFile(file, custom)
+
+  model.modelID = 'model-two'
+  assert.equal((await preview(0)).ok, false)
+  const next = await preview()
+  assert.ok(next.ok && next.preflight && next.save)
+  assert.equal(next.preview?.archive?.source, 'new')
+  const index = join(dir, 'vts-profiles.json')
+  const prior = await readFile(index, 'utf8')
+  model.modelID = 'model-three'
+  assert.equal(await next.preflight(verify), 'model')
+  assert.equal(await readFile(file, 'utf8'), custom)
+  assert.equal(await readFile(index, 'utf8'), prior)
+  model.modelID = 'model-two'
+  assert.equal(await next.preflight(verify), 'ready')
+  const rename = fs.renameSync
+  const broken = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+    if (to === file) throw Error('simulated active file replacement failure')
+    rename(from, to)
+  })
+  syncBuiltinESMExports()
+  try { assert.ok(next.save()) } finally { broken.mock.restore(); syncBuiltinESMExports() }
+  assert.equal(await readFile(file, 'utf8'), custom)
+  assert.equal(await readFile(index, 'utf8'), prior)
+  assert.ok(!(await readdir(dir)).some(name => /\.(lock|tmp)$/.test(name)))
+  assert.equal(next.save(), null)
+  assert.equal((await readProfile(dir)).bindings.size, 0)
+  assert.equal((await readProfile(dir)).mapping.mouthOpenScale, 1)
+  const list = profileList(dir)
+  assert.equal(list.profiles.length, 2)
+  assert.doesNotMatch(JSON.stringify([list, next]), /model-one|model-two|offline-fixture|local\.exp3/)
+  assert.doesNotMatch(await readFile(index, 'utf8'), /offline-fixture|vts-token/)
+  assert.equal(vtsProfiles(dir, { revision: list.revision, index: 1, action: 'remove' }).ok, false)
+  assert.ok(vtsProfiles(dir, { revision: list.revision, index: 0, action: 'rename', name: 'First' }).ok)
+
+  model.modelID = 'model-one'
+  const saved = await preview()
+  assert.equal(saved.preview?.archive?.name, 'First')
+  assert.equal(saved.preview?.archive?.bufferMs, 30)
+  const restore = await preview(0, true)
+  assert.ok(restore.ok && restore.preflight && restore.save)
+  assert.equal(await restore.preflight(verify), 'ready')
+  assert.equal(restore.save(), null)
+  const restored = await readProfile(dir)
+  assert.equal(restored.bufferMs, 42)
+  assert.equal(restored.bindings.get('happy'), 'local.exp3.json')
+  assert.equal(restored.mapping.mouthOpenScale, 1.4)
+  assert.equal(restored.mapping.voicedCornerLift, true)
+  assert.equal(await readFile(token, 'utf8'), 'offline-fixture')
+  assert.equal((await preview(0, true)).preview?.archive?.bufferMs, 30)
+  assert.ok(vtsProfiles(dir, { revision: profileList(dir).revision, index: 1, action: 'remove' }).ok)
+  assert.equal(profileList(dir).profiles.length, 1)
+  assert.ok(!calls.includes('AuthenticationToken'))
+})
+
+test('VTS profiles can keep an unbound legacy file for a second skin with the same name', async t => {
+  const { dir, file, profile, model, options, verify } = await setupPeer(t)
+  const original = JSON.stringify({ ...profile, model: model.modelName, bufferMs: 61, expressions: {} })
+  await writeFile(file, original)
+  const separate = () => prepareVtsSetup({ ...options, mode: 'profiles',
+    choice: { revision: profileList(dir).revision, index: null, restore: false, separate: true } })
+  const draft = await separate()
+  assert.ok(draft.preview && draft.preflight && draft.save)
+  assert.equal(draft.preview.archive?.source, 'new')
+  assert.equal(await readFile(file, 'utf8'), original)
+  assert.equal(await draft.preflight(verify), 'ready')
+  assert.equal(draft.save(), null)
+  assert.equal((await separate()).ok, false)
+  const list = profileList(dir)
+  assert.deepEqual(list.profiles.map(p => p.bufferMs), [61, 15])
+  model.modelID = 'original'
+  const old = await prepareVtsSetup({ ...options, mode: 'profiles',
+    choice: { revision: list.revision, index: null, restore: false } })
+  assert.ok(old.preview?.archive?.byName)
+  assert.equal(old.preview.archive.bufferMs, 61)
+})
+
+test('VTS profiles reject stale drafts and protect damaged settings during recovery', async t => {
+  const { dir, file, token, profile, model, options, verify, calls } = await setupPeer(t)
+  await writeFile(file, JSON.stringify({ ...profile, model: model.modelID, expressions: {} }))
+  const choice = () => ({ revision: profileList(dir).revision, index: 0, restore: false })
+  const preview = (allow = true) => prepareVtsSetup({ ...options, mode: 'profiles', choice: choice(),
+    approveReuse: async (port: number) => allow && port === profile.port })
+  const edit = { ...choice(), action: 'rename', name: 'Stage' }
+  const stale = await preview()
+  assert.ok(stale.save)
+  assert.ok(vtsProfiles(dir, edit).ok)
+  assert.equal(vtsProfiles(dir, edit).ok, false)
+  assert.ok(stale.save())
+  const original = await readFile(file, 'utf8')
+  const draft = await preview()
+  assert.ok(draft.save)
+  await writeFile(token, 'rotated')
+  assert.ok(draft.save())
+  assert.equal(await readFile(file, 'utf8'), original)
+  await writeFile(file, '{broken')
+  const count = calls.length
+  assert.equal((await preview(false)).ok, false)
+  assert.equal(calls.length, count)
+  const repair = await preview()
+  assert.ok(repair.preflight && repair.save)
+  assert.equal(await repair.preflight(verify), 'ready')
+  assert.equal(repair.save(), null)
+  assert.equal(await readFile(file, 'utf8'), original)
+  const recovery = (await readdir(dir)).find(name => name.endsWith('.bak'))
+  assert.ok(recovery)
+  assert.equal(await readFile(join(dir, recovery), 'utf8'), '{broken')
+  await rm(file)
+  assert.equal((await vtsSetupState(dir)).mode, 'recover')
+  const auto = { ...options, mode: 'profiles', choice: { ...choice(), index: null } }
+  const prior = calls.length
+  assert.equal((await prepareVtsSetup({ ...options, mode: 'inspect' })).ok, false)
+  assert.equal((await prepareVtsSetup({ ...auto, approveReuse: async () => false })).ok, false)
+  assert.equal((await prepareVtsSetup({ ...auto, port: profile.port === 65535 ? 65534 : profile.port + 1 })).ok, false)
+  assert.equal(calls.length, prior)
+  const recover = await prepareVtsSetup(auto)
+  assert.ok(recover.preview?.archive?.recovery && recover.preflight && recover.save)
+  assert.equal(await recover.preflight(verify), 'ready')
+  assert.equal(recover.save(), null)
+  assert.equal(await readFile(file, 'utf8'), original)
+  await writeFile(join(dir, 'vts-profiles.json'), '{}')
+  assert.equal(vtsProfiles(dir).ok, false)
+  assert.equal(await readFile(file, 'utf8'), original)
 })
 
 test('cancelled VTS setup closes the pending approval and removes its scratch directory', async t => {

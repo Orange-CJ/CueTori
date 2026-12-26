@@ -4,7 +4,8 @@ const { contextBridge, ipcRenderer } = require('electron')
 contextBridge.exposeInMainWorld('desktopControl', {
   rendererState: () => ipcRenderer.invoke('desktop:renderer-state'),
   vtsSetupState: () => ipcRenderer.invoke('desktop:vts-setup-state'),
-  previewVts: (id, port, mode) => ipcRenderer.invoke('desktop:vts-setup-preview', id, port, mode),
+  vtsProfiles: edit => ipcRenderer.invoke('desktop:vts-profiles', edit),
+  previewVts: (id, port, mode, choice) => ipcRenderer.invoke('desktop:vts-setup-preview', id, port, mode, choice),
   cancelVts: id => ipcRenderer.send('desktop:vts-setup-cancel', id),
   switchRenderer: (renderer, setupId, nativeStart) => {
     if (renderer !== 'live2d' && renderer !== 'vts') {

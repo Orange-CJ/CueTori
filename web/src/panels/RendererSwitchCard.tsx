@@ -65,6 +65,7 @@ export function RendererSwitchCard({
   const [info, setInfo] = useState<DesktopRendererState | null>(null)
   const [pending, setPending] = useState<RendererKind>(current)
   const [nativeStart, setNativeStart] = useState<'saved' | NativeStart>('saved')
+  const [managing, setManaging] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [feedback, setFeedback] = useState<AckState | null>(null)
   const busy = submitting || !!info?.checking || !!info?.switching
@@ -73,6 +74,7 @@ export function RendererSwitchCard({
 
   useEffect(() => {
     setPending(current)
+    setManaging(false)
     setNativeStart('saved')
   }, [current])
 
@@ -106,9 +108,10 @@ export function RendererSwitchCard({
   }, [bridge, current])
 
   const canSwitch = Boolean(bridge && info?.managed && !busy)
-  const needsConfirm = Boolean(bridge && info?.managed && pending !== current)
+  const needsConfirm = Boolean(bridge && info?.managed && (pending !== current || managing))
 
   const cancel = () => {
+    setManaging(false)
     setPending(current)
     setFeedback(null)
   }
@@ -158,9 +161,11 @@ export function RendererSwitchCard({
       </fieldset>}
       <p className="m-0 text-amber-200">
         {pending === 'vts'
-          ? setupId
-            ? '预检通过后才会保存配置、中断播报并重启。预检失败会保留当前舞台。OBS 画面需切到 Spout2。'
-            : '请先打开 VTS 并加载对应皮套。预检通过后将中断播报并重启，OBS 需切到 Spout2 画面源。'
+          ? current === 'vts'
+            ? '预检通过后才会应用档案、中断播报并重启。请保持 VTS 当前皮套不变。'
+            : setupId
+              ? '预检通过后才会保存配置、中断播报并重启。预检失败会保留当前舞台。OBS 画面需切到 Spout2。'
+              : '请先打开 VTS 并加载对应皮套。预检通过后将中断播报并重启，OBS 需切到 Spout2 画面源。'
           : '应声雀和 PNG 无需 Core。预检通过后将中断播报并重启，OBS 需切回原有画面源。'}
       </p>
       <p className="m-0 text-amber-200">
@@ -189,15 +194,21 @@ export function RendererSwitchCard({
           options={OPTIONS.map(option => ({ ...option, disabled: !canSwitch }))}
           value={pending}
           onChange={value => {
+            setManaging(false)
             setPending(value)
             setNativeStart('saved')
             setFeedback(null)
           }}
         />
 
+        {current === 'vts' && !needsConfirm && info?.managed && bridge?.vtsProfiles && (
+          <StudioButton size="sm" disabled={!canSwitch}
+            onClick={() => { setManaging(true); setFeedback(null) }}>管理皮套档案</StudioButton>
+        )}
+
         {needsConfirm && (pending === 'vts' && typeof bridge?.vtsSetupState === 'function' ? (
           <Suspense fallback={<p className="m-0 text-xs text-slate-400">正在打开 VTS 设置…</p>}>
-            <VtsSetupWizard bridge={bridge} confirming={busy} confirmation={confirmation}
+            <VtsSetupWizard bridge={bridge} usingVts={current === 'vts'} confirming={busy} confirmation={confirmation}
               cancel={cancel} clearAck={() => setFeedback(null)} />
           </Suspense>
         ) : confirmation())}

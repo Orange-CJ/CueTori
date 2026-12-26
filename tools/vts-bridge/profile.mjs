@@ -1,4 +1,5 @@
 // @ts-check
+import { lstatSync, readFileSync } from 'node:fs'
 import { lstat, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { EMOTION_TAGS, isPlainObject } from '../../contracts/emotions-core.mjs'
@@ -92,12 +93,18 @@ export function expressionMap(value) {
 
 /** @param {string} dir */
 export async function readProfile(dir) {
-  const file = join(dir, 'vts.json')
-  const text = await readFile(file, 'utf8')
+  const text = await readFile(join(dir, 'vts.json'), 'utf8')
+  return { ...parseProfile(text), tokenFile: join(dir, 'vts-token') }
+}
+
+/** Parse a saved profile with exactly the same rules as the running bridge.
+ * @param {string} text
+ */
+export function parseProfile(text) {
   /** @type {unknown} */
   let data
   try { data = JSON.parse(text.replace(/^\uFEFF/u, '')) }
-  catch { throw Error('Invalid JSON in ' + file) }
+  catch { throw Error('Invalid JSON in vts.json') }
   if (!isPlainObject(data) || typeof data.model !== 'string' || !data.model.trim() ||
       Object.keys(data).some(k => !['model', 'port', 'bufferMs', 'expressions', 'mapping'].includes(k)))
     throw Error('vts.json requires model (name or ID) and allows port, bufferMs, expressions, mapping')
@@ -111,8 +118,43 @@ export async function readProfile(dir) {
     model: data.model.trim(),
     bindings: expressionMap(expressions),
     mapping: parseMapping(mapping),
-    tokenFile: join(dir, 'vts-token'),
   })
+}
+
+export const library = 'vts-profiles.json'
+export const maxLibraryBytes = 2 * 1024 * 1024
+
+/** @param {string} dir @param {string} name @param {number} limit */
+export function localFile(dir, name, limit) {
+  const path = join(dir, name)
+  const file = lstatSync(path, { throwIfNoEntry: false })
+  if (!file) return null
+  if (!file.isFile() || file.size > limit) throw Error('Invalid local VTS file')
+  return readFileSync(path, 'utf8')
+}
+
+/** @param {string | null} text */
+export function libraryRows(text) {
+  if (text === null) return []
+  /** @type {unknown} */
+  const data = JSON.parse(text)
+  if (!isPlainObject(data) || data.version !== 1 || !Array.isArray(data.items) || data.items.length > 128) throw Error('Invalid library')
+  return data.items
+}
+
+// A confirmed ID must not be reinterpreted as another model's display name.
+// Only the legacy name fallback needs to consult the local index.
+/**
+ * @param {string | undefined} dir @param {number} port @param {string | undefined} target
+ * @param {{modelID?: unknown, modelName?: unknown}} model
+ */
+export function matchesVtsModel(dir, port, target, model) {
+  if (!target) return false
+  if (target === model.modelID) return true
+  if (target !== model.modelName) return false
+  if (dir === undefined) return true
+  return !libraryRows(localFile(dir, library, maxLibraryBytes)).some(row =>
+    row?.id === target && parseProfile(row.profile).port === port)
 }
 
 /** @param {unknown} token */

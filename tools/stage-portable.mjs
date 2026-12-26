@@ -32,7 +32,7 @@ for (const base of [root, input]) {
 }
 await mkdir(app, { recursive: true })
 // runtimeFiles yields files only. Match private directory names at any depth.
-const denied = /(?:^|\/)(?:\.env[^/]*|config\.local\.json|runtime|recordings|desktop-profile|rehearsal-profile|\.git|__pycache__|(?:operator-token|desktop-token|vts-token|vts\.json)(?:[.-][^/]*)?|live2dcubismcore[^/]*\.js|cubism4(?:\.min)?\.js|(?:cudart|cublas(?:Lt)?|nvcuda)[^/]*\.dll)(?:\/|$)|\.(?:gguf|onnx|safetensors|pth|pt|ckpt|moc3|model3\.json|pngtuber\.json|png|jpe?g|webp|wav|flac|mp[34]|pdb|pem|key|log|jsonl|pyc)$/iu
+const denied = /(?:^|\/)(?:\.env[^/]*|config\.local\.json|runtime|recordings|desktop-profile|rehearsal-profile|\.git|__pycache__|(?:operator-token|desktop-token|vts-token|vts(?:-profiles)?\.json)(?:[.-][^/]*)?|live2dcubismcore[^/]*\.js|cubism4(?:\.min)?\.js|(?:cudart|cublas(?:Lt)?|nvcuda)[^/]*\.dll)(?:\/|$)|\.(?:gguf|onnx|safetensors|pth|pt|ckpt|moc3|model3\.json|pngtuber\.json|png|jpe?g|webp|wav|flac|mp[34]|pdb|pem|key|log|jsonl|pyc)$/iu
 function checkPath(key) {
   if (denied.test(key)) throw Error('Refusing to package: ' + key)
 }

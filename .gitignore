@@ -18,6 +18,8 @@ vts-token.*
 vts-token-*
 vts.json
 vts.json.*
+vts-profiles.json
+vts-profiles.json.*
 /dependencies/
 /assets/
 /artifacts/

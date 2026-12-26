@@ -7,7 +7,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { WebSocket } from 'ws'
 import { isVtsStatus, type VtsStatus } from '../../contracts/index'
 import { vtsReleaseUnconfirmed } from '../../contracts/shutdown.mjs'
-import { DEFAULT_MAPPING, checkVtsProfile, expressionMap, readProfile } from './profile.mjs'
+import { DEFAULT_MAPPING, checkVtsProfile, expressionMap, matchesVtsModel, readProfile } from './profile.mjs'
 import { bridgeSocketOptions, checkResponseModel, Vts, VtsApiError, VtsModelChangedError, VtsTimeoutError } from './api'
 import { Driver } from './driver'
 
@@ -48,11 +48,11 @@ if (runtimeDir !== undefined && forbiddenWithRuntime.some(value => value !== und
   throw Error('Use either --runtime-dir or individual VTS options')
 }
 let profile: Awaited<ReturnType<typeof readProfile>> | null = null
-let previewModelId: string | undefined
+let requiredModelId: string | undefined
 if (runtimeDir !== undefined && (!opts.pair || opts['vts-port'] === undefined)) {
   try {
     profile = opts.check ? await checkVtsProfile(runtimeDir, stagePort) : await readProfile(runtimeDir)
-    if (opts['check-id']) previewModelId = await readFile(join(runtimeDir, 'preview-model-id'), 'utf8')
+    if (opts['check-id']) requiredModelId = await readFile(join(runtimeDir, 'preview-model-id'), 'utf8')
   } catch (error) {
     if (opts.check) {
       const code = (error as NodeJS.ErrnoException).code
@@ -111,7 +111,7 @@ async function prepare(vts: Vts): Promise<SessionSetup | undefined> {
   const model = await vts.request('CurrentModel')
   const { modelID, timeSinceModelLoaded } = model
   if (model.modelLoaded !== true || typeof modelID !== 'string' || !modelID ||
-      (previewModelId !== undefined && modelID !== previewModelId) || (modelID !== target && model.modelName !== target)) {
+      (requiredModelId !== undefined && modelID !== requiredModelId) || !matchesVtsModel(runtimeDir, vtsPort, target, model)) {
     interrupted = undefined
     throw Error('VTS target model not loaded')
   }
@@ -313,6 +313,9 @@ async function main() {
         console.log('ready')
         return
       }
+      // Keep a managed session on the first verified ID, even with a legacy
+      // name-only profile. Loading another avatar requires operator confirmation.
+      if (managed) requiredModelId ??= setup.modelID
       await session(vts, setup)
       if (shutdown.signal.aborted) return
       if (!vts.open) throw Error('VTS disconnected or model switched.')
