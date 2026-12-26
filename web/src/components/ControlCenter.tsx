@@ -1,9 +1,10 @@
-import { Component, lazy, Suspense, useEffect, useRef, useState, type ComponentType } from 'react'
+import { Component, lazy, Suspense, useEffect, useRef, useState, useSyncExternalStore, type ComponentType } from 'react'
 import { Activity, History, PanelRightClose, Brain, Database, Frame, ListOrdered, Puzzle, Radio, SlidersHorizontal, UserRound } from 'lucide-react'
 import { QueuePanel } from '../panels/QueuePanel'
 import type { OperatorStores } from '../operatorEntry'
 import type { PanelContext } from '../panels/shared'
 import { ViewportPanel } from '../panels/ViewportPanel'
+import { VtsPanel } from '../panels/VtsPanel'
 import { ModelPanel } from '../panels/ModelPanel'
 import { RoutingPanel } from '../panels/RoutingPanel'
 import { CalibrationPanel } from '../panels/CalibrationPanel'
@@ -57,12 +58,14 @@ export function ControlCenter({
   onCollapsedChange,
 }: ControlCenterProps) {
   const operatorTools = ctx.client.operator && !sandbox
+  const getVts = () => stores.telemetry.getSnapshot().vts
+  const vts = useSyncExternalStore(stores.telemetry.subscribe, getVts, getVts)
   const tabs: TabDef[] = [
-    { id: 'viewport', title: '视口', icon: <Frame className="w-5 h-5" /> },
+    { id: 'viewport', title: vts ? 'VTS' : '视口', icon: <Frame className="w-5 h-5" /> },
     ...(operatorTools ? [{ id: 'queue' as const, title: '队列', icon: <ListOrdered className="w-5 h-5" /> }] : []),
-    { id: 'model', title: '皮套', icon: <UserRound className="w-5 h-5" /> },
+    { id: 'model', title: vts ? '人设' : '皮套', icon: <UserRound className="w-5 h-5" /> },
     { id: 'routing', title: '路由', icon: <Radio className="w-5 h-5" /> },
-    { id: 'calibration', title: '校准', icon: <SlidersHorizontal className="w-5 h-5" /> },
+    ...(!vts ? [{ id: 'calibration' as const, title: '校准', icon: <SlidersHorizontal className="w-5 h-5" /> }] : []),
     ...(stores.thinking !== null ? [{ id: 'thinking' as const, title: '思考', icon: <Brain className="w-5 h-5" /> }] : []),
     ...(stores.memory !== null ? [{ id: 'memory' as const, title: '记忆', icon: <Database className="w-5 h-5" /> }] : []),
     ...(operatorTools ? [
@@ -72,7 +75,8 @@ export function ControlCenter({
     ] : []),
   ]
 
-  const [active, setActiveTab] = useState<TabId>('viewport')
+  const [selected, setActiveTab] = useState<TabId>('viewport')
+  const active = vts && selected === 'calibration' ? 'viewport' : selected
   const [trace, setTrace] = useState('')
   const [modelVisited, setModelVisited] = useState(false)
   const [pluginsVisited, setPluginsVisited] = useState(false)
@@ -168,12 +172,13 @@ export function ControlCenter({
         aria-labelledby={`tab-${tabs[activeIndex].id}`}
         className="studio-panel studio-scroll" data-panel={active}
       >
-        {active === 'viewport' && <ViewportPanel store={stores.viewport} ctx={ctx} visible={!collapsed} />}
+        {active === 'viewport' && (vts ? <VtsPanel status={vts} desktop={desktopControl} />
+          : <ViewportPanel store={stores.viewport} ctx={ctx} visible={!collapsed} />)}
         {active === 'queue' && operatorTools && <QueuePanel store={stores.telemetry}
           openTrace={id => { setTrace(id); setActive('diagnostics') }} />}
         {modelVisited && (
           <div style={{ display: active === 'model' ? 'contents' : 'none' }}>
-            <ModelPanel store={stores.model} client={operatorTools ? ctx.client : undefined} />
+            <ModelPanel store={stores.model} client={operatorTools ? ctx.client : undefined} external={!!vts} desktop={desktopControl} />
           </div>
         )}
         {active === 'routing' && <RoutingPanel store={stores.routing}>
@@ -191,7 +196,7 @@ export function ControlCenter({
         )}
         {active === 'recap' && operatorTools && !collapsed && <LazyRecapPanel ctx={ctx} />}
         {active === 'diagnostics' && operatorTools && !collapsed && (
-          <LazyDiagnosticsPanel ctx={ctx} trace={trace} setTrace={setTrace} pin={diagnosticPin} setPin={setDiagnosticPin} />
+          <LazyDiagnosticsPanel ctx={ctx} external={!!vts} trace={trace} setTrace={setTrace} pin={diagnosticPin} setPin={setDiagnosticPin} />
         )}
       </div>
     </aside>

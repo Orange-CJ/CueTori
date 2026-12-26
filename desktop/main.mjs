@@ -1,4 +1,4 @@
-import { app, BrowserWindow, Menu, dialog, screen, session, shell } from 'electron'
+import { app, BrowserWindow, ipcMain, Menu, dialog, screen, session, shell } from 'electron'
 import { execFile, spawn } from 'node:child_process'
 import { createWriteStream, existsSync } from 'node:fs'
 import { mkdir, readFile } from 'node:fs/promises'
@@ -8,7 +8,7 @@ import { shutdownMs } from '../contracts/shutdown.mjs'
 import { voiceSetupBase } from './setupCheck.mjs'
 import { portableDataDir, readConfigSource, resolveBlivechatPort } from '../server/config-source.mjs'
 import { controlExternalUrl, createOperatorHeaderFilter, exchangeVerifiedSession, probeKernelHealth } from './auth.mjs'
-import { buildManagedKernelArgs, desktopAppArgs, parseDesktopArgs } from './cli.mjs'
+import { buildManagedKernelArgs, buildRelaunchArgs, desktopAppArgs, nativeCheckMessage, parseDesktopArgs, vtsCheckMessage } from './cli.mjs'
 import { desktopExitCode, releaseControlCapture, stopManagedKernel } from './shutdown.mjs'
 
 process.chdir(fileURLToPath(new URL('..', import.meta.url)))
@@ -82,6 +82,41 @@ let managedKernel = null
 let releaseExternalCapture = null
 let kernelLogClosed = Promise.resolve()
 
+let vtsReleaseWarning = false
+let rendererCheck = null
+
+function nodeRuntime() {
+  const env = { ...process.env }
+  const nodeBin = app.isPackaged ? process.execPath :
+    (process.env.NODE_EXE || process.env.npm_node_execpath || 'node').replace(/^"|"$/g, '')
+  if (app.isPackaged) {
+    env.ELECTRON_RUN_AS_NODE = '1'
+    env.PYTHONDONTWRITEBYTECODE = '1'
+  }
+  return { nodeBin, env }
+}
+
+function checkRenderer(target, port, signal) {
+  const { nodeBin, env } = nodeRuntime()
+  const vts = target === 'vts'
+  const checkArgs = vts
+    ? ['--import', 'tsx', 'tools/vts-bridge/main.ts', '--check', '--runtime-dir', runtimeDir, '--stage-port', String(port)]
+    : ['--import', 'tsx', 'server/checkNativeStage.ts', '--runtime-dir', runtimeDir,
+      ...(configPath === undefined ? [] : ['--config', configPath]),
+      ...(explicitPort === null ? [] : ['--port', String(port)])]
+  return new Promise(resolveCheck => {
+    execFile(nodeBin, checkArgs, { env, signal, timeout: 8000, windowsHide: true, killSignal: 'SIGKILL' },
+      (error, stdout) => {
+        if (signal.aborted) return resolveCheck('已取消渲染端切换。')
+        if (error?.killed) return resolveCheck(vts ? 'VTS 预检超时，请检查插件 API 后重试。' : '原生舞台预检超时，请检查角色资源后重试。')
+        const status = stdout.trim()
+        if (!error && status === 'ready') return resolveCheck(null)
+        // Never forward stderr, credentials or arbitrary child output to the page.
+        resolveCheck(vts ? vtsCheckMessage(status, app.isPackaged) : nativeCheckMessage(status))
+      })
+  })
+}
+
 async function forceStop(child) {
   if (process.platform === 'win32') {
     const taskkill = process.env.SystemRoot
@@ -122,9 +157,10 @@ async function waitForClose(pending, name, timeoutMs) {
   }
 }
 
-async function exitApp(code = 0, failure = null) {
+async function exitApp(code = 0, failure = null, relaunchArgs = null) {
   if (shuttingDown) return
   shuttingDown = true
+  rendererCheck?.abort()
   // An attached kernel survives menu quit and app.quit().
   if (code === 0 && releaseExternalCapture) await releaseExternalCapture()
   if (stopRehearsal) {
@@ -139,7 +175,29 @@ async function exitApp(code = 0, failure = null) {
   if (result !== null && result.code !== 0) console.error('desktop.kernel.shutdown', result)
   // Child exit can precede the last pipe reads and the log file's close event.
   await waitForClose(kernelLogClosed, 'desktop.log', 2000)
-  const exitCode = desktopExitCode(code, result)
+  let exitCode = desktopExitCode(code, result)
+  if (vtsReleaseWarning && !failure && exitCode === 0) {
+    dialog.showMessageBoxSync({
+      type: 'warning', title: 'VTS 释放未确认',
+      message: '请在 VTS 中检查嘴部和映射表情。再次使用桥接前，只关闭确认由桥接遗留的表情。',
+      buttons: [relaunchArgs ? '继续切回原生舞台' : '退出桌面'],
+    })
+  }
+  if (relaunchArgs !== null) {
+    // A killed child can have exited without flushing the previous session.
+    if (exitCode !== 0 || result?.code !== 0) {
+      exitCode ||= 1
+      failure = { title: '已取消渲染端切换', message: '托管内核未正常退出，请检查运行目录中的 desktop-kernel.log 后手动启动。' }
+    } else {
+      try {
+        app.relaunch({ args: relaunchArgs })
+      } catch (error) {
+        console.error('desktop.relaunch', String(error))
+        exitCode = 1
+        failure = { title: '桌面重启失败', message: '托管内核已退出，请手动启动桌面。' }
+      }
+    }
+  }
   if (child !== null) console.log(JSON.stringify({
     type: 'desktop.stopped', kernelMs: Math.round(stopped - started),
     logMs: Math.round(performance.now() - stopped), exitCode,
@@ -159,23 +217,19 @@ async function startManagedKernel(port) {
   }
   writeLog(`\n--- desktop launch ${new Date().toISOString()} ---\n`)
 
-  const env = { ...process.env }
-  const nodeBin = app.isPackaged ? process.execPath :
-    (process.env.NODE_EXE || process.env.npm_node_execpath || 'node').replace(/^"|"$/g, '')
-  if (app.isPackaged) {
-    env.ELECTRON_RUN_AS_NODE = '1'
-    env.PYTHONDONTWRITEBYTECODE = '1'
-  }
-
+  const { nodeBin, env } = nodeRuntime()
   const kernelArgs = buildManagedKernelArgs(cli, port)
 
   const child = spawn(nodeBin, kernelArgs, {
     cwd: process.cwd(),
     env,
-    stdio: ['pipe', 'pipe', 'pipe'],
+    stdio: cli.renderer === 'vts' ? ['pipe', 'pipe', 'pipe', 'ipc'] : 'pipe',
     windowsHide: true,
   })
   managedKernel = child
+  if (cli.renderer === 'vts') child.on('message', message => {
+    if (message === 'vts.release_unconfirmed') vtsReleaseWarning = true
+  })
   child.stdin.on('error', error => console.error('desktop.stdin', String(error)))
 
   let spawnError = null
@@ -238,9 +292,16 @@ if (owner) app.whenReady().then(async () => {
   const blivechatOrigin = new URL(`http://127.0.0.1:${blivechatPort}`).origin
   const localSession = session.fromPartition(`persist:live2d-${port}`)
   localSession.setPermissionRequestHandler((_wc, _permission, callback) => callback(false))
+  let usingVts = false
   const probeHealth = async () => {
     const probe = await probeKernelHealth(fetch, origin)
     if (probe.status === 'foreign') throw new Error(`端口 ${port} 已被其他服务占用，无法连接 CueTori 内核。`)
+    if (probe.status === 'ready') {
+      const renderer = probe.renderer ?? 'live2d'
+      if (cli.renderer !== undefined && renderer !== cli.renderer)
+        throw new Error(`端口 ${port} 的内核使用 ${renderer}，与 --renderer ${cli.renderer} 不一致。请关闭旧内核或更换端口。`)
+      usingVts = renderer === 'vts'
+    }
     return probe
   }
 
@@ -346,7 +407,7 @@ if (owner) app.whenReady().then(async () => {
   const stageHeight = Math.floor((stageWidth * 3) / 4)
   const sideBySide = area.width >= stageWidth + 496 && area.height >= 760
   // OBS window sources and capture scripts match these native titles exactly.
-  const stage = new BrowserWindow({
+  const stage = usingVts ? null : new BrowserWindow({
     title: 'Live2D 舞台',
     width: stageWidth,
     height: stageHeight,
@@ -371,7 +432,10 @@ if (owner) app.whenReady().then(async () => {
     show: false,
     backgroundColor: '#f0f4f9',
     alwaysOnTop: true,
-    webPreferences: preferences,
+    webPreferences: {
+      ...preferences,
+      preload: resolve('desktop/control-preload.cjs'),
+    },
   })
   control.once('ready-to-show', () => {
     if (!control.isDestroyed()) control.show()
@@ -421,11 +485,61 @@ if (owner) app.whenReady().then(async () => {
     getSessionToken: () => operatorSessionToken,
   }))
   const demoQuery = demo ? '&demo=1' : ''
+  const controlPage = `${origin}/operator?mode=operator&desktop=1${demoQuery}`
   const pages = [
-    [stage, `${origin}/?mode=obs&desktop=1${demoQuery}`],
-    [control, `${origin}/operator?mode=operator&desktop=1${demoQuery}`],
+    ...(stage ? [[stage, `${origin}/?mode=obs&desktop=1${demoQuery}`]] : []),
+    [control, controlPage],
     [subtitle, `${origin}/subtitle?mode=subtitle&desktop=1`],
   ]
+  let switchingRenderer = false
+  let promptingSetup = false
+  const assertControlSender = event => {
+    if (event.sender !== control.webContents || event.senderFrame !== control.webContents.mainFrame ||
+        event.senderFrame.url !== controlPage) {
+      throw new Error('Invalid desktop control request')
+    }
+  }
+  ipcMain.handle('desktop:renderer-state', event => {
+    assertControlSender(event)
+    const managed = managedKernel !== null
+    return {
+      current: usingVts ? 'vts' : 'live2d',
+      managed,
+      switching: switchingRenderer,
+      launchSource: danmakuSource,
+      ...(managed ? {} : {
+        reason: '当前连接外部内核，无法由桌面端重启；请先停止旧内核，再用 --renderer 参数启动。',
+      }),
+    }
+  })
+  ipcMain.handle('desktop:switch-renderer', async (event, target) => {
+    assertControlSender(event)
+    if (target !== 'live2d' && target !== 'vts') return { ok: false, message: '不支持的渲染端选项。' }
+    if (shuttingDown || switchingRenderer || rendererCheck || promptingSetup) return { ok: false, message: '正在检查或重启，请稍候。' }
+    if (managedKernel === null) {
+      return { ok: false, message: '当前连接外部内核，无法由桌面端重启；请先停止旧内核，再用 --renderer 参数启动。' }
+    }
+    const current = usingVts ? 'vts' : 'live2d'
+    if (target === current) return { ok: false, message: '当前已处于所选渲染端。' }
+    rendererCheck = new AbortController()
+    try {
+      const message = await checkRenderer(target, port, rendererCheck.signal)
+      if (message !== null) return { ok: false, message }
+      if (shuttingDown || rendererCheck.signal.aborted || !managedKernel || control.isDestroyed() ||
+          event.senderFrame !== control.webContents.mainFrame || event.senderFrame.url !== controlPage)
+        return { ok: false, message: '已取消渲染端切换。' }
+    } finally {
+      rendererCheck = null
+    }
+    const relaunchArgs = buildRelaunchArgs(studioArgs, target, app.isPackaged)
+    switchingRenderer = true
+    setImmediate(() => { void exitApp(0, null, relaunchArgs) })
+    return { ok: true }
+  })
+  control.once('closed', () => {
+    ipcMain.removeHandler('desktop:renderer-state')
+    ipcMain.removeHandler('desktop:switch-renderer')
+  })
   for (const [window, page] of pages) {
     window.on('page-title-updated', event => event.preventDefault())
     window.webContents.setWindowOpenHandler(
@@ -454,11 +568,17 @@ if (owner) app.whenReady().then(async () => {
   if (managedKernel === null) releaseExternalCapture = () => !control.isDestroyed() && releaseCapture()
   control.on('close', async event => {
     event.preventDefault()
-    if (shuttingDown) return
-    control.hide()
+    if (shuttingDown || switchingRenderer) return
+    rendererCheck?.abort()
+    // A hidden native control stays alive. VTS exits only after the cancellation has settled.
+    if (stage) control.hide()
     const released = await releaseCapture()
-    if (shuttingDown || control.isDestroyed()) return
+    if (shuttingDown || switchingRenderer || control.isDestroyed()) return
     if (!released) control.show()
+    else if (!stage) {
+      releaseExternalCapture = null
+      void exitApp(0)
+    }
   })
   subtitle.on('close', event => {
     if (shuttingDown) return
@@ -466,8 +586,7 @@ if (owner) app.whenReady().then(async () => {
     subtitle.hide()
   })
   const onStageClose = () => { void exitApp(0) }
-  stage.once('closed', onStageClose)
-  let promptingSetup = false
+  stage?.once('closed', onStageClose)
   const appMenu = Menu.buildFromTemplate([
     {
       label: '窗口',
@@ -525,7 +644,7 @@ if (owner) app.whenReady().then(async () => {
         ...(portableDataDir && !cli.configPath && voiceSetupBase() && managedKernel ? [{
           label: '重启并配置语音…',
           click: async () => {
-            if (promptingSetup || shuttingDown) return
+            if (promptingSetup || shuttingDown || rendererCheck || switchingRenderer) return
             promptingSetup = true
             try {
               if (!voiceSetupBase()) return await dialog.showMessageBox(control, existingConfig)
@@ -563,10 +682,10 @@ if (owner) app.whenReady().then(async () => {
     if (item) item.checked = false
   })
   // Closing the stage can reject loadURL before Electron emits 'closed'.
-  stage.once('close', onStageClose)
+  stage?.once('close', onStageClose)
   await Promise.all(pages.map(([window, page]) => window.loadURL(page)))
   if (shuttingDown) return
-  stage.off('close', onStageClose)
+  stage?.off('close', onStageClose)
   if (!control.isDestroyed() && !control.isVisible()) control.show()
 }).catch(async error => {
   await exitApp(1, { title: 'CueTori 桌面启动失败', message: String(error) })

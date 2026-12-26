@@ -31,10 +31,10 @@ function ms(value: number | null) {
   return value === null ? '—' : value > 0 && value < 1 ? '<1' : String(Math.round(value))
 }
 
-type Selection = { setTrace?: (id: string) => void; pin: string; setPin: (id: string) => void }
+type Selection = { setTrace?: (id: string) => void; pin: string; setPin: (id: string) => void; external?: boolean }
 type Snapshot = { data: OperatorDiagnostics; notice?: string }
 
-export function DiagnosticsReadout({ data, stage, pin, setPin, notice, setTrace }: Snapshot & Selection & { stage: StageModel | null }) {
+export function DiagnosticsReadout({ data, stage, pin, setPin, notice, setTrace, external }: Snapshot & Selection & { stage: StageModel | null }) {
   const { timing: { turns, percentiles }, input, tts, device, memory } = data
   const latest = turns.at(-1)
   const pinned = turns.find(turn => turn.id === pin)
@@ -109,9 +109,11 @@ export function DiagnosticsReadout({ data, stage, pin, setPin, notice, setTrace 
             <div key={key}>{Object.hasOwn(dropNames, key) ? dropNames[key] : key} · {count}</div>
           ))}</dd>
           <dt>记忆写入</dt><dd>{saved}{memory.pending && ' · 待写入'} · 失败 {memory.failures} 次</dd>
-          <dt>内核目标</dt><dd className="diagnostic-path studio-scroll">{data.modelUrl || '未设置'}</dd>
-          <dt>本机舞台</dt><dd className="diagnostic-path studio-scroll">{stage ? stage.renderedUrl || '未加载模型' : '尚未确认'}</dd>
-          {stage?.failedUrl && <><dt>加载失败</dt><dd className="diagnostic-path studio-scroll text-rose-300">{stage.failedUrl}</dd></>}
+          {external ? <><dt>渲染端</dt><dd>VTube Studio · 连接状态见 VTS 页</dd></> : <>
+            <dt>内核目标</dt><dd className="diagnostic-path studio-scroll">{data.modelUrl || '未设置'}</dd>
+            <dt>本机舞台</dt><dd className="diagnostic-path studio-scroll">{stage ? stage.renderedUrl || '未加载模型' : '尚未确认'}</dd>
+            {stage?.failedUrl && <><dt>加载失败</dt><dd className="diagnostic-path studio-scroll text-rose-300">{stage.failedUrl}</dd></>}
+          </>}
           <dt>OBS 页面</dt><dd>自报连接 {data.obsConnections} 个 · 首帧未知</dd>
         </dl>
       </StudioCard>

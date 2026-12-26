@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, parse, resolve } from 'node:path'
 import test from 'node:test'
 import { pathToFileURL } from 'node:url'
-import { buildManagedKernelArgs, desktopAppArgs, parseDesktopArgs } from '../desktop/cli.mjs'
+import { buildManagedKernelArgs, buildRelaunchArgs, desktopAppArgs, parseDesktopArgs, vtsCheckMessage } from '../desktop/cli.mjs'
 import { checkSetup, probe } from '../desktop/setupCheck.mjs'
 import { runVoiceProcess } from '../desktop/voiceProcess.mjs'
 import { voiceTranscript } from '../contracts/rehearsal.mjs'
@@ -80,6 +80,56 @@ test('offline setup reports missing or invalid explicit config without checking 
   const ready = await checkSetup(file)
   assert.equal(ready.find(item => item.id === 'model')?.state, 'attention', 'a JSON file is not GGUF')
   assert.equal(ready.find(item => item.id === 'device')?.state, 'found')
+})
+
+test('renderer selection is opt-in and survives managed desktop launch', () => {
+  const managed = (...args: string[]) => parseLaunchArgs(buildManagedKernelArgs(parseDesktopArgs(args), 8787).slice(3))
+  assert.equal(managed().options.has('--renderer'), false)
+  assert.equal(managed('--renderer=vts').options.get('--renderer'), 'vts')
+  assert.equal(managed('--renderer', 'live2d').options.get('--renderer'), 'live2d')
+  assert.throws(() => managed('--renderer', 'invalid'), /--renderer/)
+  assert.throws(() => parseLaunchArgs(['--renderer', 'invalid']), /--renderer/)
+
+  const sourceRelaunch = buildRelaunchArgs(['--config', 'c.json', '--renderer=vts', '--runtime-dir', 'runtime/custom', '--demo'], 'live2d', false)
+  assert.deepEqual(sourceRelaunch, ['desktop/main.mjs', '--config', 'c.json', '--runtime-dir', 'runtime/custom', '--demo', '--renderer', 'live2d'])
+  const reparsedSource = parseDesktopArgs(desktopAppArgs(['electron', ...sourceRelaunch], false))
+  assert.equal(reparsedSource.renderer, 'live2d')
+  assert.equal(reparsedSource.configPath, 'c.json')
+  assert.equal(reparsedSource.runtimeDir, 'runtime/custom')
+  assert.equal(reparsedSource.demo, true)
+
+  const packagedRelaunch = buildRelaunchArgs(['--renderer', 'live2d', '--port=19888'], 'vts', true)
+  assert.deepEqual(packagedRelaunch, ['--port=19888', '--renderer', 'vts'])
+  const reparsedPackaged = parseDesktopArgs(desktopAppArgs(['CueTori.exe', ...packagedRelaunch], true))
+  assert.equal(reparsedPackaged.renderer, 'vts')
+  assert.equal(reparsedPackaged.explicitPort, '19888')
+
+  assert.throws(() => buildRelaunchArgs([], 'invalid' as 'vts', false), /--renderer/)
+  assert.match(vtsCheckMessage('VTS_TOKEN_MISSING', true), /VTS\.cmd/)
+  assert.match(vtsCheckMessage('VTS_TOKEN_MISSING'), /npm run vts:pair/)
+  assert.doesNotMatch(vtsCheckMessage('unexpected child output'), /unexpected/)
+})
+
+test('native preflight checks the saved character and only requires Core for Live2D', async t => {
+  const dir = await fixtureDir(t)
+  const check = async (expected: string) => {
+    const child = spawn(process.execPath, ['--import', import.meta.resolve('tsx'), resolve('server/checkNativeStage.ts'),
+      '--runtime-dir', dir, '--config', 'test.json'], { cwd: dir, windowsHide: true, timeout: 8000 })
+    let output = ''
+    child.stdout.on('data', chunk => { output += chunk })
+    const [code] = await once(child, 'close')
+    assert.equal(output.trim(), expected)
+    assert.equal(code, expected === 'ready' ? 0 : 1)
+  }
+  await writeFile(join(dir, 'test.json'), JSON.stringify({ modelUrl: 'builtin:cuetori' }))
+  await check('ready')
+  const state = join(dir, 'stage-state.json')
+  await writeFile(state, JSON.stringify({ modelUrl: '/models/example/example.model3.json' }))
+  await check('components')
+  await writeFile(state, JSON.stringify({ modelUrl: '/models/bird/missing.pngtuber.json' }))
+  await check('assets')
+  await writeFile(state, '{')
+  await check('stage')
 })
 
 test('voice creation counts normalized Unicode characters and rejects control tags', () => {

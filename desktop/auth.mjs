@@ -14,7 +14,7 @@ const SERVICE = 'local-live2d-vtuber'
 const PROOF = /^[0-9a-f]{64}$/i
 
 /** @typedef {Partial<Record<'desktop' | 'operator' | 'proof', string>>} HealthProofs */
-/** @typedef {{ danmakuSource: string | null, proofs: HealthProofs } & (
+/** @typedef {{ danmakuSource: string | null, proofs: HealthProofs, renderer?: 'vts' } & (
  *   { status: 'down' | 'starting' | 'ready' } | { status: 'foreign', reason: string }
  * )} KernelHealth */
 
@@ -66,7 +66,8 @@ export async function probeKernelHealth(fetchFn, origin, { nonce, timeoutMs = 80
       if (typeof proof === 'string' && PROOF.test(proof)) proofs[key] = proof
     }
   }
-  return { status: 'ready', danmakuSource: typeof data.danmakuSource === 'string' ? data.danmakuSource : null, proofs }
+  return { status: 'ready', danmakuSource: typeof data.danmakuSource === 'string' ? data.danmakuSource : null, proofs,
+    ...(isRecord(data.vts) ? { renderer: 'vts' } : {}) }
 }
 
 /** @param {string} origin @returns {number | null} */

@@ -2,6 +2,7 @@ import { useState, useSyncExternalStore } from 'react'
 import { FolderOpen, HeartHandshake, Save, Sparkles } from 'lucide-react'
 import { BIRD_MODEL, decodeModelPath } from '../../../contracts/modelAssets.mjs'
 import { Live2DSetup } from './Live2DSetup'
+import { RendererSwitchCard } from './RendererSwitchCard'
 import type { PanelContext } from './shared'
 import type { ModelStore } from '../state/panelStores'
 import {
@@ -13,8 +14,19 @@ import {
   StudioTextarea,
 } from '../ui/primitives'
 
-export function ModelPanel({ store, client }: { store: ModelStore; client?: PanelContext['client'] }) {
+export function ModelPanel({
+  store,
+  client,
+  external,
+  desktop = false,
+}: {
+  store: ModelStore
+  client?: PanelContext['client']
+  external?: boolean
+  desktop?: boolean
+}) {
   const [ready, setReady] = useState(false)
+  const [showSetup, setShowSetup] = useState(false)
   const state = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
 
   const charPct = Math.min(100, (state.personaChars / 3000) * 100)
@@ -24,7 +36,8 @@ export function ModelPanel({ store, client }: { store: ModelStore; client?: Pane
 
   return (
     <>
-      <StudioCard
+      <RendererSwitchCard current={external ? 'vts' : 'live2d'} desktop={desktop} />
+      {!external && <StudioCard
         title="舞台角色"
         icon={<FolderOpen className="w-3.5 h-3.5" />}
         hint="应声雀和 PNG 角色无需 Live2D。自备角色请填 /models/ 下的 .pngtuber.json 或 .model3.json 路径。"
@@ -58,8 +71,11 @@ export function ModelPanel({ store, client }: { store: ModelStore; client?: Pane
           </dl>
           {loadFailed && <AckBanner ack={{ tone: 'err', text: '本机舞台加载目标模型失败，请检查资源后重试。' }} />}
         </div>
-      </StudioCard>
-      {client && <Live2DSetup client={client} onReady={setReady} />}
+      </StudioCard>}
+      {client && external && desktop && !showSetup && (
+        <StudioButton onClick={() => setShowSetup(true)}>检查和安装 Live2D 组件</StudioButton>
+      )}
+      {client && (!external || showSetup) && <Live2DSetup client={client} onReady={setReady} />}
 
       <StudioCard
         title="人设与情绪基线"

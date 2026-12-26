@@ -49,6 +49,7 @@ export function parseDesktopArgs(args) {
   if (demoAudit && noKernel) throw new Error('--demo-audit requires a managed kernel')
   return {
     configPath: options.get('--config'),
+    renderer: options.get('--renderer'),
     manifest,
     runtimeDir,
     rehearsal,
@@ -83,6 +84,7 @@ export function buildManagedKernelArgs(cli, port) {
     cli.runtimeDir,
   ]
   if (cli.explicitPort !== null) kernelArgs.push('--port', String(port))
+  if (cli.renderer !== undefined) kernelArgs.push('--renderer', cli.renderer)
   if (cli.manifest !== undefined) kernelArgs.push('--manifest', cli.manifest)
   if (cli.demo) kernelArgs.push('--demo')
   if (cli.demoAudit) kernelArgs.push('--demo-audit')
@@ -90,4 +92,72 @@ export function buildManagedKernelArgs(cli, port) {
   if (cli.blivechatConfig !== undefined) kernelArgs.push('--blivechat-config', cli.blivechatConfig)
   if (cli.pluginsConfig !== undefined) kernelArgs.push('--plugins-config', cli.pluginsConfig)
   return kernelArgs
+}
+
+const VALUE_OPTIONS = new Set([
+  '--config',
+  '--manifest',
+  '--runtime-dir',
+  '--port',
+  '--plugins-config',
+  '--danmaku-source',
+  '--blivechat-config',
+  '--token-file',
+])
+
+/** @param {string} status @param {boolean} [packaged] */
+export function vtsCheckMessage(status, packaged = false) {
+  switch (status) {
+    case 'ENOENT': return packaged
+      ? '运行目录缺少 vts.json。请按解压目录中的 VTS 指南完成配对和模型探测。'
+      : '运行目录缺少 vts.json。请参考 tools/vts-bridge/README.md 完成配对和模型探测。'
+    case 'VTS_TOKEN_MISSING': return packaged
+      ? '缺少 vts-token。请用 VTS.cmd pair 在同一运行目录配对。'
+      : '缺少 vts-token。请用 npm run vts:pair 在同一运行目录配对。'
+    case 'VTS_TOKEN_INVALID': return '当前运行目录中的 vts-token 格式错误，请核对原文件或备份后重新配对。'
+    case 'VTS_PORT_CONFLICT': return 'vts.json 中的插件 API 端口与内核端口相同，请先修改其中一个端口。'
+    case 'profile': return '请检查当前运行目录中 vts.json 的格式、端口、皮套名称及表情映射。'
+    case 'offline': return '无法连接 VTube Studio，请打开对应实例并核对插件 API 端口。'
+    case 'auth': return 'VTS 鉴权失败，请检查当前实例的插件授权和配对令牌。'
+    case 'model': return '请先在 VTS 中加载 vts.json 指定的皮套。'
+    case 'error': return '无法订阅 VTS 模型变更，请检查插件 API 和 VTS 版本。'
+    case 'mapping': return '请检查 VTS 的 MouthOpen 输入、表情文件名及映射占用。只关闭确认由桥接遗留的表情。'
+    default: return 'VTS 预检失败，请检查运行目录的文件权限和桥接程序。'
+  }
+}
+
+/** @param {string} status */
+export function nativeCheckMessage(status) {
+  switch (status) {
+    case 'components': return '原生角色缺少可用的 Core 或适配器。请在「人设」页点「检查和安装 Live2D 组件」后重试。'
+    case 'assets': return '原生角色资源缺失或校验失败，请检查上次加载的角色文件。'
+    case 'stage': return '无法读取上次的原生舞台状态，请检查当前运行目录的 stage-state.json。'
+    case 'empty': return '尚未选择原生角色。请用 --renderer live2d 启动桌面并在「皮套」页加载角色。'
+    default: return '原生舞台预检失败，请检查启动配置和文件权限。'
+  }
+}
+
+/**
+ * Rebuilds Electron relaunch arguments with an updated --renderer value.
+ * @param {readonly string[]} args Application arguments returned by desktopAppArgs().
+ * @param {'live2d' | 'vts'} renderer
+ * @param {boolean} [packaged]
+ */
+export function buildRelaunchArgs(args, renderer, packaged = false) {
+  if (renderer !== 'live2d' && renderer !== 'vts') {
+    throw new Error('--renderer must be live2d or vts')
+  }
+  const next = packaged ? [] : ['desktop/main.mjs']
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]
+    if (arg === '--renderer') {
+      i++
+      continue
+    }
+    if (arg.startsWith('--renderer=')) continue
+    next.push(arg)
+    if (VALUE_OPTIONS.has(arg) && i + 1 < args.length) next.push(args[++i])
+  }
+  next.push('--renderer', renderer)
+  return next
 }

@@ -21,6 +21,7 @@
     "test:quick": "tsx --test tests/context.test.ts tests/sentence.test.ts tests/tts.test.ts tests/stage.test.ts tests/stage-transitions.test.ts tests/hud.test.ts tests/studio.test.ts",
     "test": "tsx --test --test-timeout=60000 tests/*.test.ts",
     "desktop": "node desktop/launch.mjs",
+    "desktop:vts": "node desktop/launch.mjs --renderer vts",
     "vts:pair": "tsx tools/vts-bridge/main.ts --pair",
     "vts:inspect": "tsx tools/vts-bridge/inspect.ts",
     "vts:check": "tsx tools/vts-bridge/check-spout.ts",

@@ -88,6 +88,16 @@ test('operator renders ten panels and isolates operator tools from viewers and s
   assert.equal(desktop.match(/type="range"/g)?.length, 3)
   assert.match(desktop, /舞台构图/)
   assert.match(desktop, /打断/)
+  bus.emit('health', { ok: true, status: 'ready', faults: [], vts: { state: 'ready', fps: 59 } })
+  const external = renderToStaticMarkup(createElement(OperatorApp, props))
+  assert.match(external, /VTube Studio/)
+  assert.match(external, /59 fps/)
+  assert.match(external, /VTubeStudioSpout/)
+  assert.match(external, /渲染端.*VTS 桥接/s)
+  assert.match(external, /人设/)
+  assert.doesNotMatch(external, /舞台构图|tab-calibration/)
+  bus.emit('health', { ok: true, status: 'ready', faults: [] })
+  assert.match(renderToStaticMarkup(createElement(OperatorApp, props)), /舞台构图/)
   const status = { llm: 'auth_failed', failures: 1, paused: false, busy: false, current: null,
     waiting: [], recentPaid: [], lastReplyAt: null, cooldownMs: 0 } as const
   assert.ok(isOperatorStatus(status))
@@ -140,7 +150,10 @@ test('operator renders ten panels and isolates operator tools from viewers and s
     stores.model.setModelUrl(url)
     return renderToStaticMarkup(createElement(ModelPanel, { store: stores.model, client }))
   }
-  assert.match(modelPanel('/models/a/a.model3.json'), /加载 Live2D 模型前/)
+  const live2dModelHtml = modelPanel('/models/a/a.model3.json')
+  assert.match(live2dModelHtml, /渲染端.*舞台角色.*加载模型/s)
+  assert.match(live2dModelHtml, /图形化切换仅在桌面托管内核下可用/)
+  assert.match(live2dModelHtml, /加载 Live2D 模型前/)
   assert.doesNotMatch(modelPanel('/models/a/a.pngtuber.jso'), /加载 Live2D 模型前/)
   assert.doesNotMatch(modelPanel('builtin:cuetori'), /加载 Live2D 模型前/)
   for (const panel of [
