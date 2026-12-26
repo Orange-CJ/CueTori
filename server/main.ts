@@ -89,6 +89,9 @@ if (manifest) {
   console.log(JSON.stringify({ type: 'runtime.verified', sha256: check.sha256, count: check.count }))
 }
 const runtimeDirectory = await resolveRuntimeDirectory(runtimeDir, replay === null ? undefined : config.room)
+const vts = options.get('--renderer') === 'vts'
+  ? await (await import('./VtsRenderer')).VtsRenderer.load(runtimeDirectory, config.port)
+  : null
 const runtimeLock = await acquireRuntimeLock(runtimeDirectory)
 const blivechatConfigPath = options.get('--blivechat-config') ?? (config.blivechatConfig?.trim() || null)
 const savedMemory = await loadMemory(runtimeDirectory)
@@ -108,7 +111,7 @@ try {
   console.error('settings.load', String(error))
 }
 
-if (config.modelUrl) {
+if (!vts && config.modelUrl) {
   const check = await validateModelAssets(config.modelUrl, modelRoots)
   if (!check.ok) {
     console.error('config.model_invalid', config.modelUrl, check.reason)
@@ -116,7 +119,7 @@ if (config.modelUrl) {
   }
 }
 let initialStageState: StageSync = {}
-try {
+if (!vts) try {
   const disk = JSON.parse(await readFile(`${runtimeDirectory}/stage-state.json`, 'utf8'))
   initialStageState = decodeStageState(disk, config.modelUrl)
 } catch (error) {
@@ -293,6 +296,7 @@ hub = new StandaloneWSServer({
   token,
   metrics,
   onCommand: coordinator.handleCommand,
+  getVtsStatus: vts ? () => vts.status : null,
   voices,
   modelUrl: config.modelUrl,
   demo: demoEnabled ? coordinator.handleDemo : null,
@@ -374,6 +378,23 @@ async function close(): Promise<void> {
     const drained = activeHub === null ? Promise.resolve() : clean('hub.drain', () => activeHub.drainControlWrites())
     const pluginsClosed = pluginHost === null ? Promise.resolve() : drained.then(() => clean('plugins', () => pluginHost.close()))
     const blivechatClosed = clean('blivechat', () => blivechatHost.close())
+    const rendererClosed = vts && clean('vts', async () => {
+      if (await vts.close() !== 'unconfirmed') return
+      console.warn('vts.release_unconfirmed', '请在 VTS 中检查嘴部和映射表情')
+      // Flush this advisory before process.exit(), without letting a lost desktop block cleanup.
+      if (!managed || !process.connected || !process.send) return
+      await new Promise<void>(resolve => {
+        const timeout = setTimeout(() => {
+          console.warn('vts.notify_timeout')
+          resolve()
+        }, 500)
+        process.send!('vts.release_unconfirmed', undefined, undefined, error => {
+          clearTimeout(timeout)
+          if (error) console.warn('vts.notify', String(error))
+          resolve()
+        })
+      }).catch(error => console.warn('vts.notify', String(error)))
+    })
     const input = drained.then(async () => {
       await clean('input', () => inputManager.close())
       const activeRecorder = recorder
@@ -384,6 +405,7 @@ async function close(): Promise<void> {
     await Promise.all([
       clean('tts', () => tts.close()),
       clean('device', () => device.close()),
+      rendererClosed,
       blivechatClosed,
       input,
       pluginsClosed,
@@ -432,6 +454,7 @@ try {
   void blivechatHost.refreshProbe()
   context.resumePendingSummary()
   hub.setTokensReady(true)
+  vts?.start()
   // The optional audio package may be absent. Don't restart a missing interpreter forever.
   if (portableDataDir && config.python === '.venv/Scripts/python.exe' && !existsSync(config.python)) {
     metrics.faults.add('device_down')

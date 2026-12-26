@@ -6,12 +6,14 @@ import { createServer } from 'node:net'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { WebSocketServer } from 'ws'
+import { Metrics } from '../server/Metrics'
+import { StandaloneWSServer } from '../server/StandaloneWSServer'
 import { VtsRenderer } from '../server/VtsRenderer'
 import { Vts } from '../tools/vts-bridge/api'
 import { Driver } from '../tools/vts-bridge/driver'
 import { inspectVts } from '../tools/vts-bridge/inspect'
 import { checkVtsProfile, DEFAULT_MAPPING, parseMapping, readProfile } from '../tools/vts-bridge/profile.mjs'
-import { waitForWorker } from './fixtures'
+import { baseSettings, waitForWorker } from './fixtures'
 import { fixtureDir } from './fixtures/workspace'
 
 const mood = { valence: 0.5, arousal: 0.4 }
@@ -246,3 +248,89 @@ test('vts:inspect reports model identity, supported/missing inputs, expressions 
   model.modelLoaded = false
   await assert.rejects(inspectVts(profile.port, join(dir, 'vts-token')), /加载模型/)
 })
+
+for (const mode of ['slow shutdown', 'expression error', 'api disconnect', 'release refused', 'lost write replies'] as const) {
+  test('managed VTS resets the mouth and recovers expressions on ' + mode, { timeout: 15_000 }, async t => {
+    const { dir, api } = await fixture(t)
+    const stage = new StandaloneWSServer({
+      settings: baseSettings, metrics: new Metrics(), voices: [], token: 'test', modelUrl: '',
+      getVtsStatus: () => ({ state: 'connecting' }), onCommand: async () => {},
+    })
+    await stage.listen(0)
+    t.after(() => stage.close())
+    stage.publish(control)
+    stage.publish({ type: 'playback_start', id: control.id, ts: Date.now(), latencyMs: 0 })
+    let expressionActive = false
+    const replies: Record<string, object> = {
+      Authentication: { authenticated: true },
+      CurrentModel: { modelID: 'test-model', modelName: 'Test Model', modelLoaded: true, timeSinceModelLoaded: 60_000 },
+      InputParameterList: { modelID: 'test-model', modelLoaded: true, defaultParameters: [{ name: 'MouthOpen' }, { name: 'JawOpen' }], customParameters: [] },
+      Statistics: { framerate: 60 },
+    }
+    const events = new EventEmitter()
+    const applied: boolean[] = []
+    let connections = 0
+    const opening = once(events, 'opening')
+    const reset = once(events, 'reset')
+    const recovered = mode === 'api disconnect' ? once(events, 'recovered') : null
+    api.on('connection', ws => {
+      const attempt = ++connections
+      ws.on('message', raw => {
+        const request = JSON.parse(raw.toString())
+        const type = request.messageType.slice(0, -'Request'.length)
+        const send = (messageType: string, data: object) => ws.send(JSON.stringify({ ...request, messageType, data }))
+        if (type === 'ExpressionState') {
+          return send('ExpressionStateResponse', {
+            modelID: 'test-model', modelLoaded: true,
+            expressions: [{ file: 'test.exp3.json', active: expressionActive }],
+          })
+        }
+        if (type === 'ExpressionActivation') {
+          events.emit('opening')
+          if (request.data.active) assert.equal(request.data.fadeTime, DEFAULT_MAPPING.fadeInSec)
+          else assert.equal(request.data.fadeTime, undefined)
+          if (mode === 'release refused' && !request.data.active) return send('APIError', { errorID: 501 })
+          if (mode === 'lost write replies') {
+            applied.push(request.data.active)
+            return
+          }
+          if (mode === 'expression error') return send('APIError', { errorID: 501 })
+          if (mode === 'api disconnect' && attempt === 1) {
+            expressionActive = true
+            applied.push(request.data.active)
+            send('ExpressionActivationResponse', {})
+            setTimeout(() => ws.terminate(), 50)
+            return
+          }
+          setTimeout(() => {
+            if (ws.readyState !== ws.OPEN) return
+            expressionActive = Boolean(request.data.active)
+            applied.push(request.data.active)
+            send('ExpressionActivationResponse', {})
+            if (mode === 'api disconnect' && attempt >= 2 && request.data.active === false) events.emit('recovered')
+          }, mode === 'slow shutdown' ? 1400 : 20)
+          return
+        }
+        if (mode === 'lost write replies' && type === 'InjectParameterData' && request.data.faceFound) return
+        if (type === 'InjectParameterData' && !request.data.faceFound) events.emit('reset', request.data.parameterValues)
+        if (mode === 'api disconnect' && attempt >= 2 && type === 'InjectParameterData') {
+          stage.publish({ type: 'BARGE_IN', id: control.id, reason: 'operator' })
+        }
+        send(type + 'Response', replies[type] ?? {})
+      })
+    })
+    const renderer = await VtsRenderer.load(dir, stage.boundPort)
+    renderer.start()
+    try {
+      await waitForWorker(opening, 6000)
+      if (mode === 'expression error') await waitForWorker(reset, 3000)
+      if (recovered) await waitForWorker(recovered, 8000)
+      const closing = renderer.close()
+      assert.equal(renderer.close(), closing)
+      const unconfirmed = mode === 'release refused' || mode === 'lost write replies'
+      assert.equal(await closing, unconfirmed ? 'unconfirmed' : undefined)
+      assert.deepEqual(applied, mode === 'expression error' ? [] : unconfirmed ? [true] : [true, false])
+      assert.deepEqual(await waitForWorker(reset, 500), [[{ id: 'MouthOpen', value: 0 }, { id: 'JawOpen', value: 0 }]])
+    } finally { await renderer.close() }
+  })
+}

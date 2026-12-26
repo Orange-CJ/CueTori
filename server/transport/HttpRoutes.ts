@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { posix } from 'node:path'
 import { emotionTags, MAX_DEMO_BODY_BYTES, MAX_DEMO_SAMPLES } from '../../contracts/index'
-import type { DemoHandler, DemoRequest, OperatorDiagnostics, StageSync } from '../../contracts/index'
+import type { DemoHandler, DemoRequest, OperatorDiagnostics, StageSync, VtsStatus } from '../../contracts/index'
 import { pluginActions, pluginIdentifierPattern, pluginIdPattern } from '../../contracts/plugin'
 import { isRecapCommand } from '../../contracts/recap'
 import { traceFilters, traceIdPattern } from '../../contracts/trace'
@@ -21,6 +21,7 @@ const equal = (a: string, b: string): boolean =>
   Buffer.byteLength(a) === Buffer.byteLength(b) && timingSafeEqual(Buffer.from(a), Buffer.from(b))
 
 export interface HttpOptions {
+  getVtsStatus?: (() => VtsStatus) | null
   metrics: Metrics
   demo?: DemoHandler | null
   onStageReady?: () => Promise<void> | void
@@ -346,6 +347,7 @@ export class HttpRoutes {
     res.end(JSON.stringify({
       service: SERVICE,
       ...this.options.metrics.health(),
+      ...(this.options.getVtsStatus && { vts: this.options.getVtsStatus() }),
       ...(proof === undefined ? {} : { proof, proofs }),
     }))
   }

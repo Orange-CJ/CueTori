@@ -115,6 +115,7 @@ export function parseOptions(args, names, flags = [], rejectShortOptions = false
  */
 export function parseLaunchArgs(args, mode = 'kernel') {
   const names = ['--config', '--manifest', '--runtime-dir', '--port', '--plugins-config']
+  if (mode === 'kernel' || mode === 'desktop') names.push('--renderer')
   const flags = ['--demo', '--demo-audit']
   if (mode !== 'replay') names.push('--danmaku-source', '--blivechat-config')
   if (mode === 'kernel' || mode === 'replay') names.push('--input', '--speed')
@@ -127,6 +128,9 @@ export function parseLaunchArgs(args, mode = 'kernel') {
 
   // The wrappers require --out=-h for a literal -h, then forward it as two kernel arguments.
   const options = parseOptions(args, names, flags, mode === 'record' || mode === 'replay')
+  const renderer = options.get('--renderer')
+  if (renderer !== undefined && renderer !== 'live2d' && renderer !== 'vts')
+    throw new Error('--renderer must be live2d or vts')
   const port = options.get('--port')
   if (port !== undefined && !/^\d+$/u.test(port)) throw new Error('--port must contain only decimal digits')
   const explicitPort = port === undefined ? undefined : parsePort(Number(port))

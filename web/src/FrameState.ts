@@ -33,10 +33,16 @@ export class FrameStore {
   private turnInitialEmotion: { id: string; tag: EmotionTag; lockedByText: boolean } | null = null
   private readonly playbackEnds = new Map<ServerPayloads['speak_done']['id'], number>()
   private expression: EmotionTag = 'neutral'
+  private readonly unsubs: (() => void)[] = []
   microphone: { rms: number; low: number; high: number } | null = null
   constructor(private readonly bus: Bus, calibration: Calibration, source: 'live' | 'rehearsal' = 'live') {
     this.envelope = new EnvelopePlayer(calibration)
-    bus.on('control', control => {
+    const on: Bus['on'] = (type, handler) => {
+      const off = bus.on(type, handler)
+      this.unsubs.push(off)
+      return off
+    }
+    on('control', control => {
       if (control.id !== this.thinkingId) this.thinkingId = null
       if (this.turnInitialEmotion === null || this.turnInitialEmotion.id !== control.id) {
         this.turnInitialEmotion = {
@@ -51,69 +57,76 @@ export class FrameStore {
       this.control = control
       this.at = performance.now()
     })
-    bus.on('baseline', event => {
+    on('baseline', event => {
       this.control = { ...this.control, mood_baseline: event.mood_baseline }
     })
-    bus.on('gaze', e => {
+    on('gaze', e => {
       this.control = { ...this.control, gaze_target: e.target }
     })
-    bus.on('STATE_THINKING', e => {
+    on('STATE_THINKING', e => {
       this.thinkingId = e.id
     })
     for (const name of ['THINKING_END', 'speech_start'] as const)
-      bus.on(name, e => {
+      on(name, e => {
         if (e.id === this.thinkingId) this.thinkingId = null
       })
-    bus.on('playback_start', e => {
+    on('playback_start', e => {
       if (e.id !== this.control.id) return
       this.thinkingId = null
       const fallbackTag =
         this.turnInitialEmotion?.id === e.id ? this.turnInitialEmotion.tag : this.control.emotion_tag
       this.playbackStarts.push({ id: e.id, tag: e.emotion ?? fallbackTag, at: e.at })
     })
-    bus.on('envelope', e => {
+    on('envelope', e => {
       const serverAnchor = 't_server' in e && typeof e.t_server === 'number' ? e.t_server : Date.now()
       this.envelopeId = e.id
       this.envelope.push(e.frames, e.hopMs, e.ts, serverAnchor, e.frameTimes, e.high)
     })
-    bus.on('visemes', e => {
+    on('visemes', e => {
       const serverAnchor = 't_server' in e && typeof e.t_server === 'number' ? e.t_server : Date.now()
       this.envelopeId = e.id
       this.envelope.pushVisemes(e.frames, serverAnchor)
     })
-    bus.on('speech_end', e => {
+    on('speech_end', e => {
       this.playbackEnds.set(e.id, e.at)
       if (typeof document !== 'undefined' && document.hidden) this.advancePlayback(performance.now())
     })
-    bus.on('BARGE_IN', e => this.endPlayback(e.id))
-    bus.on('speak_done', e => {
+    on('BARGE_IN', e => this.endPlayback(e.id))
+    on('speak_done', e => {
       if (e.ok) this.finishReading(e.id)
       else this.endPlayback(e.id)
     })
-    bus.on('connection', () => {
-      this.finishReading()
-      this.envelope.reset()
-      this.envelopeId = ''
-      this.playbackId = null
-      this.playbackStarts = []
-      this.turnInitialEmotion = null
-      this.playbackEnds.clear()
-      this.setExpression('neutral')
-    })
+    on('connection', () => this.resetPlayback())
     if (typeof document !== 'undefined') {
       // The server clock keeps ticking when the browser suspends animation frames.
-      bus.on('tick', () => {
+      on('tick', () => {
         if (document.hidden) this.advancePlayback(performance.now())
       })
-      document.addEventListener('visibilitychange', () => {
+      const visibility = () => {
         this.advancePlayback(performance.now())
         // Offline playback schedules a whole utterance once. Its remaining frames still have valid timestamps.
         if (!document.hidden && source === 'live') {
           this.envelopeId = ''
           this.envelope.reset()
         }
-      })
+      }
+      document.addEventListener('visibilitychange', visibility)
+      this.unsubs.push(() => document.removeEventListener('visibilitychange', visibility))
     }
+  }
+  dispose(): void {
+    for (const off of this.unsubs.splice(0)) off()
+    this.resetPlayback()
+  }
+  private resetPlayback(): void {
+    this.finishReading()
+    this.envelope.reset()
+    this.envelopeId = ''
+    this.playbackId = null
+    this.playbackStarts = []
+    this.turnInitialEmotion = null
+    this.playbackEnds.clear()
+    this.setExpression('neutral')
   }
   get emotionTag(): EmotionTag {
     return this.expression

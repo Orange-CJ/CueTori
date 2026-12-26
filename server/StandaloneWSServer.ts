@@ -83,6 +83,7 @@ export class StandaloneWSServer {
     onStageReady = () => {},
     getMemoryDirty = null,
     getOperatorStatus = null,
+    getVtsStatus = null,
     getDiagnostics = null,
     pluginHost = null,
     externalEvents = null,
@@ -97,7 +98,7 @@ export class StandaloneWSServer {
     this.settings = settings
     this.stageState = stageState
     this.blivechatHost = blivechatHost
-    this.options = { ...required, demo, llmModel, onStageReady, getMemoryDirty, getOperatorStatus, getDiagnostics, pluginHost, externalEvents, ttsLabel, desktopToken, dev, blivechatAvailable, onStageEvent }
+    this.options = { ...required, demo, llmModel, onStageReady, getMemoryDirty, getOperatorStatus, getVtsStatus, getDiagnostics, pluginHost, externalEvents, ttsLabel, desktopToken, dev, blivechatAvailable, onStageEvent }
     this.routes = new HttpRoutes(this.options, token, {
       stageSnapshot: () => this.stageSnapshot(),
       obsConnections: () => [...this.clients].filter(([ws, state]) => state.obs && ws.readyState === WebSocket.OPEN).length,
@@ -137,13 +138,14 @@ export class StandaloneWSServer {
           role: operator ? 'operator' : 'stage', seq: 0,
           obs: !operator && url.searchParams.get('source') === 'obs',
         })
-        this.send(client, { type: 'health', ...this.options.metrics.health() })
+        this.send(client, this.healthEvent())
         this.send(client, {
           type: 'baseline',
           revision: this.settings.revision,
           mood_baseline: this.settings.mood_baseline,
         })
         if (
+          this.options.getVtsStatus ||
           this.stageState.viewport !== undefined ||
           this.stageState.calibration !== undefined ||
           this.stageState.modelUrl !== undefined ||
@@ -188,6 +190,13 @@ export class StandaloneWSServer {
                 message: `参数校验失败：${error instanceof Error ? error.message : String(error)}`,
               })
             }
+            return
+          }
+          if (frame.type === 'STAGE_SYNC' && this.options.getVtsStatus) {
+            this.send(client, {
+              type: 'ack', requestId: frame.requestId, ok: false, revision: this.settings.revision,
+              message: 'VTS 模式下请在 VTube Studio 中调整皮套和视口。',
+            })
             return
           }
           if (frame.type === 'BARGE_IN') {
@@ -300,7 +309,7 @@ export class StandaloneWSServer {
     if (this.shuttingDown || this.transportClosing !== null || this.closing !== null) return
     this.timer = setInterval(() => {
       this.publish({ type: 'tick', at: Date.now() })
-      this.publish({ type: 'health', ...this.options.metrics.health() })
+      this.publish(this.healthEvent())
       if (this.options.getOperatorStatus && [...this.clients.values()].some(client => client.role === 'operator'))
         this.publish({ type: 'operator_status', ...this.options.getOperatorStatus() }, 'operator')
     }, initial.wsTickMs)
@@ -340,7 +349,13 @@ export class StandaloneWSServer {
       ...(isViewportRequestId(requestId) ? { viewportRequestId: requestId } : {}),
     })
   }
+  private healthEvent() {
+    const { metrics, getVtsStatus } = this.options
+    return { type: 'health' as const, ...metrics.health(), ...(getVtsStatus && { vts: getVtsStatus() }) }
+  }
+
   private stageSnapshot(): StageSync {
+    if (this.options.getVtsStatus) return { modelUrl: '' }
     return { ...this.stageState, modelUrl: this.stageState.modelUrl || this.options.modelUrl }
   }
   stagePlaybackSnapshot(): Payload<ServerPayloads, 'control' | 'playback_start'>[] {
@@ -369,6 +384,9 @@ export class StandaloneWSServer {
     client.send(JSON.stringify({ ...event, seq: ++state.seq, sentAt: now, t_server: now }))
   }
   publish(event: Payload<ServerPayloads>, audience: 'stage' | 'operator' | 'all' = 'all'): void {
+    // Operator commands also publish health between ticks. A missing vts means a switch back to Core.
+    if (event.type === 'health' && !event.vts && this.options.getVtsStatus)
+      event = { ...event, vts: this.options.getVtsStatus() }
     if (
       (event.type === 'control' && event.reasoning_chunk !== undefined) ||
       event.type === 'settings' ||

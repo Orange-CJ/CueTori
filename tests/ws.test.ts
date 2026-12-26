@@ -89,6 +89,45 @@ test('recaps require operator access, reject stale or untrusted marks and stop w
   assert.equal((await post({ action: 'start', id })).status, 503)
 })
 
+test('VTS mode publishes external renderer health, hides native modelUrl and rejects STAGE_SYNC writes', async t => {
+  const vts = { state: 'ready', fps: 60 } as const
+  let writes = 0
+  const server = new StandaloneWSServer({
+    settings: baseSettings, token: 'test', metrics: new Metrics(), voices: [], modelUrl: '/models/native.model3.json',
+    getVtsStatus: () => vts,
+    onCommand: async frame => { if (frame.type === 'STAGE_SYNC') writes++ },
+  })
+  await server.listen(0)
+  t.after(() => server.close())
+  const host = '127.0.0.1:' + server.boundPort
+  const origin = 'http://' + host
+  assert.deepEqual((await (await fetch(origin + '/health')).json()).vts, vts)
+  assert.deepEqual(await (await fetch(origin + '/stage-config')).json(), { modelUrl: '' })
+  const token = await exchangeSession(origin, 'test')
+  const ws = new WebSocket(`ws://${host}/ws?role=operator`, { headers: { Authorization: `Bearer ${token}` } })
+  const messages = on(ws, 'message', { signal: t.signal })
+  try {
+    await once(ws, 'open')
+    // A live source switch publishes a metrics-only health frame between regular ticks.
+    server.publish({ type: 'health', ...new Metrics().health(), danmakuSource: 'blivechat' })
+    ws.send(JSON.stringify({ type: 'STAGE_SYNC', requestId: 'old-control', modelUrl: '' }))
+    const frames = []
+    for await (const [message] of messages) {
+      const frame = JSON.parse(message.toString())
+      frames.push(frame)
+      if (frame.type === 'ack' && frame.requestId === 'old-control') {
+        assert.equal(frame.ok, false)
+        assert.match(frame.message, /VTS/)
+        break
+      }
+    }
+    assert.deepEqual(frames.find(f => f.type === 'health')?.vts, vts)
+    assert.deepEqual(frames.find(f => f.type === 'health' && f.danmakuSource === 'blivechat')?.vts, vts)
+    assert.equal(frames.find(f => f.type === 'stage_sync')?.modelUrl, '')
+    assert.equal(writes, 0)
+  } finally { ws.terminate() }
+})
+
 test('diagnostics require operator auth and count only connected self-reported OBS pages', async t => {
   const metrics = new Metrics()
   const server = new StandaloneWSServer({

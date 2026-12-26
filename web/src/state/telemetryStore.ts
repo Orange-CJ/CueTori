@@ -26,6 +26,7 @@ export interface BadgeState {
 }
 
 export interface TelemetrySnapshot {
+  readonly vts?: ServerPayloads['health']['vts']
   readonly ws: BadgeState
   readonly tts: BadgeState
   readonly device: BadgeState
@@ -97,7 +98,8 @@ export class TelemetryStore {
           globalThis.clearTimeout(this.meterDecay)
           this.meterDecay = undefined
           this.queueRequests.clear()
-          this.patch({ ws: { label: 'WS 重连中', tone: 'err' }, rmsPct: 0, operator: null, queueError: null })
+          this.patch({ ws: { label: 'WS 重连中', tone: 'err' }, rmsPct: 0, operator: null, queueError: null,
+            ...(this.snapshot.vts && { vts: { state: 'connecting' } as const }) })
         }
       }),
       bus.on('operator_status', e => this.patch({ operator: e })),
@@ -116,6 +118,7 @@ export class TelemetryStore {
           : this.snapshot.ws
         this.patch({
           ws: nextWs,
+          vts: e.vts,
           tts: {
             label: faults.has('tts_exit') ? 'TTS 预热/离线' : 'TTS 就绪',
             tone: faults.has('tts_exit') ? 'warn' : 'ok',

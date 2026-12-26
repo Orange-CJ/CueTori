@@ -219,6 +219,29 @@ if (subtitleOnly) {
       revealStage,
     })
     stageController = controller
+    // An existing browser source may survive a kernel restart with a different renderer.
+    let external = false
+    bus.on('health', e => {
+      if (!e.vts) {
+        if (external) location.reload()
+        return
+      }
+      if (external) return
+      external = true
+      stageConfigAbort.abort()
+      controller.close()
+      stageController = null
+      host?.destroy()
+      host = null
+      stage.hidden = true
+      // A surviving OBS source needs subtitles and health only. No renderer drains its pose queue.
+      if (obs) {
+        frames.dispose()
+        if (expressionFrame !== null) cancelAnimationFrame(expressionFrame)
+        expressionFrame = null
+      } else if (expressionFrame === null) startExpressionClock()
+      revealStage()
+    })
 
     if (obs) {
       if (showEmbeddedSubtitle) {

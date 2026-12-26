@@ -1,4 +1,4 @@
-import { emotionTags, initial, timing } from '../../contracts/index'
+import { emotionTags, initial, isVtsStatus, timing } from '../../contracts/index'
 import { decodeStageModelPath } from '../../contracts/modelAssets.mjs'
 import type { ClientFrame, ServerFrame, ServerPayloads, VisemeId } from '../../contracts/index'
 import type { Bus } from './bus'
@@ -71,6 +71,8 @@ function decodePayload(value: Envelope): ServerFrame | null {
     return null
   }
   if (value.type === 'operator_status' && !isOperatorStatus(value)) throw new Error('invalid operator status')
+  if (value.type === 'health' && value.vts !== undefined && !isVtsStatus(value.vts))
+    throw new Error('invalid VTS status')
   if (value.type === 'health' && value.danmakuState !== undefined && !isInputState(value.danmakuState))
     throw new Error('invalid danmaku state')
   if (value.type === 'speak_done' && value.captionOnly !== undefined &&

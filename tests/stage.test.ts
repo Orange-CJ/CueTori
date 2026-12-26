@@ -219,6 +219,29 @@ test('FrameStore drains expired hidden-tab playback on server ticks without rend
   assert.equal(frame(now + 100).emotion.tag, 'happy')
 })
 
+test('retiring an OBS stage discards poses without detaching captions', () => {
+  const { control, start, end, store, bus, queueEnvelope } = setupPlayback()
+  let caption = ''
+  bus.on('text', e => { caption = e.delta })
+  control('old', 'happy')
+  start('old', 50)
+  end('old', 150)
+  queueEnvelope('old')
+  store.dispose()
+  for (let i = 0; i < 1000; i++) {
+    const id = String(i)
+    control(id, 'sad')
+    start(id, i)
+    end(id, i + 20)
+    queueEnvelope(id)
+    bus.emit('text', { id, delta: id })
+  }
+  assert.equal(store['playbackStarts'].length, 0)
+  assert.equal(store['playbackEnds'].size, 0)
+  assert.equal(store.envelope.queued, 0)
+  assert.equal(caption, '999')
+})
+
 test('FrameStore applies the control emotion on the first frame at playback start', () => {
   const { control, start, frame, changes } = setupPlayback()
   control('turn', 'happy')
