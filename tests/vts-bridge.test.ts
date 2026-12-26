@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
-import { execFileSync, spawn } from 'node:child_process'
+import childProcess, { execFileSync, spawn } from 'node:child_process'
 import { EventEmitter, once } from 'node:events'
 import { cp, rm, writeFile } from 'node:fs/promises'
-import { createRequire } from 'node:module'
+import { createRequire, syncBuiltinESMExports } from 'node:module'
 import { createServer } from 'node:net'
 import { dirname, join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { WebSocketServer } from 'ws'
+import { vtsReleaseUnconfirmed } from '../contracts/shutdown.mjs'
 import { Metrics } from '../server/Metrics'
 import { StandaloneWSServer } from '../server/StandaloneWSServer'
 import { VtsRenderer } from '../server/VtsRenderer'
@@ -100,6 +101,46 @@ test('shutdown interrupts a pending VTS handshake', async t => {
   t.after(() => { socket.destroy() })
   controller.abort()
   await assert.rejects(waitForWorker(connecting, 1000), { name: 'AbortError' })
+})
+
+test('bridge shutdown keeps the previous exit until a replacement confirms ready', async t => {
+  const { dir } = await fixture(t)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const children: EventEmitter[] = []
+  const mock = t.mock.method(childProcess, 'spawn', () => {
+    const child = Object.assign(new EventEmitter(), {
+      pid: 1, connected: true, exitCode: null, signalCode: null,
+      send() { child.emit('exit', 0, null) },
+    })
+    children.push(child)
+    return child
+  })
+  syncBuiltinESMExports()
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports() })
+  for (const [code, signal] of [[1, null], [null, 'SIGTERM'], [vtsReleaseUnconfirmed, null], [0, null]] as const) {
+    for (const phase of ['backoff', 'connecting', 'ready']) {
+      const renderer = await VtsRenderer.load(dir, 1)
+      renderer.start()
+      const first = children.at(-1)!
+      first.emit('message', { state: 'ready' })
+      first.emit('exit', code, signal)
+      const count = children.length
+      if (phase !== 'backoff') {
+        t.mock.timers.tick(10_000)
+        assert.equal(children.length, count + 1)
+        children.at(-1)!.emit('message', { state: phase })
+        first.emit('message', { state: 'ready' })
+      }
+      first.emit('close', code, signal)
+      const closing = renderer.close()
+      assert.equal(renderer.close(), closing)
+      if (phase === 'ready') assert.equal(await closing, undefined)
+      else if (code === 0 || code === vtsReleaseUnconfirmed) assert.equal(await closing, 'unconfirmed')
+      else await assert.rejects(closing, /did not stop cleanly/)
+      t.mock.timers.tick(10_000)
+      assert.equal(children.length, phase === 'backoff' ? count : count + 1)
+    }
+  }
 })
 
 test('bridge stop cannot report success after a forced or abnormal exit', async t => {

@@ -8,6 +8,8 @@ import { checkVtsProfile } from '../tools/vts-bridge/profile.mjs'
 export class VtsRenderer {
   private child?: ChildProcess
   private retry?: NodeJS.Timeout
+  // A replacement can stop cleanly before it has validated the model and injected a frame.
+  private pendingExit?: Error | 'unconfirmed'
   private closing?: Promise<void | 'unconfirmed'>
   status: VtsStatus = { state: 'connecting' }
 
@@ -33,13 +35,15 @@ export class VtsRenderer {
       child.on('message', message => {
         if (this.closing || child !== this.child) return
         if (!isVtsStatus(message)) return console.error('vts.invalid_status')
+        if (message.state === 'ready') this.pendingExit = undefined
         this.status = { state: message.state, fps: message.fps }
       })
       // The parent can lose IPC without receiving close. Reap each generation once.
       const finished = (code: number | null, signal: NodeJS.Signals | null) => {
         if (this.child !== child) return
         this.child = undefined
-        if (!this.closing) this.restart(`exit ${code} ${signal}`)
+        if (child.pid) this.recordExit(code, signal)
+        this.restart(`exit ${code} ${signal}`)
       }
       child.once('exit', finished)
       child.once('close', finished)
@@ -51,6 +55,8 @@ export class VtsRenderer {
   }
 
   private restart(reason: string) {
+    // Even a zero exit before our stop request leaves release unconfirmed.
+    this.pendingExit ??= 'unconfirmed'
     this.status = { state: 'error' }
     console.error('vts.restart', reason)
     this.retry = setTimeout(() => this.start(), 10_000).unref()
@@ -60,18 +66,26 @@ export class VtsRenderer {
     return this.closing ??= this.stop()
   }
 
+  private recordExit(code: number | null, signal: NodeJS.Signals | null, forced = false) {
+    if (forced || signal || (code !== 0 && code !== vtsReleaseUnconfirmed))
+      this.pendingExit = Error(`VTS bridge did not stop cleanly (code=${code}, signal=${signal}, forced=${forced})`)
+    else if (code === vtsReleaseUnconfirmed) this.pendingExit ??= 'unconfirmed'
+  }
+
   private async stop(): Promise<void | 'unconfirmed'> {
     clearTimeout(this.retry)
     const child = this.child
-    // During the retry delay the previous child can no longer confirm cleanup.
-    if (!child?.pid) return this.status.state === 'error' ? 'unconfirmed' : undefined
-    let forced = false
-    const result = (code: number | null, signal: NodeJS.Signals | null) => {
-      if (forced || signal || (code !== 0 && code !== vtsReleaseUnconfirmed))
-        throw Error(`VTS bridge did not stop cleanly (code=${code}, signal=${signal}, forced=${forced})`)
-      if (code === vtsReleaseUnconfirmed) return 'unconfirmed' as const
+    this.child = undefined // Shutdown owns this child now, including synchronous exit events.
+    if (child?.pid) {
+      if (child.exitCode !== null || child.signalCode !== null) this.recordExit(child.exitCode, child.signalCode)
+      else await this.stopChild(child)
     }
-    if (child.exitCode !== null || child.signalCode !== null) return result(child.exitCode, child.signalCode)
+    if (this.pendingExit instanceof Error) throw this.pendingExit
+    return this.pendingExit
+  }
+
+  private async stopChild(child: ChildProcess) {
+    let forced = false
     const [code, signal] = await new Promise<[number | null, NodeJS.Signals | null]>((resolve, reject) => {
       const done = (code: number | null, signal: NodeJS.Signals | null) => {
         clearTimeout(timer)
@@ -108,6 +122,6 @@ export class VtsRenderer {
         }
       }
     })
-    return result(code, signal)
+    this.recordExit(code, signal, forced)
   }
 }
