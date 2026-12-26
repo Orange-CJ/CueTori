@@ -9,6 +9,9 @@ export const shutdownMs = Object.freeze({
   finalWrites: 3_000,
 })
 
+// Bridge child only. The kernel still owns its own exit code and write guarantees.
+export const vtsReleaseUnconfirmed = 20
+
 // Control drain precedes input shutdown. Turn and audio shutdown run alongside them.
 // Leave time for memory.drain() and its delayed retry even on the Windows kill-tree path.
 export function kernelGraceMs(audit = false) {

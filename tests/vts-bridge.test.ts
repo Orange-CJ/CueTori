@@ -1,7 +1,18 @@
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { spawn } from 'node:child_process'
+import { EventEmitter, once } from 'node:events'
+import { rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:net'
+import { join } from 'node:path'
+import test, { type TestContext } from 'node:test'
+import { WebSocketServer } from 'ws'
+import { VtsRenderer } from '../server/VtsRenderer'
+import { Vts } from '../tools/vts-bridge/api'
 import { Driver } from '../tools/vts-bridge/driver'
-import { DEFAULT_MAPPING, parseMapping } from '../tools/vts-bridge/profile.mjs'
+import { inspectVts } from '../tools/vts-bridge/inspect'
+import { checkVtsProfile, DEFAULT_MAPPING, parseMapping, readProfile } from '../tools/vts-bridge/profile.mjs'
+import { waitForWorker } from './fixtures'
+import { fixtureDir } from './fixtures/workspace'
 
 const mood = { valence: 0.5, arousal: 0.4 }
 const control = { type: 'control', id: 'turn', ...mood, mood_baseline: mood, emotion_tag: 'happy',
@@ -35,6 +46,131 @@ test('VTS mouth expiry follows playout, while cutoff cancels even buffered frame
   assert.throws(() => send('tick', { seq: 100 }), /sequence/)
 })
 
+async function fixture(t: TestContext) {
+  const dir = await fixtureDir(t, 'vtuber-bridge-')
+  const api = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+  await once(api, 'listening')
+  t.after(() => {
+    for (const client of api.clients) client.terminate()
+    api.close()
+  })
+  const address = api.address()
+  assert.ok(address && typeof address !== 'string')
+  const profile = { model: 'test-model', port: address.port, expressions: { happy: 'test.exp3.json' } }
+  await writeFile(join(dir, 'vts.json'), JSON.stringify(profile))
+  await writeFile(join(dir, 'vts-token'), 'offline-fixture')
+  return { dir, api, profile }
+}
+
+test('shutdown interrupts a pending VTS handshake', async t => {
+  const server = createServer()
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => { server.close() })
+  const address = server.address()
+  assert.ok(address && typeof address !== 'string')
+  const controller = new AbortController()
+  const accepted = once(server, 'connection', { signal: t.signal })
+  const connecting = Vts.connect(address.port, controller.signal)
+  const [socket] = await accepted
+  t.after(() => { socket.destroy() })
+  controller.abort()
+  await assert.rejects(waitForWorker(connecting, 1000), { name: 'AbortError' })
+})
+
+test('bridge stop cannot report success after a forced or abnormal exit', async t => {
+  const { dir } = await fixture(t)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const forced of [false, true]) {
+    const renderer = await VtsRenderer.load(dir, 1)
+    const child = Object.assign(new EventEmitter(), {
+      pid: 1, exitCode: null, signalCode: null, connected: true,
+      send() { if (!forced) child.emit('exit', 1, null) },
+      kill() { child.emit('exit', 0, null) },
+    })
+    Object.assign(renderer, { child })
+    const stopped = assert.rejects(renderer.close(), /did not stop cleanly/)
+    if (forced) t.mock.timers.tick(6000)
+    await stopped
+  }
+})
+
+test('VTS profile bounds, mapping validation, and preflight codes fail before launch', async t => {
+  const { dir, profile } = await fixture(t)
+  const original = await readProfile(dir)
+  assert.equal(original.bufferMs, 15)
+  assert.deepEqual(original.mapping, DEFAULT_MAPPING)
+  await checkVtsProfile(dir, profile.port === 8787 ? 8788 : 8787)
+  await assert.rejects(checkVtsProfile(dir, profile.port), { code: 'VTS_PORT_CONFLICT' })
+  await assert.rejects(VtsRenderer.load(dir, profile.port), /ports must differ/)
+  for (const value of ['', '   \r\n', 'a'.repeat(65), 'not a token']) {
+    await writeFile(join(dir, 'vts-token'), value)
+    await assert.rejects(checkVtsProfile(dir, 1), { code: 'VTS_TOKEN_INVALID' })
+  }
+  await rm(join(dir, 'vts-token'))
+  await assert.rejects(checkVtsProfile(dir, profile.port === 8787 ? 8788 : 8787), { code: 'VTS_TOKEN_MISSING' })
+
+  const custom = parseMapping({ mouthOpenScale: 0.4, voicedCornerLift: true, fadeInSec: 0.35 })
+  assert.equal(custom.mouthOpenScale, 0.4)
+  assert.equal(custom.voicedCornerLift, true)
+  assert.equal(custom.fadeInSec, 0.35)
+  const warn = t.mock.method(console, 'warn', () => {})
+  assert.deepEqual(parseMapping({ fadeOutSec: 0.35 }), DEFAULT_MAPPING)
+  assert.match(warn.mock.calls[0].arguments[0], /fadeOutSec/)
+  assert.equal(custom.browCenter, DEFAULT_MAPPING.browCenter)
+
+  for (const invalid of [
+    { bufferMs: 201 },
+    { expressions: { happy: '../test.exp3.json' } },
+    { expressions: { neutral: 'test.exp3.json' } },
+    { mapping: { unknownKey: 1 } },
+    { mapping: { mouthOpenScale: 0 } },
+    { mapping: { voicedCornerLift: 'yes' } },
+  ]) {
+    await writeFile(join(dir, 'vts.json'), JSON.stringify({ ...profile, ...invalid }))
+    await assert.rejects(readProfile(dir), /bufferMs|expression binding|mapping/)
+  }
+})
+
+test('desktop VTS preflight validates a live model without pairing, driving or taking expressions', async t => {
+  const { dir, api } = await fixture(t)
+  const requests: string[] = []
+  const replies = {
+    Authentication: { authenticated: true },
+    EventSubscription: {},
+    CurrentModel: { modelLoaded: true, modelID: 'test-model' },
+    InputParameterList: { modelID: 'test-model', modelLoaded: true, defaultParameters: [{ name: 'MouthOpen' }], customParameters: [] },
+    ExpressionState: { modelID: 'test-model', modelLoaded: true, expressions: [{ file: 'test.exp3.json', active: false }] },
+  }
+  api.on('connection', ws => ws.on('message', raw => {
+    const req = JSON.parse(raw.toString())
+    const type = req.messageType.slice(0, -'Request'.length) as keyof typeof replies
+    requests.push(type)
+    ws.send(JSON.stringify({ ...req, messageType: type + 'Response', data: replies[type] }))
+  }))
+  const check = async (status: string) => {
+    requests.length = 0
+    const closed = once(api, 'connection').then(([socket]) => once(socket, 'close'))
+    const child = spawn(process.execPath, ['--import', 'tsx', 'tools/vts-bridge/main.ts',
+      '--check', '--runtime-dir', dir, '--stage-port', '1'], { windowsHide: true, timeout: 8000 })
+    let output = ''
+    child.stdout.on('data', chunk => { output += chunk })
+    const [code] = await once(child, 'close')
+    assert.equal(output.trim(), status)
+    assert.equal(code, status === 'ready' ? 0 : 1)
+    assert.equal((await waitForWorker(closed, 1000))[0], 1000)
+    assert.deepEqual(requests, Object.keys(replies).slice(0, requests.length))
+  }
+  await check('ready')
+  assert.deepEqual(requests, Object.keys(replies))
+  replies.ExpressionState.expressions[0].active = true
+  await check('mapping')
+  replies.CurrentModel.modelID = 'other'
+  await check('model')
+  replies.Authentication.authenticated = false
+  await check('auth')
+})
+
 test('custom declarative mapping scales outputs and optional voiced corner lift clears on cutoff', t => {
   let now = 0
   t.mock.method(performance, 'now', () => now)
@@ -58,4 +194,55 @@ test('custom declarative mapping scales outputs and optional voiced corner lift 
   assert.ok(b.MouthSmile > a.MouthSmile)
   tuned.receive({ type: 'BARGE_IN', id: 'turn', seq: 4, t_server: now })
   assert.equal(tuned.sample().cutoff, true)
+})
+
+test('vts:inspect reports model identity, supported/missing inputs, expressions and suggested profile', async t => {
+  const { dir, api, profile } = await fixture(t)
+  const model = { modelLoaded: true, modelID: 'model-42', modelName: 'Sample Avatar' }
+  let expressionModel = model.modelID
+  api.on('connection', ws => ws.on('message', raw => {
+    const request = JSON.parse(raw.toString())
+    const type = request.messageType.slice(0, -'Request'.length)
+    const send = (data: object) => ws.send(JSON.stringify({ ...request, messageType: type + 'Response', data }))
+    if (type === 'Authentication') return send({ authenticated: true })
+    if (type === 'CurrentModel') return send(model)
+    if (type === 'InputParameterList') {
+      return send({
+        ...model, defaultParameters: [
+          { name: 'MouthOpen', min: 0, max: 1, defaultValue: 0 },
+          { name: 'Brows', min: 0, max: 1, defaultValue: 0.5 },
+        ],
+        customParameters: [],
+      })
+    }
+    if (type === 'ExpressionState') {
+      assert.equal(request.data.details, true)
+      return send({
+        ...model, modelID: expressionModel,
+        expressions: [
+          { file: 'blush.exp3.json', active: false, usedInHotkeys: [], autoDeactivateAfterSeconds: false },
+          { file: 'busy.exp3.json', active: true, usedInHotkeys: [{ id: 'hk1' }], autoDeactivateAfterSeconds: true },
+        ],
+      })
+    }
+    send({})
+  }))
+  const report = await inspectVts(profile.port, join(dir, 'vts-token'))
+  assert.deepEqual(report.model, { loaded: true, modelID: 'model-42', modelName: 'Sample Avatar' })
+  assert.deepEqual(report.supportedInputs.map(p => p.name), ['MouthOpen', 'Brows'])
+  assert.ok(report.missingInputs.includes('JawOpen'))
+  assert.equal(report.expressions.length, 2)
+  assert.equal(report.expressions[1].usedInHotkeys, true)
+  assert.deepEqual(report.suggestedProfile, {
+    model: 'model-42',
+    port: profile.port,
+    bufferMs: 15,
+    expressions: {},
+  })
+  assert.equal(report.inputScope, 'vts-tracking-parameters')
+  assert.doesNotMatch(JSON.stringify(report), /hk1|offline-fixture/)
+  expressionModel = 'switched'
+  await assert.rejects(inspectVts(profile.port, join(dir, 'vts-token')), /model changed/)
+  model.modelLoaded = false
+  await assert.rejects(inspectVts(profile.port, join(dir, 'vts-token')), /加载模型/)
 })

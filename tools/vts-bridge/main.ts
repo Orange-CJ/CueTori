@@ -1,0 +1,329 @@
+// Standalone process. Never import this module into the live server or a browser stage.
+import { lstat, readFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { parseArgs } from 'node:util'
+import { once } from 'node:events'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { WebSocket } from 'ws'
+import { isVtsStatus, type VtsStatus } from '../../contracts/index'
+import { vtsReleaseUnconfirmed } from '../../contracts/shutdown.mjs'
+import { DEFAULT_MAPPING, checkVtsProfile, expressionMap, readProfile } from './profile.mjs'
+import { bridgeSocketOptions, checkResponseModel, Vts, VtsApiError } from './api'
+import { Driver } from './driver'
+
+const { values: opts } = parseArgs({ options: {
+  'runtime-dir': { type: 'string' }, 'vts-port': { type: 'string' },
+  'stage-port': { type: 'string', default: '8787' },
+  'buffer-ms': { type: 'string' }, managed: { type: 'boolean' },
+  'token-file': { type: 'string' }, model: { type: 'string' },
+  expressions: { type: 'string' }, pair: { type: 'boolean' }, trace: { type: 'boolean' },
+  check: { type: 'boolean' },
+} })
+// IPC may already have disappeared while Node was loading the module graph.
+const managed = opts.managed === true
+const shutdown = new AbortController()
+for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => shutdown.abort())
+if (managed || process.send) {
+  process.on('message', message => { if (message === 'stop') shutdown.abort() })
+  process.once('disconnect', () => shutdown.abort())
+  if (!process.connected) shutdown.abort()
+}
+if (managed && (!opts['runtime-dir'] || opts.pair)) throw Error('Managed bridge requires a runtime directory and cannot pair')
+
+if (opts.check && (!opts['runtime-dir'] || opts.pair || managed))
+  throw Error('Preflight requires --runtime-dir and cannot pair or drive the stage')
+
+function integer(raw: string, min: number, max: number) {
+  if (!/^\d+$/.test(raw) || +raw < min || +raw > max) throw Error('Invalid numeric option')
+  return +raw
+}
+const stagePort = integer(opts['stage-port'], 1, 65535)
+const runtimeDir = opts['runtime-dir'] ?? (opts.pair && !opts['token-file'] ? 'runtime' : undefined)
+// Pairing may run before vts.json exists, allowing --runtime-dir with --vts-port.
+const forbiddenWithRuntime = opts.pair
+  ? [opts.model, opts['token-file'], opts['buffer-ms'], opts.expressions]
+  : [opts.model, opts['token-file'], opts['buffer-ms'], opts['vts-port'], opts.expressions]
+if (runtimeDir !== undefined && forbiddenWithRuntime.some(value => value !== undefined)) {
+  throw Error('Use either --runtime-dir or individual VTS options')
+}
+let profile: Awaited<ReturnType<typeof readProfile>> | null = null
+if (runtimeDir !== undefined && (!opts.pair || opts['vts-port'] === undefined)) {
+  try {
+    profile = opts.check ? await checkVtsProfile(runtimeDir, stagePort) : await readProfile(runtimeDir)
+  } catch (error) {
+    if (opts.check) {
+      const code = (error as NodeJS.ErrnoException).code
+      console.log(code ?? 'profile')
+      throw Error('VTS preflight failed')
+    }
+    if (!opts.pair || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+}
+const vtsPort = opts['vts-port'] !== undefined
+  ? integer(opts['vts-port'], 1, 65535)
+  : (profile?.port ?? 8001)
+const buffer = profile?.bufferMs ?? integer(opts['buffer-ms'] ?? '15', 0, 200)
+const target = profile?.model ?? opts.model
+const file = profile?.tokenFile ?? (runtimeDir !== undefined ? join(runtimeDir, 'vts-token') : opts['token-file'])
+if (!file || (!opts.pair && !target)) throw Error('Supply --token-file and either --model or --pair')
+if (!opts.pair && vtsPort === stagePort) throw Error('VTS and stage ports must differ')
+const tokenFile: string = file
+if (opts.pair && await lstat(file).catch(error => { if (error.code !== 'ENOENT') throw error }))
+  throw Error('Refusing to overwrite existing VTS token')
+const bindings = profile?.bindings ?? expressionMap(opts.expressions ? JSON.parse(await readFile(opts.expressions, 'utf8')) : {})
+const mapping = profile?.mapping ?? DEFAULT_MAPPING
+let phase: VtsStatus['state'] = 'offline'
+let releaseUnconfirmed = false
+function report(status: VtsStatus) {
+  if (!managed || shutdown.signal.aborted) return
+  if (!process.connected) return shutdown.abort()
+  process.send?.(status, undefined, undefined, error => {
+    if (!error) return
+    console.error('bridge.ipc', String(error))
+    shutdown.abort()
+  })
+}
+
+function trace(type: string, data: object) {
+  if (opts.trace) console.log(JSON.stringify({ at: Date.now(), type, ...data }))
+}
+
+// ExpressionState has no owner ID. Carry only an acknowledged activation across
+// a short outage in this process, never across a model reload or a cold start.
+const recoveryMs = 15_000
+type Activation = { file: string; activatedAt: number }
+type SessionSetup = { modelName: string; modelID: string; available: Set<string>; resume?: Activation }
+let interrupted: (Activation & { modelID: string; expiresAt: number }) | undefined
+
+async function prepare(vts: Vts): Promise<SessionSetup | undefined> {
+  phase = 'auth'
+  await vts.authenticate(tokenFile, opts.pair)
+  if (opts.pair) {
+    console.info('VTS 已配对。请用同一运行目录和端口探测模型。')
+    return
+  }
+  phase = 'error'
+  await vts.request('EventSubscription', { eventName: 'ModelLoadedEvent', subscribe: true, config: {} })
+  phase = 'model'
+  const model = await vts.request('CurrentModel')
+  const { modelID, timeSinceModelLoaded } = model
+  if (model.modelLoaded !== true || typeof modelID !== 'string' || !modelID ||
+      (modelID !== target && model.modelName !== target)) {
+    interrupted = undefined
+    throw Error('VTS target model not loaded')
+  }
+  // A reload can reuse the same ID. The current model must predate the original activation.
+  if (interrupted && (modelID !== interrupted.modelID || typeof timeSinceModelLoaded !== 'number' ||
+      !Number.isFinite(timeSinceModelLoaded) || timeSinceModelLoaded <= performance.now() - interrupted.activatedAt))
+    interrupted = undefined
+  phase = 'mapping'
+  const inputs = await vts.request('InputParameterList')
+  checkResponseModel(inputs, modelID)
+  if (!Array.isArray(inputs.defaultParameters) || !Array.isArray(inputs.customParameters))
+    throw Error('Invalid VTS input list')
+  const available = new Set([...inputs.defaultParameters, ...inputs.customParameters].map(p => p.name))
+  if (!available.has('MouthOpen')) throw Error('Missing MouthOpen')
+  let resume: Activation | undefined
+  if (bindings.size) {
+    const state = await vts.request('ExpressionState')
+    const prior = interrupted
+    interrupted = undefined
+    checkResponseModel(state, modelID)
+    if (!Array.isArray(state.expressions))
+      throw Error('Invalid VTS expression state')
+    for (const f of bindings.values()) {
+      const entry = state.expressions.find(e => e?.file === f)
+      if (entry?.active === false) continue
+      if (entry?.active === true && prior?.file === f && performance.now() < prior.expiresAt &&
+          !entry.deactivateWhenKeyIsLetGo && !entry.autoDeactivateAfterSeconds) {
+        resume = prior
+        continue
+      }
+      throw Error('Expression missing or already in use: ' + f)
+    }
+  }
+  return { modelName: String(model.modelName ?? modelID), modelID, available, resume }
+}
+
+async function session(vts: Vts, setup: SessionSetup) {
+  phase = 'error'
+  const { modelName, modelID, available } = setup
+  const driver = new Driver(buffer, mapping)
+  const stage = new WebSocket('ws://127.0.0.1:' + stagePort + '/ws?role=stage',
+    { ...bridgeSocketOptions, maxPayload: 512 * 1024 })
+  let confirmed = !managed
+  let last = performance.now()
+  // The fresh stage snapshot can keep the same expression or release it on the first tick.
+  let owned = setup.resume
+  let activationUnconfirmed = false
+  async function change(next: string | undefined, cutoff: boolean) {
+    if (owned?.file === next) return
+    if (owned) {
+      // VTS reuses the activation fade for release. Do not promise an independent fade-out.
+      const expressionFile = owned.file
+      await vts.request('ExpressionActivation', { expressionFile, active: false })
+      owned = undefined
+      trace('expression', { expressionFile, active: false, cutoff })
+      // Read the current emotion on the next tick. A cutoff may have arrived during the RPC.
+    } else if (next) {
+      const activatedAt = performance.now()
+      try {
+        await vts.request('ExpressionActivation', { expressionFile: next, active: true, fadeTime: mapping.fadeInSec })
+      } catch (error) {
+        // A lost response is ambiguous. Never deactivate an expression without ownership.
+        activationUnconfirmed = !(error instanceof VtsApiError)
+        throw error
+      }
+      owned = { file: next, activatedAt }
+      trace('expression', { expressionFile: next, active: true, fadeTime: mapping.fadeInSec })
+    }
+  }
+  stage.on('error', error => { if (!shutdown.signal.aborted) console.error('stage.socket', error.message) })
+  stage.on('message', raw => {
+    if (stage.readyState !== WebSocket.OPEN) return
+    try {
+      const event = JSON.parse(raw.toString())
+      // Health is the first stage frame, also after a reconnect to a reused port.
+      if (!confirmed) {
+        if (event.type !== 'health' || !isVtsStatus(event.vts)) throw Error('Expected a VTS kernel')
+        confirmed = true
+      }
+      driver.receive(event)
+      last = performance.now()
+      if (['playback_start', 'speech_end', 'BARGE_IN'].includes(event.type))
+        trace('stage', { name: event.type, turn: event.id })
+    } catch (error) {
+      console.error('stage.protocol', String(error))
+      stage.terminate()
+    }
+  })
+
+  let injection: Promise<void> | undefined
+  let expression: Promise<void> | undefined
+  let failure: unknown
+  let injected = false
+  let injectionUnconfirmed = false
+  let nextStats = 0
+  let stopped = false
+  async function resetMouth() {
+    await injection
+    if (!injected && !injectionUnconfirmed) return true
+    if (!vts.open) return false
+    const parameterValues = ['MouthOpen', 'JawOpen'].filter(id => available.has(id)).map(id => ({ id, value: 0 }))
+    await vts.request('InjectParameterData', { mode: 'set', parameterValues }, 500)
+    return true
+  }
+  async function releaseExpression() {
+    await expression
+    if (vts.open) await change(undefined, true)
+    else if (owned) console.warn('VTS disconnected, check expression:', owned.file)
+  }
+  try {
+    try { await once(stage, 'open', { signal: shutdown.signal }) }
+    catch { return } // The stage socket error handler already reported the failure.
+    while (!shutdown.signal.aborted && stage.readyState === WebSocket.OPEN && vts.open) {
+      if (failure) throw failure
+      if (performance.now() - last > 4000) {
+        console.warn('stage.timeout')
+        break
+      }
+      if (!confirmed) { await sleep(16); continue }
+      const frame = driver.sample()
+      // One outstanding write per channel. Drop obsolete samples instead of buffering trajectories.
+      const next = bindings.get(frame.emotion)
+      if (!expression && owned?.file !== next) {
+        expression = change(next, frame.cutoff).catch(error => { failure ??= error }).finally(() => { expression = undefined })
+      }
+      if (!injection) {
+        const parameterValues = Object.entries(frame.params).filter(([id]) => available.has(id))
+          .map(([id, value]) => ({ id, value }))
+        const start = Date.now()
+        injection = vts.request('InjectParameterData', { faceFound: true, mode: 'set', parameterValues }, 600)
+          .then(() => {
+            if (!injected) {
+              injected = true
+              console.info('bridge.ready', modelName, 'buffer', buffer, 'ms')
+              report({ state: 'ready' })
+            }
+            trace('injected', { start, turn: frame.turn, emotion: frame.emotion,
+              mouth: frame.params.MouthOpen, smile: frame.params.MouthSmile, brows: frame.params.Brows })
+          })
+          .catch(error => {
+            injectionUnconfirmed = !(error instanceof VtsApiError)
+            failure ??= error
+          }).finally(() => { injection = undefined })
+      }
+      if (managed && injected && performance.now() >= nextStats) {
+        nextStats = performance.now() + 3000
+        void vts.request('Statistics').then(({ framerate }) => {
+          if (typeof framerate !== 'number' || !Number.isFinite(framerate) || framerate < 0)
+            throw Error('Invalid VTS frame rate')
+          if (!stopped) report({ state: 'ready', fps: Math.round(framerate) })
+        }).catch(error => {
+          if (!stopped) {
+            console.warn('vts.statistics', String(error))
+            report({ state: 'ready' })
+          }
+        })
+      }
+      await sleep(16)
+    }
+    if (failure) throw failure
+  } finally {
+    stopped = true
+    stage.close(1000)
+    // Each channel drains its last write before releasing it. Keep the original session error.
+    const [mouthReset] = await Promise.all([
+      resetMouth().catch(error => { console.warn('vts.reset_mouth', String(error)); return false }),
+      releaseExpression().catch(error => console.warn('vts.release_expression', owned?.file, String(error))),
+    ])
+    releaseUnconfirmed = !mouthReset || !!owned || activationUnconfirmed
+    if (owned && managed && !shutdown.signal.aborted)
+      interrupted = { ...owned, modelID, expiresAt: performance.now() + recoveryMs }
+  }
+}
+
+async function main() {
+  while (!shutdown.signal.aborted) {
+    let vts: Vts | undefined
+    phase = 'offline'
+    try {
+      const { signal } = shutdown
+      vts = await Vts.connect(vtsPort, signal)
+      if (shutdown.signal.aborted) return
+      // Preflight owns no pose. Once driving, leave the socket open for cleanup.
+      const cancelSetup = () => vts?.close()
+      signal.addEventListener('abort', cancelSetup, { once: true })
+      const setup = await prepare(vts).finally(() => signal.removeEventListener('abort', cancelSetup))
+      if (!setup || signal.aborted) return
+      if (opts.check) {
+        if (!vts.open) throw Error('VTS disconnected during preflight')
+        console.log('ready')
+        return
+      }
+      await session(vts, setup)
+      if (shutdown.signal.aborted) return
+      if (!vts.open) throw Error('VTS disconnected or model switched.')
+      console.warn('Stage disconnected, waiting for fresh snapshot')
+      report({ state: 'connecting' })
+    } catch (error) {
+      if (shutdown.signal.aborted) return
+      if (opts.check) console.log(vts?.open ? phase : 'offline')
+      if (!managed) throw error
+      report({ state: vts?.open ? phase : 'offline' })
+      console.warn('bridge.retry', String(error))
+    } finally {
+      if (vts?.modelChanged) interrupted = undefined
+      vts?.close()
+    }
+    try { await sleep(managed ? 4000 : 1000, undefined, { signal: shutdown.signal }) }
+    catch (error) { if (!shutdown.signal.aborted) throw error }
+  }
+}
+main().then(() => {
+  if (releaseUnconfirmed) {
+    console.warn('vts.release_unconfirmed')
+    process.exitCode = vtsReleaseUnconfirmed
+  }
+}).catch(error => { console.error('bridge.failed', String(error)); process.exitCode = 1 })
+  .finally(() => { if (process.connected) process.disconnect() })

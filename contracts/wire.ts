@@ -269,7 +269,19 @@ export type MemoryOp =
   | { op: 'delete_profile'; uid: string }
   | { op: 'clear_profiles' }
   | { op: 'reset_all' }
+export const vtsStates = ['connecting', 'offline', 'auth', 'model', 'mapping', 'ready', 'error'] as const
+export interface VtsStatus {
+  state: typeof vtsStates[number]
+  fps?: number
+}
+export function isVtsStatus(value: unknown): value is VtsStatus {
+  if (typeof value !== 'object' || value === null || !('state' in value) ||
+      !vtsStates.some(state => state === value.state)) return false
+  return !('fps' in value) || (value.state === 'ready' && typeof value.fps === 'number' &&
+    Number.isSafeInteger(value.fps) && value.fps >= 0)
+}
 export interface Health {
+  vts?: VtsStatus
   ok: boolean
   status: 'ready' | 'degraded'
   faults: FaultCode[]
