@@ -11,6 +11,7 @@ import { checkSetup, probe } from '../desktop/setupCheck.mjs'
 import { runVoiceProcess } from '../desktop/voiceProcess.mjs'
 import { voiceTranscript } from '../contracts/rehearsal.mjs'
 import { loadConfig } from '../server/config'
+import { readNativeStage } from '../server/nativeStage'
 import { fixtureDir } from './fixtures/workspace'
 import { runPrepareAssets } from '../tools/prepare-assets.mjs'
 import { localPathParts, parseLaunchArgs, parseSpeakArgs, readConfigSource } from '../server/config-source.mjs'
@@ -104,6 +105,15 @@ test('renderer selection is opt-in and survives managed desktop launch', () => {
   assert.equal(reparsedPackaged.renderer, 'vts')
   assert.equal(reparsedPackaged.explicitPort, '19888')
 
+  for (const choice of ['config', 'bird'] as const) {
+    const native = buildRelaunchArgs(packagedRelaunch, 'live2d', true, choice)
+    assert.equal(managed(...native).nativeStart, choice)
+    assert.deepEqual(buildRelaunchArgs(native, 'vts', true), packagedRelaunch)
+  }
+  assert.deepEqual(buildRelaunchArgs(['--native-start=bird', '--renderer=live2d'], 'vts', true), ['--renderer', 'vts'])
+  assert.throws(() => managed('--renderer=vts', '--native-start=bird'), /--native-start/)
+  assert.throws(() => managed('--renderer=live2d', '--native-start=/models/test'), /--native-start/)
+  assert.throws(() => parseDesktopArgs(['--no-kernel', '--renderer=live2d', '--native-start=bird']), /--native-start/)
   assert.throws(() => buildRelaunchArgs([], 'invalid' as 'vts', false), /--renderer/)
   assert.match(vtsCheckMessage('VTS_TOKEN_MISSING', true), /VTS\.cmd/)
   assert.match(vtsCheckMessage('VTS_TOKEN_MISSING'), /npm run vts:pair/)
@@ -112,24 +122,36 @@ test('renderer selection is opt-in and survives managed desktop launch', () => {
 
 test('native preflight checks the saved character and only requires Core for Live2D', async t => {
   const dir = await fixtureDir(t)
-  const check = async (expected: string) => {
+  const check = async (expected: string, start?: 'config' | 'bird') => {
     const child = spawn(process.execPath, ['--import', import.meta.resolve('tsx'), resolve('server/checkNativeStage.ts'),
-      '--runtime-dir', dir, '--config', 'test.json'], { cwd: dir, windowsHide: true, timeout: 8000 })
+      '--runtime-dir', dir, '--config', 'test.json', ...(start ? ['--renderer', 'live2d', '--native-start', start] : [])],
+      { cwd: dir, windowsHide: true, timeout: 8000 })
     let output = ''
     child.stdout.on('data', chunk => { output += chunk })
     const [code] = await once(child, 'close')
     assert.equal(output.trim(), expected)
     assert.equal(code, expected === 'ready' ? 0 : 1)
   }
+  await writeFile(join(dir, 'test.json'), '{}')
+  await check('empty')
+  await check('ready', 'bird')
+  assert.deepEqual(await readNativeStage(dir, '', 'bird'), { modelUrl: 'builtin:cuetori' })
   await writeFile(join(dir, 'test.json'), JSON.stringify({ modelUrl: 'builtin:cuetori' }))
   await check('ready')
   const state = join(dir, 'stage-state.json')
   await writeFile(state, JSON.stringify({ modelUrl: '/models/example/example.model3.json' }))
   await check('components')
-  await writeFile(state, JSON.stringify({ modelUrl: '/models/bird/missing.pngtuber.json' }))
+  const stale = { modelUrl: '/models/bird/missing.pngtuber.json', viewport: { panX: 5, panY: 0, zoom: 2 } }
+  await writeFile(state, JSON.stringify(stale))
   await check('assets')
+  await check('ready', 'config')
+  assert.deepEqual(await readNativeStage(dir, 'builtin:cuetori', 'config'), {})
+  assert.deepEqual(await readNativeStage(dir, '', 'bird'), { modelUrl: 'builtin:cuetori' })
+  assert.deepEqual(await readNativeStage(dir, 'builtin:cuetori'), stale)
+  assert.equal(await readFile(state, 'utf8'), JSON.stringify(stale))
   await writeFile(state, '{')
   await check('stage')
+  await check('stage', 'bird')
 })
 
 test('voice creation counts normalized Unicode characters and rejects control tags', () => {

@@ -37,7 +37,7 @@ export function parseDesktopArgs(args) {
   if (args.some(arg => /^--(?:input|speed|record|out)(?:=|$)/u.test(arg))) {
     throw new Error('桌面端不直接录制或回放。请使用 node tools/accept.mjs record 或 replay 启动内核，再以 --no-kernel 连接。')
   }
-  const { options, danmakuSource } = parseLaunchArgs(args, 'desktop')
+  const { options, danmakuSource, nativeStart } = parseLaunchArgs(args, 'desktop')
   const runtimeDir = options.get('--runtime-dir') ?? join(portableDataDir ?? '', 'runtime')
   const rehearsal = options.has('--rehearsal')
   if (rehearsal && [...options.keys()].some(key => !['--rehearsal', '--runtime-dir', '--config'].includes(key)))
@@ -50,6 +50,7 @@ export function parseDesktopArgs(args) {
   return {
     configPath: options.get('--config'),
     renderer: options.get('--renderer'),
+    nativeStart,
     manifest,
     runtimeDir,
     rehearsal,
@@ -85,6 +86,7 @@ export function buildManagedKernelArgs(cli, port) {
   ]
   if (cli.explicitPort !== null) kernelArgs.push('--port', String(port))
   if (cli.renderer !== undefined) kernelArgs.push('--renderer', cli.renderer)
+  if (cli.nativeStart) kernelArgs.push('--native-start', cli.nativeStart)
   if (cli.manifest !== undefined) kernelArgs.push('--manifest', cli.manifest)
   if (cli.demo) kernelArgs.push('--demo')
   if (cli.demoAudit) kernelArgs.push('--demo-audit')
@@ -130,9 +132,9 @@ export function vtsCheckMessage(status, packaged = false) {
 export function nativeCheckMessage(status) {
   switch (status) {
     case 'components': return '原生角色缺少可用的 Core 或适配器。请在「人设」页点「检查和安装 Live2D 组件」后重试。'
-    case 'assets': return '原生角色资源缺失或校验失败，请检查上次加载的角色文件。'
+    case 'assets': return '角色资源缺失或校验失败。请检查角色文件，或改选应声雀后重试。'
     case 'stage': return '无法读取上次的原生舞台状态，请检查当前运行目录的 stage-state.json。'
-    case 'empty': return '尚未选择原生角色。请用 --renderer live2d 启动桌面并在「皮套」页加载角色。'
+    case 'empty': return '尚未选择原生角色。请先选「应声雀」切回，重启后可在「皮套」页加载其他角色。'
     default: return '原生舞台预检失败，请检查启动配置和文件权限。'
   }
 }
@@ -142,22 +144,24 @@ export function nativeCheckMessage(status) {
  * @param {readonly string[]} args Application arguments returned by desktopAppArgs().
  * @param {'live2d' | 'vts'} renderer
  * @param {boolean} [packaged]
+ * @param {'config' | 'bird'} [nativeStart]
  */
-export function buildRelaunchArgs(args, renderer, packaged = false) {
+export function buildRelaunchArgs(args, renderer, packaged = false, nativeStart) {
   if (renderer !== 'live2d' && renderer !== 'vts') {
     throw new Error('--renderer must be live2d or vts')
   }
   const next = packaged ? [] : ['desktop/main.mjs']
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]
-    if (arg === '--renderer') {
+    if (arg === '--renderer' || arg === '--native-start') {
       i++
       continue
     }
-    if (arg.startsWith('--renderer=')) continue
+    if (arg.startsWith('--renderer=') || arg.startsWith('--native-start=')) continue
     next.push(arg)
     if (VALUE_OPTIONS.has(arg) && i + 1 < args.length) next.push(args[++i])
   }
   next.push('--renderer', renderer)
+  if (renderer === 'live2d' && nativeStart) next.push('--native-start', nativeStart)
   return next
 }

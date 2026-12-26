@@ -1,5 +1,4 @@
 import { existsSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import type { LiveDanmakuSource, Settings, StageSync, WorldEvent } from '../contracts/index'
@@ -19,7 +18,8 @@ import {
 } from './config'
 import { parseLaunchArgs, portableDataDir } from './config-source.mjs'
 import { modelAssetRoots, validateModelAssets } from './modelAssets'
-import { decodeControl, decodeStageState, StandaloneWSServer } from './StandaloneWSServer'
+import { readNativeStage } from './nativeStage'
+import { decodeControl, StandaloneWSServer } from './StandaloneWSServer'
 import { Metrics } from './Metrics'
 import { kernelGraceMs, shutdownMs } from '../contracts/shutdown.mjs'
 import { ContextManager } from './ContextManager'
@@ -39,7 +39,7 @@ import { loadAstraControl } from './AstraControl'
 import { PluginHost } from './PluginHost'
 import { ExternalEvents, externalTokens } from './ExternalEvents'
 
-const { options, explicitPort, danmakuSource, speed } = parseLaunchArgs(process.argv.slice(2))
+const { options, explicitPort, danmakuSource, speed, nativeStart } = parseLaunchArgs(process.argv.slice(2))
 const demoEnabled = options.has('--demo')
 const managed = options.has('--managed')
 const dev = options.has('--dev')
@@ -120,13 +120,10 @@ if (!vts && config.modelUrl) {
 }
 let initialStageState: StageSync = {}
 if (!vts) try {
-  const disk = JSON.parse(await readFile(`${runtimeDirectory}/stage-state.json`, 'utf8'))
-  initialStageState = decodeStageState(disk, config.modelUrl)
+  initialStageState = await readNativeStage(runtimeDirectory, config.modelUrl, nativeStart)
 } catch (error) {
-  if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-    metrics.setFaultSource('config_io', 'stage_state_load')
-    console.error('stage-state.load', String(error))
-  }
+  metrics.setFaultSource('config_io', 'stage_state_load')
+  console.error('stage-state.load', String(error))
 }
 if (initialStageState.modelUrl) {
   const check = await validateModelAssets(initialStageState.modelUrl, modelRoots)

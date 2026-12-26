@@ -10,7 +10,8 @@ const progress = {
   core: '正在从本机 ZIP 提取 Core…',
 }
 
-export function Live2DSetup({ client, onReady }: {
+export function Live2DSetup({ client, onReady, fromVts }: {
+  fromVts?: boolean
   client: PanelContext['client']
   onReady: (ready: boolean) => void
 }) {
@@ -113,6 +114,8 @@ export function Live2DSetup({ client, onReady }: {
     </details>}
     {error ? <p role="alert" className="studio-error">{error}</p> :
       busy ? <p role="status">{progress[busy]}</p> :
-      installed && ready && <p role="status" className="plugin-help">安装完成。请重启 CueTori 并刷新 OBS 浏览器源。</p>}
+      installed && ready && <p role="status" className="plugin-help">
+        {fromVts ? '安装完成。使用托管内核时，直接在「渲染端」确认切回原生舞台即可自动重启。' : '安装完成。请重启 CueTori 并刷新 OBS 浏览器源。'}
+      </p>}
   </StudioCard>
 }

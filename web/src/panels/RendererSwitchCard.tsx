@@ -15,18 +15,20 @@ const VtsSetupWizard = lazy(() => import('./VtsSetupWizard').catch(() => ({
 })))
 
 export type RendererKind = 'live2d' | 'vts'
+type NativeStart = 'config' | 'bird'
 
 export interface DesktopRendererState {
   current: RendererKind
   managed: boolean
   switching: boolean
   launchSource?: 'web' | 'blivechat'
+  hasNativeDefault?: boolean
   reason?: string
 }
 
 export interface DesktopControlBridge extends VtsSetupBridge {
   rendererState: () => Promise<DesktopRendererState>
-  switchRenderer: (target: RendererKind, setupId?: string) => Promise<{ ok: boolean; message?: string }>
+  switchRenderer: (target: RendererKind, setupId?: string, nativeStart?: NativeStart) => Promise<{ ok: boolean; message?: string }>
 }
 
 declare global {
@@ -61,11 +63,13 @@ export function RendererSwitchCard({
   const bridge = desktop ? readBridge() : null
   const [info, setInfo] = useState<DesktopRendererState | null>(null)
   const [pending, setPending] = useState<RendererKind>(current)
+  const [nativeStart, setNativeStart] = useState<'saved' | NativeStart>('saved')
   const [busy, setBusy] = useState(false)
   const [ack, setAck] = useState<AckState | null>(null)
 
   useEffect(() => {
     setPending(current)
+    setNativeStart('saved')
   }, [current])
 
   useEffect(() => {
@@ -113,7 +117,8 @@ export function RendererSwitchCard({
     setBusy(true)
     setAck({ tone: 'pending', text: pending === 'vts' ? '正在检查 VTS 授权、皮套和表情映射…' : '正在检查原生角色资源和所需组件…' })
     try {
-      const result = await bridge.switchRenderer(pending, setupId)
+      const start = pending === 'live2d' && nativeStart !== 'saved' ? nativeStart : undefined
+      const result = await bridge.switchRenderer(pending, setupId, start)
       if (!result.ok) {
         setBusy(false)
         setAck({ tone: 'err', text: result.message || '切换渲染端失败，请检查配置后重试。' })
@@ -128,12 +133,29 @@ export function RendererSwitchCard({
 
   const confirmation = (setupId?: string) => (
     <div className="rounded-lg bg-studio-well border border-amber-400/30 p-2.5 flex flex-col gap-2 text-xs leading-5">
+      {pending === 'live2d' && <fieldset className="flex flex-col gap-1.5">
+        <legend className="mb-1.5 text-slate-300">本次启动角色</legend>
+        <SegmentedControl<'saved' | NativeStart>
+          options={[
+            { value: 'saved', label: '上次角色', disabled: busy },
+            ...(info?.hasNativeDefault ? [{ value: 'config' as const, label: '配置默认', disabled: busy }] : []),
+            { value: 'bird', label: '应声雀', disabled: busy },
+          ]}
+          value={nativeStart}
+          onChange={value => { setNativeStart(value); setAck(null) }}
+        />
+        <p className="m-0 text-slate-400">
+          {nativeStart === 'saved'
+            ? '未保存过角色时使用配置默认值。没有可用角色时可选应声雀。'
+            : '仅本次启动使用，切换不会改写原角色和校准记录。'}
+        </p>
+      </fieldset>}
       <p className="m-0 text-amber-200">
         {pending === 'vts'
           ? setupId
             ? '预检通过后才会保存配置、中断播报并重启。预检失败会保留当前舞台。OBS 画面需切到 Spout2。'
             : '请先打开 VTS 并加载对应皮套。预检通过后将中断播报并重启，OBS 需切到 Spout2 画面源。'
-          : '确认切回上次保存的原生角色？内置小鸟和 PNG 无需 Core。预检通过后将中断播报并重启，OBS 需切回原有画面源。'}
+          : '应声雀和 PNG 无需 Core。预检通过后将中断播报并重启，OBS 需切回原有画面源。'}
       </p>
       <p className="m-0 text-amber-200">
         重启会断开直播间连接。由控制台启动的 BliveChat 需手动重新启动。
@@ -162,6 +184,7 @@ export function RendererSwitchCard({
           value={pending}
           onChange={value => {
             setPending(value)
+            setNativeStart('saved')
             setAck(null)
           }}
         />

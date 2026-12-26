@@ -6,11 +6,11 @@ contextBridge.exposeInMainWorld('desktopControl', {
   vtsSetupState: () => ipcRenderer.invoke('desktop:vts-setup-state'),
   previewVts: (id, port, mode) => ipcRenderer.invoke('desktop:vts-setup-preview', id, port, mode),
   cancelVts: id => ipcRenderer.send('desktop:vts-setup-cancel', id),
-  switchRenderer: (renderer, setupId) => {
+  switchRenderer: (renderer, setupId, nativeStart) => {
     if (renderer !== 'live2d' && renderer !== 'vts') {
       return Promise.reject(new Error('Invalid renderer'))
     }
-    return ipcRenderer.invoke('desktop:switch-renderer', renderer, setupId)
+    return ipcRenderer.invoke('desktop:switch-renderer', renderer, setupId, nativeStart)
   },
 })
 

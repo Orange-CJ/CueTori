@@ -75,7 +75,7 @@ export function ModelPanel({
       {client && external && desktop && !showSetup && (
         <StudioButton onClick={() => setShowSetup(true)}>检查和安装 Live2D 组件</StudioButton>
       )}
-      {client && (!external || showSetup) && <Live2DSetup client={client} onReady={setReady} />}
+      {client && (!external || showSetup) && <Live2DSetup client={client} onReady={setReady} fromVts={external} />}
 
       <StudioCard
         title="人设与情绪基线"

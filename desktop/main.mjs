@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { shutdownMs } from '../contracts/shutdown.mjs'
 import { voiceSetupBase } from './setupCheck.mjs'
-import { portableDataDir, readConfigSource, resolveBlivechatPort } from '../server/config-source.mjs'
+import { isNativeStart, portableDataDir, readConfigSource, resolveBlivechatPort } from '../server/config-source.mjs'
 import { controlExternalUrl, createOperatorHeaderFilter, exchangeVerifiedSession, probeKernelHealth } from './auth.mjs'
 import { buildManagedKernelArgs, buildRelaunchArgs, desktopAppArgs, nativeCheckMessage, parseDesktopArgs, vtsCheckMessage } from './cli.mjs'
 import { desktopExitCode, releaseControlCapture, stopManagedKernel } from './shutdown.mjs'
@@ -97,13 +97,14 @@ function nodeRuntime() {
   return { nodeBin, env }
 }
 
-function checkRenderer(target, port, signal, candidateDir) {
+function checkRenderer(target, port, signal, { candidateDir, nativeStart } = {}) {
   const { nodeBin, env } = nodeRuntime()
   const vts = target === 'vts'
   const checkArgs = vts
     ? ['--import', 'tsx', 'tools/vts-bridge/main.ts', '--check', '--runtime-dir', candidateDir ?? runtimeDir,
       '--stage-port', String(port), ...(candidateDir ? ['--check-id'] : [])]
-    : ['--import', 'tsx', 'server/checkNativeStage.ts', '--runtime-dir', runtimeDir,
+    : ['--import', 'tsx', 'server/checkNativeStage.ts', '--runtime-dir', runtimeDir, '--renderer', 'live2d',
+      ...(nativeStart ? ['--native-start', nativeStart] : []),
       ...(configPath === undefined ? [] : ['--config', configPath]),
       ...(explicitPort === null ? [] : ['--port', String(port)])]
   return new Promise(resolveCheck => {
@@ -324,6 +325,8 @@ if (owner) app.whenReady().then(async () => {
       }
     }
     let kernelRunning = probe.status === 'ready'
+    if (kernelRunning && cli.nativeStart)
+      throw new Error('已有运行中的内核，无法指定本次启动角色。请关闭旧内核或使用空闲端口。')
     if (kernelRunning && cli.manifest !== undefined)
       throw new Error('无法用 --manifest 核对已运行的内核。请关闭旧内核或选择空闲端口。')
     if (kernelRunning && cli.demoAudit)
@@ -514,6 +517,7 @@ if (owner) app.whenReady().then(async () => {
       managed,
       switching: switchingRenderer,
       launchSource: danmakuSource,
+      hasNativeDefault: Boolean(configSource.modelUrl),
       ...(managed ? {} : {
         reason: '当前连接外部内核，无法由桌面端重启；请先停止旧内核，再用 --renderer 参数启动。',
       }),
@@ -576,9 +580,11 @@ if (owner) app.whenReady().then(async () => {
       rendererCheck = setupJob = null
     }
   })
-  ipcMain.handle('desktop:switch-renderer', async (event, target, setupId) => {
+  ipcMain.handle('desktop:switch-renderer', async (event, target, setupId, nativeStart) => {
     assertControlSender(event)
     if (target !== 'live2d' && target !== 'vts') return { ok: false, message: '不支持的渲染端选项。' }
+    if (nativeStart !== undefined && !isNativeStart(target, nativeStart))
+      return { ok: false, message: '不支持的原生角色选项。' }
     if (shuttingDown || switchingRenderer || rendererCheck || promptingSetup) return { ok: false, message: '正在检查或重启，请稍候。' }
     if (managedKernel === null) {
       return { ok: false, message: '当前连接外部内核，无法由桌面端重启；请先停止旧内核，再用 --renderer 参数启动。' }
@@ -588,12 +594,12 @@ if (owner) app.whenReady().then(async () => {
     const draft = setup?.draft
     if ((setupId !== undefined || setup) && (target !== 'vts' || !draft || setup.id !== setupId))
       return { ok: false, message: '配置预览已失效，请重新读取皮套。' }
-    const relaunchArgs = buildRelaunchArgs(studioArgs, target, app.isPackaged)
+    const relaunchArgs = buildRelaunchArgs(studioArgs, target, app.isPackaged, nativeStart)
     rendererCheck = new AbortController()
     const { signal } = rendererCheck
     try {
-      if (draft) setupJob = draft.preflight(dir => checkRenderer(target, port, signal, dir))
-      const message = await (setupJob ?? checkRenderer(target, port, signal))
+      if (draft) setupJob = draft.preflight(dir => checkRenderer(target, port, signal, { candidateDir: dir }))
+      const message = await (setupJob ?? checkRenderer(target, port, signal, { nativeStart }))
       if (message !== null) return { ok: false, message }
       if (shuttingDown || signal.aborted || !managedKernel || !isControlSender(event))
         return { ok: false, message: '已取消渲染端切换。' }
