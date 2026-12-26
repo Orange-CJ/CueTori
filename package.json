@@ -23,6 +23,7 @@
     "desktop": "node desktop/launch.mjs",
     "vts:pair": "tsx tools/vts-bridge/main.ts --pair",
     "vts:inspect": "tsx tools/vts-bridge/inspect.ts",
+    "vts:check": "tsx tools/vts-bridge/check-spout.ts",
     "build:rehearsal": "node web/rehearsalPage.mjs",
     "rehearsal": "npm run build:rehearsal && node desktop/launch.mjs --rehearsal",
     "prepare:assets": "node tools/prepare-assets.mjs",

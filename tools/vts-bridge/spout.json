@@ -1,0 +1,8 @@
+{
+  "inputKind": "spout_capture",
+  "inputSettings": {
+    "spoutsenders": "VTubeStudioSpout",
+    "compositemode": 4,
+    "tickspeedlimit": 100
+  }
+}
