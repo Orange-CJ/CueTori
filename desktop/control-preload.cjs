@@ -3,11 +3,14 @@ const { contextBridge, ipcRenderer } = require('electron')
 // No paths, commands or arbitrary IPC channels are accepted from the control window.
 contextBridge.exposeInMainWorld('desktopControl', {
   rendererState: () => ipcRenderer.invoke('desktop:renderer-state'),
-  switchRenderer: renderer => {
+  vtsSetupState: () => ipcRenderer.invoke('desktop:vts-setup-state'),
+  previewVts: (id, port, mode) => ipcRenderer.invoke('desktop:vts-setup-preview', id, port, mode),
+  cancelVts: id => ipcRenderer.send('desktop:vts-setup-cancel', id),
+  switchRenderer: (renderer, setupId) => {
     if (renderer !== 'live2d' && renderer !== 'vts') {
       return Promise.reject(new Error('Invalid renderer'))
     }
-    return ipcRenderer.invoke('desktop:switch-renderer', renderer)
+    return ipcRenderer.invoke('desktop:switch-renderer', renderer, setupId)
   },
 })
 

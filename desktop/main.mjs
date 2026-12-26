@@ -84,6 +84,7 @@ let kernelLogClosed = Promise.resolve()
 
 let vtsReleaseWarning = false
 let rendererCheck = null
+let setupJob = null
 
 function nodeRuntime() {
   const env = { ...process.env }
@@ -96,11 +97,12 @@ function nodeRuntime() {
   return { nodeBin, env }
 }
 
-function checkRenderer(target, port, signal) {
+function checkRenderer(target, port, signal, candidateDir) {
   const { nodeBin, env } = nodeRuntime()
   const vts = target === 'vts'
   const checkArgs = vts
-    ? ['--import', 'tsx', 'tools/vts-bridge/main.ts', '--check', '--runtime-dir', runtimeDir, '--stage-port', String(port)]
+    ? ['--import', 'tsx', 'tools/vts-bridge/main.ts', '--check', '--runtime-dir', candidateDir ?? runtimeDir,
+      '--stage-port', String(port), ...(candidateDir ? ['--check-id'] : [])]
     : ['--import', 'tsx', 'server/checkNativeStage.ts', '--runtime-dir', runtimeDir,
       ...(configPath === undefined ? [] : ['--config', configPath]),
       ...(explicitPort === null ? [] : ['--port', String(port)])]
@@ -111,6 +113,8 @@ function checkRenderer(target, port, signal) {
         if (error?.killed) return resolveCheck(vts ? 'VTS 预检超时，请检查插件 API 后重试。' : '原生舞台预检超时，请检查角色资源后重试。')
         const status = stdout.trim()
         if (!error && status === 'ready') return resolveCheck(null)
+        if (candidateDir && status === 'model') return resolveCheck('皮套已更换、改名或卸载。请加载刚才核对的皮套，或返回上一步重新读取。')
+        if (candidateDir && status === 'auth') return resolveCheck('授权失效，请返回上一步重新连接。')
         // Never forward stderr, credentials or arbitrary child output to the page.
         resolveCheck(vts ? vtsCheckMessage(status, app.isPackaged) : nativeCheckMessage(status))
       })
@@ -162,6 +166,7 @@ async function exitApp(code = 0, failure = null, relaunchArgs = null) {
   shuttingDown = true
   rendererCheck?.abort()
   if (code === 0 && closeControlOnExit) await closeControlOnExit()
+  if (setupJob) await waitForClose(setupJob, 'desktop.vts-setup', 3000)
   if (stopRehearsal) {
     const drained = await waitForClose(stopRehearsal(), 'desktop.rehearsal', 5000)
     if (!drained) code ||= 1
@@ -514,7 +519,64 @@ if (owner) app.whenReady().then(async () => {
       }),
     }
   })
-  ipcMain.handle('desktop:switch-renderer', async (event, target) => {
+  let setup
+  const setupUnavailable = () => usingVts || !managedKernel || shuttingDown || switchingRenderer || promptingSetup
+  const cancelSetup = () => {
+    if (!setup) return
+    setup = undefined
+    rendererCheck?.abort()
+  }
+  control.webContents.on('did-start-navigation', event => { if (event.isMainFrame) cancelSetup() })
+  control.webContents.on('render-process-gone', cancelSetup)
+  const ipc = control.webContents.ipc
+  ipc.handle('desktop:vts-setup-state', async event => {
+    assertControlSender(event)
+    if (setupUnavailable()) return { ok: false, message: '请从托管的原生舞台打开首次配置。' }
+    try {
+      const { vtsSetupState } = await import('./vtsSetup.mjs')
+      return await vtsSetupState(runtimeDir)
+    } catch {
+      return { ok: false, message: '无法读取 VTS 配置，请检查桌面组件。' }
+    }
+  })
+  ipc.on('desktop:vts-setup-cancel', (event, id) => {
+    if (isControlSender(event) && setup?.id === id) cancelSetup()
+  })
+  ipc.handle('desktop:vts-setup-preview', async (event, id, vtsPort, mode) => {
+    assertControlSender(event)
+    if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id) || !Number.isInteger(vtsPort))
+      return { ok: false, message: '无效的 VTS 配置请求。' }
+    if (setupUnavailable() || rendererCheck) return { ok: false, message: '当前无法配置，请稍后重试。' }
+    rendererCheck = new AbortController()
+    const { signal } = rendererCheck
+    setup = { id }
+    try {
+      setupJob = import('./vtsSetup.mjs').then(({ prepareVtsSetup }) => prepareVtsSetup({
+        ...nodeRuntime(), dir: runtimeDir, port: vtsPort, stagePort: port, signal, mode,
+        approveReuse: async destination => {
+          signal.throwIfAborted()
+          const { response } = await dialog.showMessageBox(control, {
+            type: 'question', signal, message: '使用已有的 VTS 授权？',
+            detail: '还没有记录授权对应的端口。请确认本机端口 ' + destination + ' 是你打开的 VTube Studio 插件 API。',
+            buttons: ['取消', '确认并连接'], defaultId: 0, cancelId: 0,
+          })
+          return response === 1
+        },
+      }))
+      const result = await setupJob
+      if (signal.aborted || setupUnavailable() || !isControlSender(event))
+        return { ok: false, message: '已取消 VTS 配置。' }
+      if (!result.ok) return { ok: false, message: result.message }
+      setup.draft = result
+      return { ok: true, preview: result.preview }
+    } catch {
+      return { ok: false, message: '无法启动 VTS 配置工具，请检查程序是否完整。' }
+    } finally {
+      if (!setup?.draft) setup = undefined
+      rendererCheck = setupJob = null
+    }
+  })
+  ipcMain.handle('desktop:switch-renderer', async (event, target, setupId) => {
     assertControlSender(event)
     if (target !== 'live2d' && target !== 'vts') return { ok: false, message: '不支持的渲染端选项。' }
     if (shuttingDown || switchingRenderer || rendererCheck || promptingSetup) return { ok: false, message: '正在检查或重启，请稍候。' }
@@ -523,23 +585,35 @@ if (owner) app.whenReady().then(async () => {
     }
     const current = usingVts ? 'vts' : 'live2d'
     if (target === current) return { ok: false, message: '当前已处于所选渲染端。' }
-    rendererCheck = new AbortController()
-    try {
-      const message = await checkRenderer(target, port, rendererCheck.signal)
-      if (message !== null) return { ok: false, message }
-      if (shuttingDown || rendererCheck.signal.aborted || !managedKernel || control.isDestroyed() ||
-          event.senderFrame !== control.webContents.mainFrame || event.senderFrame.url !== controlPage)
-        return { ok: false, message: '已取消渲染端切换。' }
-    } finally {
-      rendererCheck = null
-    }
+    const draft = setup?.draft
+    if ((setupId !== undefined || setup) && (target !== 'vts' || !draft || setup.id !== setupId))
+      return { ok: false, message: '配置预览已失效，请重新读取皮套。' }
     const relaunchArgs = buildRelaunchArgs(studioArgs, target, app.isPackaged)
+    rendererCheck = new AbortController()
+    const { signal } = rendererCheck
+    try {
+      if (draft) setupJob = draft.preflight(dir => checkRenderer(target, port, signal, dir))
+      const message = await (setupJob ?? checkRenderer(target, port, signal))
+      if (message !== null) return { ok: false, message }
+      if (shuttingDown || signal.aborted || !managedKernel || !isControlSender(event))
+        return { ok: false, message: '已取消渲染端切换。' }
+      if (draft) {
+        const failure = draft.save()
+        if (failure) return { ok: false, message: failure }
+        setup = undefined
+      }
+    } catch {
+      return { ok: false, message: '预检未完成，请检查运行目录和桌面组件。当前舞台未切换。' }
+    } finally {
+      rendererCheck = setupJob = null
+    }
     switchingRenderer = true
     // Claim shutdown before returning to IPC so a concurrent quit cannot drop the relaunch.
     void exitApp(0, null, relaunchArgs)
     return { ok: true }
   })
   control.once('closed', () => {
+    cancelSetup()
     ipcMain.removeHandler('desktop:renderer-state')
     ipcMain.removeHandler('desktop:switch-renderer')
     // With VTS the control owns shutdown, including direct window destruction.
@@ -580,6 +654,7 @@ if (owner) app.whenReady().then(async () => {
   control.on('close', async event => {
     event.preventDefault()
     if (shuttingDown || switchingRenderer) return
+    cancelSetup()
     rendererCheck?.abort()
     // A hidden native control stays alive. VTS exits only after the cancellation has settled.
     if (stage) control.hide()

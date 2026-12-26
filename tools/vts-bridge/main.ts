@@ -17,7 +17,7 @@ const { values: opts } = parseArgs({ options: {
   'buffer-ms': { type: 'string' }, managed: { type: 'boolean' },
   'token-file': { type: 'string' }, model: { type: 'string' },
   expressions: { type: 'string' }, pair: { type: 'boolean' }, trace: { type: 'boolean' },
-  check: { type: 'boolean' },
+  check: { type: 'boolean' }, 'check-id': { type: 'boolean' },
 } })
 // IPC may already have disappeared while Node was loading the module graph.
 const managed = opts.managed === true
@@ -30,6 +30,7 @@ if (managed || process.send) {
 }
 if (managed && (!opts['runtime-dir'] || opts.pair)) throw Error('Managed bridge requires a runtime directory and cannot pair')
 
+if (opts['check-id'] && !opts.check) throw Error('--check-id requires --check')
 if (opts.check && (!opts['runtime-dir'] || opts.pair || managed))
   throw Error('Preflight requires --runtime-dir and cannot pair or drive the stage')
 
@@ -47,9 +48,11 @@ if (runtimeDir !== undefined && forbiddenWithRuntime.some(value => value !== und
   throw Error('Use either --runtime-dir or individual VTS options')
 }
 let profile: Awaited<ReturnType<typeof readProfile>> | null = null
+let previewModelId: string | undefined
 if (runtimeDir !== undefined && (!opts.pair || opts['vts-port'] === undefined)) {
   try {
     profile = opts.check ? await checkVtsProfile(runtimeDir, stagePort) : await readProfile(runtimeDir)
+    if (opts['check-id']) previewModelId = await readFile(join(runtimeDir, 'preview-model-id'), 'utf8')
   } catch (error) {
     if (opts.check) {
       const code = (error as NodeJS.ErrnoException).code
@@ -108,7 +111,7 @@ async function prepare(vts: Vts): Promise<SessionSetup | undefined> {
   const model = await vts.request('CurrentModel')
   const { modelID, timeSinceModelLoaded } = model
   if (model.modelLoaded !== true || typeof modelID !== 'string' || !modelID ||
-      (modelID !== target && model.modelName !== target)) {
+      (previewModelId !== undefined && modelID !== previewModelId) || (modelID !== target && model.modelName !== target)) {
     interrupted = undefined
     throw Error('VTS target model not loaded')
   }

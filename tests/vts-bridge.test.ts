@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict'
 import childProcess, { execFileSync, spawn } from 'node:child_process'
 import { EventEmitter, once } from 'node:events'
-import { cp, rm, writeFile } from 'node:fs/promises'
+import { cp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { createRequire, syncBuiltinESMExports } from 'node:module'
 import { createServer } from 'node:net'
 import { dirname, join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { WebSocketServer } from 'ws'
 import { vtsReleaseUnconfirmed } from '../contracts/shutdown.mjs'
+import { prepareVtsSetup, vtsSetupState } from '../desktop/vtsSetup.mjs'
 import { Metrics } from '../server/Metrics'
 import { StandaloneWSServer } from '../server/StandaloneWSServer'
 import { VtsRenderer } from '../server/VtsRenderer'
@@ -234,6 +235,105 @@ test('desktop VTS preflight validates a live model without pairing, driving or t
   await check('model')
   replies.Authentication.authenticated = false
   await check('auth')
+})
+
+test('VTS first setup previews without writing live files, checks the same ID and never overwrites settings', async t => {
+  const { dir, api, profile } = await fixture(t)
+  const file = join(dir, 'vts.json'), token = join(dir, 'vts-token')
+  const options = {
+    dir, stagePort: 1, port: profile.port, nodeBin: process.execPath, env: process.env,
+    signal: new AbortController().signal, mode: 'new', approveReuse: async () => true,
+  }
+  const calls: string[] = []
+  const model = { modelLoaded: true, modelID: 'model-one', modelName: 'Demo' }
+  api.on('connection', ws => ws.on('message', raw => {
+    const request = JSON.parse(raw.toString())
+    const type = request.messageType.slice(0, -'Request'.length)
+    calls.push(type)
+    const replies = {
+      AuthenticationToken: { authenticationToken: 'test-only-credential' },
+      Authentication: { authenticated: true },
+      EventSubscription: {},
+      CurrentModel: model,
+      InputParameterList: { ...model, defaultParameters: [{ name: 'MouthOpen', min: 0, max: 1, defaultValue: 0 }], customParameters: [] },
+      ExpressionState: { ...model, expressions: [{ file: 'local.exp3.json', active: false }] },
+    }
+    assert.ok(Object.hasOwn(replies, type), 'setup must not drive the model')
+    ws.send(JSON.stringify({ ...request, messageType: type + 'Response', data: replies[type as keyof typeof replies] }))
+  }))
+  assert.equal((await vtsSetupState(dir)).mode, 'configured')
+  assert.equal((await prepareVtsSetup(options)).ok, false)
+  await rm(file)
+  assert.equal((await vtsSetupState(dir)).mode, 'inspect')
+  assert.equal((await prepareVtsSetup({ ...options, mode: 'inspect', approveReuse: async () => false })).ok, false)
+  await rm(token)
+  assert.equal((await vtsSetupState(dir)).mode, 'new')
+  assert.equal((await prepareVtsSetup({ ...options, mode: 'pair' })).ok, false)
+  for (const port of [0, 1, 65536, 1.1, NaN])
+    assert.equal((await prepareVtsSetup({ ...options, port })).ok, false)
+  assert.deepEqual(calls, [])
+
+  const draft = await prepareVtsSetup(options)
+  assert.ok(draft.ok && draft.preview && draft.preflight && draft.save)
+  assert.deepEqual(draft.preview, { name: 'Demo', port: profile.port, expressions: 1 })
+  assert.doesNotMatch(JSON.stringify(draft), /test-only-credential|model-one|local\.exp3/)
+  assert.deepEqual(await readdir(dir), [])
+  const verify = async (scratch: string) => {
+    const child = spawn(process.execPath, ['--import', 'tsx', 'tools/vts-bridge/main.ts',
+      '--check', '--check-id', '--runtime-dir', scratch, '--stage-port', '1'], { windowsHide: true, timeout: 8000 })
+    let output = ''
+    child.stdout.on('data', chunk => { output += chunk })
+    const [code] = await once(child, 'close')
+    assert.equal(code, output.trim() === 'ready' ? 0 : 1)
+    return output.trim()
+  }
+  // The new model's display name even matches the previous ID. An ordinary name fallback is unsafe.
+  model.modelName = model.modelID
+  model.modelID = 'model-two'
+  assert.equal(await draft.preflight(verify), 'model')
+  assert.deepEqual(await readdir(dir), [])
+  model.modelID = 'model-one'
+  assert.equal(await draft.preflight(verify), 'ready')
+  assert.equal(draft.save(), null)
+  assert.equal(await readFile(token, 'utf8'), 'test-only-credential')
+  assert.equal((await readProfile(dir)).model, 'model-one')
+  assert.equal(calls.filter(x => x === 'AuthenticationToken').length, 1)
+  assert.deepEqual((await readdir(dir)).sort(), ['vts-token', 'vts.json'])
+
+  await rm(file)
+  const resume = await prepareVtsSetup({ ...options, mode: 'inspect' })
+  assert.ok(resume.ok && resume.save)
+  assert.equal(calls.filter(x => x === 'AuthenticationToken').length, 1)
+  model.modelName = 'Named avatar'
+  const edited = JSON.stringify({ ...profile, model: model.modelName, expressions: {}, mapping: { mouthOpenScale: 0.8 } })
+  await writeFile(file, edited)
+  assert.ok(resume.save())
+  assert.equal(await readFile(file, 'utf8'), edited)
+  await rm(token)
+  assert.deepEqual(await vtsSetupState(dir), { ok: true, mode: 'pair', port: profile.port })
+  const paired = await prepareVtsSetup({ ...options, mode: 'pair' })
+  assert.ok(paired.ok && paired.preflight && paired.save)
+  model.modelName = 'Renamed'
+  assert.equal(await paired.preflight(verify), 'model')
+  model.modelName = 'Named avatar'
+  assert.equal(await paired.preflight(verify), 'ready')
+  assert.equal(paired.save(), null)
+  assert.equal(await readFile(file, 'utf8'), edited)
+})
+
+test('cancelled VTS setup closes the pending approval and removes its scratch directory', async t => {
+  const { dir, api, profile } = await fixture(t)
+  await rm(join(dir, 'vts.json'))
+  await rm(join(dir, 'vts-token'))
+  const cancel = new AbortController()
+  api.on('connection', ws => ws.once('message', () => cancel.abort()))
+  const result = await prepareVtsSetup({
+    dir, port: profile.port, stagePort: 1, nodeBin: process.execPath, env: process.env,
+    signal: AbortSignal.any([cancel.signal, AbortSignal.timeout(8000)]), mode: 'new', approveReuse: async () => false,
+  })
+  assert.ok(cancel.signal.aborted)
+  assert.equal(result.ok, false)
+  assert.deepEqual(await readdir(dir), [])
 })
 
 test('custom declarative mapping scales outputs and optional voiced corner lift clears on cutoff', t => {

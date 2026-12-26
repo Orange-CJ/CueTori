@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
+import type { VtsSetupBridge } from './VtsSetupWizard'
 import { ArrowLeftRight, RotateCw } from 'lucide-react'
 import {
   AckBanner,
@@ -8,6 +9,10 @@ import {
   StudioCard,
   type AckState,
 } from '../ui/primitives'
+
+const VtsSetupWizard = lazy(() => import('./VtsSetupWizard').catch(() => ({
+  default: () => <p className="studio-error" role="alert">VTS 向导加载失败，请刷新控制台后重试。当前舞台未切换。</p>,
+})))
 
 export type RendererKind = 'live2d' | 'vts'
 
@@ -19,9 +24,9 @@ export interface DesktopRendererState {
   reason?: string
 }
 
-export interface DesktopControlBridge {
+export interface DesktopControlBridge extends VtsSetupBridge {
   rendererState: () => Promise<DesktopRendererState>
-  switchRenderer: (target: RendererKind) => Promise<{ ok: boolean; message?: string }>
+  switchRenderer: (target: RendererKind, setupId?: string) => Promise<{ ok: boolean; message?: string }>
 }
 
 declare global {
@@ -40,6 +45,10 @@ function readBridge(): DesktopControlBridge | null {
   const bridge = window.desktopControl
   if (!bridge || typeof bridge.rendererState !== 'function' || typeof bridge.switchRenderer !== 'function') return null
   return bridge
+}
+
+function revealVtsError(node: HTMLDivElement | null) {
+  node?.scrollIntoView({ block: 'nearest' })
 }
 
 export function RendererSwitchCard({
@@ -87,14 +96,24 @@ export function RendererSwitchCard({
   }, [bridge, current])
 
   const canSwitch = Boolean(bridge && info?.managed && !busy)
-  const needsConfirm = canSwitch && pending !== current
+  const needsConfirm = Boolean(bridge && info?.managed && pending !== current)
 
-  const confirmSwitch = async () => {
-    if (!bridge || !needsConfirm) return
+  const cancel = () => {
+    setPending(current)
+    setAck(null)
+  }
+  useEffect(() => {
+    if (!needsConfirm) return
+    window.addEventListener('desktop-control-close', cancel)
+    return () => window.removeEventListener('desktop-control-close', cancel)
+  }, [current, needsConfirm])
+
+  const confirmSwitch = async (setupId?: string) => {
+    if (!bridge || !needsConfirm || busy) return
     setBusy(true)
     setAck({ tone: 'pending', text: pending === 'vts' ? '正在检查 VTS 授权、皮套和表情映射…' : '正在检查原生角色资源和所需组件…' })
     try {
-      const result = await bridge.switchRenderer(pending)
+      const result = await bridge.switchRenderer(pending, setupId)
       if (!result.ok) {
         setBusy(false)
         setAck({ tone: 'err', text: result.message || '切换渲染端失败，请检查配置后重试。' })
@@ -106,6 +125,29 @@ export function RendererSwitchCard({
       setAck({ tone: 'err', text: error instanceof Error ? error.message : String(error) })
     }
   }
+
+  const confirmation = (setupId?: string) => (
+    <div className="rounded-lg bg-studio-well border border-amber-400/30 p-2.5 flex flex-col gap-2 text-xs leading-5">
+      <p className="m-0 text-amber-200">
+        {pending === 'vts'
+          ? setupId
+            ? '预检通过后才会保存配置、中断播报并重启。预检失败会保留当前舞台。OBS 画面需切到 Spout2。'
+            : '请先打开 VTS 并加载对应皮套。预检通过后将中断播报并重启，OBS 需切到 Spout2 画面源。'
+          : '确认切回上次保存的原生角色？内置小鸟和 PNG 无需 Core。预检通过后将中断播报并重启，OBS 需切回原有画面源。'}
+      </p>
+      <p className="m-0 text-amber-200">
+        重启会断开直播间连接。由控制台启动的 BliveChat 需手动重新启动。
+        {info?.launchSource && <>启动参数已指定{info.launchSource === 'web' ? ' Web 直连' : ' BliveChat 身份码'}，重启后将优先使用该弹幕源。</>}
+      </p>
+      <div className="flex flex-wrap items-center gap-2">
+        <StudioButton variant="primary" size="sm" disabled={busy} onClick={() => void confirmSwitch(setupId)}>
+          <RotateCw className="w-3.5 h-3.5" />
+          <span>{setupId ? '确认保存并重启' : '确认切换并重启'}</span>
+        </StudioButton>
+        <StudioButton size="sm" disabled={busy} onClick={cancel}>取消</StudioButton>
+      </div>
+    </div>
+  )
 
   return (
     <StudioCard
@@ -124,35 +166,12 @@ export function RendererSwitchCard({
           }}
         />
 
-        {needsConfirm && (
-          <div className="rounded-lg bg-studio-well border border-amber-400/30 p-2.5 flex flex-col gap-2 text-xs leading-5">
-            <p className="m-0 text-amber-200">
-              {pending === 'vts'
-                ? '请先打开 VTS 并加载对应皮套。预检通过后将中断播报并重启，OBS 需切到 Spout2 画面源。'
-                : '确认切回上次保存的原生角色？内置小鸟和 PNG 无需 Core。预检通过后将中断播报并重启，OBS 需切回原有画面源。'}
-            </p>
-            <p className="m-0 text-amber-200">
-              重启会断开直播间连接。由控制台启动的 BliveChat 需手动重新启动。
-              {info?.launchSource && <>启动参数已指定{info.launchSource === 'web' ? ' Web 直连' : ' BliveChat 身份码'}，重启后将优先使用该弹幕源。</>}
-            </p>
-            <div className="flex items-center gap-2">
-              <StudioButton variant="primary" size="sm" disabled={busy} onClick={() => void confirmSwitch()}>
-                <RotateCw className="w-3.5 h-3.5" />
-                <span>确认切换并重启</span>
-              </StudioButton>
-              <StudioButton
-                size="sm"
-                disabled={busy}
-                onClick={() => {
-                  setPending(current)
-                  setAck(null)
-                }}
-              >
-                取消
-              </StudioButton>
-            </div>
-          </div>
-        )}
+        {needsConfirm && (pending === 'vts' && typeof bridge?.vtsSetupState === 'function' ? (
+          <Suspense fallback={<p className="m-0 text-xs text-slate-400">正在打开 VTS 设置…</p>}>
+            <VtsSetupWizard bridge={bridge} confirming={busy} confirmation={confirmation}
+              cancel={cancel} clearAck={() => setAck(null)} />
+          </Suspense>
+        ) : confirmation())}
 
         {!bridge && (
           <p className="m-0 text-xs leading-5 text-slate-400">
@@ -164,7 +183,11 @@ export function RendererSwitchCard({
           <p className="m-0 text-xs leading-5 text-amber-300">{info.reason}</p>
         )}
 
-        <AckBanner ack={ack} />
+        {pending === 'vts' && ack?.tone === 'err' ? (
+          <div ref={revealVtsError} role="alert" className="scroll-mb-2">
+            <AckBanner ack={ack} />
+          </div>
+        ) : <AckBanner ack={ack} />}
       </div>
     </StudioCard>
   )
