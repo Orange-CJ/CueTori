@@ -12,6 +12,7 @@
 | 不装语音模型，先检查代码和前端 | [只验证源码](QUICKSTART.zh-CN.md#只验证源码) |
 | 从旧版升级，核对配置路径和窗口名 | [更名与兼容性](USAGE.zh-CN.md#更名与兼容性) |
 | 配置 Worker、Python、角色、桌面与 OBS | [安装与运行指南](USAGE.zh-CN.md) |
+| 用 VTube Studio + Spout2 渲染和标定角色 | [VTS 桥接与 Agent 适配指南](../tools/vts-bridge/README.md) |
 | 下载语音模型、制作自己的参考音色 | [准备语音权重和参考音色](QUICKSTART.zh-CN.md#准备语音权重和参考音色) |
 | 找到弹幕、回复队列、音频与舞台代码 | [系统架构](../ARCHITECTURE.zh-CN.md) |
 | 接入本地插件，维护梗百科 | [插件协议与示例](PLUGIN-HOOKS.zh-CN.md) |

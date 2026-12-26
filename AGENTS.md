@@ -29,6 +29,7 @@
 | 操作台命令与持久化 | `server/transport/control.ts`、`server/OperatorCommands.ts`、`server/StandaloneWSServer.ts` | `tests/turn-commands.test.ts`、`tests/memory-and-revocation.test.ts`、`tests/ws.test.ts` |
 | HTTP 路由与鉴权 | `server/transport/HttpRoutes.ts`、`server/StandaloneWSServer.ts` | `tests/ws.test.ts`、`tests/desktop-auth.test.ts`、`tests/static.test.ts` |
 | 舞台与 OBS | `server/StandaloneWSServer.ts`、`web/src/stageController.ts`、`web/src/Live2DHost.ts` | `tests/ws.test.ts`、`tests/stage-sync.test.ts`、`tests/stage-transitions.test.ts` |
+| VTS 桥接与渲染端切换 | `tools/vts-bridge/`、`server/VtsRenderer.ts`、`desktop/control-preload.cjs`、`web/src/panels/RendererSwitchCard.tsx` | `tests/vts-bridge.test.ts`、`tests/desktop-cli.test.ts`、`tests/studio.test.ts`、`tests/ws.test.ts` |
 | 本地插件 | `contracts/plugin.ts`、`server/PluginHost.ts`、`server/plugins/config.ts`、`server/PluginRPC.ts` | `tests/plugin-host.test.ts`、`tests/plugin-hooks.test.ts` |
 
 内核从 [server/main.ts](server/main.ts) 组装各模块。跨进程改动先顺着[一条弹幕的处理路径](ARCHITECTURE.zh-CN.md)找到两端。

@@ -118,6 +118,7 @@ AMD 和 Intel 显卡暂未适配 GPU 语音推理。其他 NVIDIA 显卡可查�
 | 试播或换自己的角色 | [离线试播](docs/PORTABLE.zh-CN.md#先离线试播) · [自定义 PNG](docs/PORTABLE.zh-CN.md#用自己的-png-角色) · [导入 Live2D](docs/PORTABLE.zh-CN.md#可选的-live2d-舞台) |
 | 在便携版里试听或制作音色 | [首次语音配置](docs/PORTABLE.zh-CN.md#首次语音配置) · [单独制作音色](docs/PORTABLE.zh-CN.md#从-wav-制作音色)（双击 `Make-Voice.cmd`） |
 | 从源码启动 | [第一次开口](docs/QUICKSTART.zh-CN.md) · [准备 Electron](docs/USAGE.zh-CN.md#环境准备) 后双击 `启动桌面.cmd` · [导入 Live2D 角色](docs/USAGE.zh-CN.md#模型导入) |
+| 用 VTube Studio 60 fps + Spout2 渲染 | [VTS 桥接与 Spout2 指南](tools/vts-bridge/README.md)（源码版和便携版配对、桌面切换、表情与口型标定） |
 | 让角色回复弹幕 | [便携版配置](docs/PORTABLE.zh-CN.md#配置和资源) · [源码版配置与启动](docs/USAGE.zh-CN.md#配置与启动) · [队列、打断与暖场](docs/USAGE.zh-CN.md#舞台与控制台特性) |
 | 把角色放进 OBS | 默认浏览器源为 `http://127.0.0.1:8787/?mode=obs`，详见[运行模式](docs/USAGE.zh-CN.md#常用运行模式)。 |
 | 只验证源码 | [安装依赖、运行快速测试并构建前端](docs/QUICKSTART.zh-CN.md#只验证源码)。 |
