@@ -24,6 +24,8 @@ export async function releaseControlCapture(webContents) {
 export async function stopManagedKernel(child, forceStop, audit = false) {
   if (child === null) return null
   if (!child.pid) return { error: 'spawn failed' }
+  // An unexpected exit while releasing capture is not an acknowledgement of our stop.
+  if (child.exitCode === 0) return { error: 'kernel exited before stop' }
   if (child.exitCode !== null || child.signalCode !== null) {
     return { code: child.exitCode, signal: child.signalCode }
   }

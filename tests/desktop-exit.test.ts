@@ -72,6 +72,13 @@ test('AR03 a prior kernel exit counts, and an existing application failure takes
   assert.equal(desktopExitCode(0, await stopManagedKernel({ pid: undefined }, unexpectedKill)), 1)
 })
 
+test('AR03 an early clean exit during capture release cannot confirm a managed stop', async () => {
+  const child = { pid: 1, exitCode: 0, signalCode: null }
+  const result = await stopManagedKernel(child, unexpectedKill)
+  assert.equal(desktopExitCode(0, result), 1)
+  assert.equal(desktopExitCode(7, result), 7)
+})
+
 test('AR03 --no-kernel keeps the desktop result', async () => {
   const result = await stopManagedKernel(null, unexpectedKill)
   assert.equal(desktopExitCode(0, result), 0)

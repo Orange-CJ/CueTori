@@ -79,7 +79,7 @@ const {
 const configSource = rehearsal ? null : await readConfigSource(configPath)
 
 let managedKernel = null
-let releaseExternalCapture = null
+let closeControlOnExit = null
 let kernelLogClosed = Promise.resolve()
 
 let vtsReleaseWarning = false
@@ -161,8 +161,7 @@ async function exitApp(code = 0, failure = null, relaunchArgs = null) {
   if (shuttingDown) return
   shuttingDown = true
   rendererCheck?.abort()
-  // An attached kernel survives menu quit and app.quit().
-  if (code === 0 && releaseExternalCapture) await releaseExternalCapture()
+  if (code === 0 && closeControlOnExit) await closeControlOnExit()
   if (stopRehearsal) {
     const drained = await waitForClose(stopRehearsal(), 'desktop.rehearsal', 5000)
     if (!drained) code ||= 1
@@ -438,7 +437,7 @@ if (owner) app.whenReady().then(async () => {
     },
   })
   control.once('ready-to-show', () => {
-    if (!control.isDestroyed()) control.show()
+    if (!shuttingDown && !control.isDestroyed()) control.show()
   })
   const subtitleWidth = Math.min(820, Math.max(420, stageWidth - 80))
   const subtitleHeight = 168
@@ -542,7 +541,7 @@ if (owner) app.whenReady().then(async () => {
   control.once('closed', () => {
     ipcMain.removeHandler('desktop:renderer-state')
     ipcMain.removeHandler('desktop:switch-renderer')
-    // With VTS there is no stage to own shutdown if the control was destroyed directly.
+    // With VTS the control owns shutdown, including direct window destruction.
     if (!stage && !switchingRenderer) void exitApp(0)
   })
   for (const [window, page] of pages) {
@@ -570,7 +569,13 @@ if (owner) app.whenReady().then(async () => {
       return false
     })
     .finally(() => { releasing = undefined })
-  if (managedKernel === null) releaseExternalCapture = () => !control.isDestroyed() && releaseCapture()
+  closeControlOnExit = async () => {
+    if (control.isDestroyed()) return
+    control.hide()
+    // Keep the page alive for cancellation, then stop its polling before kernel shutdown.
+    await releaseCapture()
+    if (!control.isDestroyed()) control.destroy()
+  }
   control.on('close', async event => {
     event.preventDefault()
     if (shuttingDown || switchingRenderer) return
@@ -580,10 +585,7 @@ if (owner) app.whenReady().then(async () => {
     const released = await releaseCapture()
     if (shuttingDown || switchingRenderer || control.isDestroyed()) return
     if (!released) control.show()
-    else if (!stage) {
-      releaseExternalCapture = null
-      void exitApp(0)
-    }
+    else if (!stage) control.destroy() // 'closed' exits without requesting the same release twice.
   })
   subtitle.on('close', event => {
     if (shuttingDown) return
@@ -599,7 +601,7 @@ if (owner) app.whenReady().then(async () => {
         {
           label: '显示控制台',
           click: () => {
-            if (!control.isDestroyed()) {
+            if (!shuttingDown && !control.isDestroyed()) {
               control.show()
               control.focus()
             }
