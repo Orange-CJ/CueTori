@@ -66,6 +66,8 @@ $bin = if ($OutputDirectory) {
 $defines = @("/DVT_WORKER_SOURCE=$sourceId", "/DVT_WORKER_BASE=$revision")
 Push-Location $build
 try {
+    # MSVC embeds the json.hpp assertion path in the EXE. Keep it relative to the build directory.
+    $source = Resolve-Path -LiteralPath $source -Relative
     & cl.exe /nologo /utf-8 /EHsc /O2 /std:c++20 /MD /DGGML_BACKEND_SHARED /DGGML_SHARED @defines /I"$source/vendor" /I"$source/include" /I"$ggml/include" /Fe:"$bin/cosy-worker.exe" /Fo:"$build/cosy-worker.obj" "$workspace/workers/cosy-worker.cpp" /link lib/cosyvoice.lib lib/ggml.lib lib/ggml-base.lib
     if ($LASTEXITCODE -ne 0) { throw 'Cosy worker build failed' }
     Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $bin 'cosy-worker.exe')
