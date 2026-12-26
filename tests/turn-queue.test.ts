@@ -56,6 +56,47 @@ test('paused queue retains distinct candidates, counts displaced windows and sup
   assert.equal(c.pendingCount, 0)
 })
 
+test('model change holds the queue through cutoff, keeps paid work and restores a manual pause', async t => {
+  const gate = deferred()
+  const device = { ready: true, pid: 42, filler: () => true, async submit() {}, async end() {}, cutoff: () => gate.promise }
+  const turn = await setupTurn(t, (req, res) => { req.resume(); writeDelta(res, firstSentence); finishStream(res) }, { device })
+  const c = turn.coordinator
+  t.after(() => gate.resolve())
+  assert.ok(c.canTriggerFiller('intro'))
+  let settled = false
+  const stopping = c.holdForModelChange().then(() => { settled = true })
+  turn.window.accept(makeEvent({ tags: ['sc'] }))
+  turn.window.flush()
+  const [item] = c.operatorStatus.waiting
+  assert.ok(item)
+  assert.equal(c.canTriggerFiller('next'), false)
+  await c.handleCommand({ type: 'QUEUE_CONTROL', requestId: 'try', op: 'reply', id: item.id })
+  await c.handleCommand({ type: 'QUEUE_CONTROL', requestId: 'unpause', op: 'resume' })
+  await c.handleCommand({ type: 'PREVIEW', requestId: 'preview', voice: 'bench' })
+  assert.equal((await c.handleDemo({ type: 'speak', text: firstSentence, emotion: 'happy' })).ok, false)
+  assert.equal(turn.events.filter(e => e.type === 'ack' && !e.ok).length, 3)
+  assert.equal(settled, false)
+  gate.resolve()
+  await stopping
+  assert.equal(c.operatorStatus.waiting[0].id, item.id)
+  const done = once(turn.notices, 'speak_done', { signal: AbortSignal.timeout(3000) })
+  c.resumeAfterModelChange()
+  assert.equal((await done)[0].id, item.id)
+  await c.handleCommand({ type: 'QUEUE_CONTROL', requestId: 'pause', op: 'pause' })
+  await c.holdForModelChange()
+  c.resumeAfterModelChange()
+  assert.equal(c.operatorStatus.paused, true)
+})
+
+test('model change does not certify a cutoff completed by device replacement', async t => {
+  const device = { ready: true, pid: 1, filler: () => true, async submit() {}, async end() {}, async cutoff() { this.pid++ } }
+  const { coordinator: c } = await setupTurn(t, () => assert.fail(), { device })
+  assert.ok(c.canTriggerFiller('intro'))
+  await assert.rejects(c.holdForModelChange(), /device changed/)
+  c.resumeAfterModelChange()
+  assert.equal(c.operatorStatus.paused, false)
+})
+
 test('paused queue expires chat before paid replies and exposes capped overflow and expiry records', async t => {
   const turn = await setupTurn(t, () => assert.fail('paused or expired reply reached LLM'))
   const c = turn.coordinator

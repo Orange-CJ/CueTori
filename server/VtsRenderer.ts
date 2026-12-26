@@ -1,8 +1,14 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { isVtsStatus, type VtsStatus } from '../contracts/index'
+import { vtsChangeMs } from '../contracts/vts.mjs'
+import type { TurnCoordinator } from './TurnCoordinator'
 import { vtsReleaseUnconfirmed } from '../contracts/shutdown.mjs'
 import { checkVtsProfile } from '../tools/vts-bridge/profile.mjs'
+
+type SpeechGate = Pick<TurnCoordinator, 'holdForModelChange' | 'resumeAfterModelChange'>
+type ChangeState = 'preparing' | 'prepared' | 'unconfirmed' | 'resuming'
+type ChangeReply = 'prepared' | 'unconfirmed' | 'ready' | 'lost'
 
 // Only loaded for --renderer vts. The bridge is a read-only stage client, never an audio consumer.
 export class VtsRenderer {
@@ -11,7 +17,13 @@ export class VtsRenderer {
   // A replacement can stop cleanly before it has validated the model and injected a frame.
   private pendingExit?: Error | 'unconfirmed'
   private closing?: Promise<void | 'unconfirmed'>
-  status: VtsStatus = { state: 'connecting' }
+  private workerStatus: VtsStatus = { state: 'connecting' }
+  private change?: ChangeState
+  private reply?: (state: ChangeReply) => void
+
+  get status(): VtsStatus {
+    return this.change ? { state: this.change } : this.workerStatus
+  }
 
   private constructor(private dir: string, private port: number) {}
 
@@ -21,7 +33,7 @@ export class VtsRenderer {
   }
 
   start() {
-    if (this.closing || this.child) return
+    if (this.closing || this.child || this.change) return
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
       /^(PATH|SYSTEMROOT|TEMP|TMP|USERPROFILE|HOME|ELECTRON_RUN_AS_NODE)$/i.test(key)))
     try {
@@ -36,7 +48,9 @@ export class VtsRenderer {
         if (this.closing || child !== this.child) return
         if (!isVtsStatus(message)) return console.error('vts.invalid_status')
         if (message.state === 'ready') this.pendingExit = undefined
-        this.status = { state: message.state, fps: message.fps }
+        this.workerStatus = { state: message.state, fps: message.fps }
+        if (message.state === 'prepared' || message.state === 'unconfirmed' ||
+            (message.state === 'ready' && this.change === 'resuming')) this.reply?.(message.state)
       })
       // The parent can lose IPC without receiving close. Reap each generation once.
       const finished = (code: number | null, signal: NodeJS.Signals | null) => {
@@ -57,9 +71,64 @@ export class VtsRenderer {
   private restart(reason: string) {
     // Even a zero exit before our stop request leaves release unconfirmed.
     this.pendingExit ??= 'unconfirmed'
-    this.status = { state: 'error' }
+    this.workerStatus = { state: 'error' }
+    // A replacement would lose the pinned ID and could immediately take over another model.
+    if (this.change) {
+      this.change = 'unconfirmed'
+      this.reply?.('lost')
+      console.error('vts.change_interrupted', reason)
+      return
+    }
     console.error('vts.restart', reason)
     this.retry = setTimeout(() => this.start(), 10_000).unref()
+  }
+
+  async changeModel(action: 'prepare' | 'resume', speech: SpeechGate) {
+    const child = this.child
+    if (this.closing || !child?.connected) return 'lost'
+    if (action === 'prepare') {
+      if (this.status.state !== 'ready') return 'busy'
+      this.change = 'preparing'
+      let timer: NodeJS.Timeout | undefined
+      try {
+        await Promise.race([speech.holdForModelChange(), new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(Error('Speech cutoff timeout')), 4000)
+        })])
+      } catch {
+        if (this.child !== child) return 'lost'
+        this.change = undefined
+        speech.resumeAfterModelChange()
+        return 'audio'
+      } finally { clearTimeout(timer) }
+      if (this.child !== child) return 'lost'
+    } else {
+      if (this.change !== 'prepared' && this.change !== 'unconfirmed') return 'busy'
+      this.change = 'resuming'
+    }
+    const result = await new Promise<ChangeReply>(resolve => {
+      const done = (state: ChangeReply) => {
+        if (this.reply !== done) return
+        this.reply = undefined
+        clearTimeout(timer)
+        resolve(state)
+      }
+      const timer = setTimeout(() => done('lost'), vtsChangeMs)
+      this.reply = done
+      try { child.send(action, error => { if (error) done('lost') }) }
+      catch { done('lost') }
+    })
+    if (result === 'lost' || this.child !== child) {
+      this.change = 'unconfirmed'
+      // Never let a timed-out request resume injection behind the operator's back.
+      if (this.child === child) {
+        this.pendingExit ??= 'unconfirmed'
+        void this.close().catch(() => console.error('vts.change_stop_failed'))
+      }
+      return 'lost'
+    }
+    this.change = result === 'ready' ? undefined : result
+    if (result === 'ready') speech.resumeAfterModelChange()
+    return result
   }
 
   close() {
@@ -74,6 +143,7 @@ export class VtsRenderer {
 
   private async stop(): Promise<void | 'unconfirmed'> {
     clearTimeout(this.retry)
+    this.reply?.('lost')
     const child = this.child
     this.child = undefined // Shutdown owns this child now, including synchronous exit events.
     if (child?.pid) {

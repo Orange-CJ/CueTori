@@ -33,6 +33,15 @@ export const BRIDGE_INPUT_PARAMETERS = [
   'CheekPuff',
 ] as const
 
+// The last pose can survive a model load. Only reset inputs this driver actually writes.
+export function neutralPose(mapping: VtsMapping, available: Set<string>) {
+  const eye = clamp(mapping.eyeOpenScale)
+  const rest: Partial<Record<typeof BRIDGE_INPUT_PARAMETERS[number], number>> = {
+    MouthSmile: 0.5, EyeOpenLeft: eye, EyeOpenRight: eye, Brows: mapping.browCenter,
+  }
+  return BRIDGE_INPUT_PARAMETERS.filter(id => available.has(id)).map(id => ({ id, value: rest[id] ?? 0 }))
+}
+
 // Only local, read-only stage events enter the driver. No text, model files or audio are sent to VTS.
 export class Driver {
   private readonly bus = new Bus()

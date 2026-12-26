@@ -1,4 +1,5 @@
 import { lazy, Suspense, useEffect, useState } from 'react'
+import type { VtsStatus } from '../../../contracts/index'
 import type { VtsSetupBridge } from './VtsSetupWizard'
 import { ArrowLeftRight, RotateCw } from 'lucide-react'
 import {
@@ -29,6 +30,7 @@ export interface DesktopRendererState {
 
 export interface DesktopControlBridge extends VtsSetupBridge {
   rendererState: () => Promise<DesktopRendererState>
+  changeVtsModel?: (action: 'prepare' | 'resume') => Promise<{ ok: boolean; message?: string }>
   switchRenderer: (target: RendererKind, setupId?: string, nativeStart?: NativeStart) => Promise<{ ok: boolean; message?: string }>
 }
 
@@ -57,23 +59,28 @@ function revealVtsError(node: HTMLDivElement | null) {
 export function RendererSwitchCard({
   current,
   desktop,
+  vtsState,
 }: {
   current: RendererKind
   desktop: boolean
+  vtsState?: VtsStatus['state']
 }) {
   const bridge = desktop ? readBridge() : null
   const [info, setInfo] = useState<DesktopRendererState | null>(null)
   const [pending, setPending] = useState<RendererKind>(current)
   const [nativeStart, setNativeStart] = useState<'saved' | NativeStart>('saved')
+  const [askPrepare, setAskPrepare] = useState(false)
+  const held = vtsState === 'prepared' || vtsState === 'unconfirmed'
   const [managing, setManaging] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [feedback, setFeedback] = useState<AckState | null>(null)
-  const busy = submitting || !!info?.checking || !!info?.switching
+  const busy = submitting || !!info?.checking || !!info?.switching || vtsState === 'preparing' || vtsState === 'resuming'
   const ack: AckState | null = info?.switching ? { tone: 'pending', text: '正在重启桌面与托管内核…' }
     : info?.checking ? { tone: 'pending', text: '正在检查渲染端…' } : feedback
 
   useEffect(() => {
     setPending(current)
+    setAskPrepare(false)
     setManaging(false)
     setNativeStart('saved')
   }, [current])
@@ -121,6 +128,19 @@ export function RendererSwitchCard({
     return () => window.removeEventListener('desktop-control-close', cancel)
   }, [current, needsConfirm])
 
+  const changeModel = async (action: 'prepare' | 'resume') => {
+    if (!canSwitch || !bridge?.changeVtsModel) return
+    setSubmitting(true)
+    setAskPrepare(false)
+    setFeedback({ tone: 'pending', text: action === 'prepare' ? '正在打断播报并释放表情…' : '正在核对原档案…' })
+    try {
+      const result = await bridge.changeVtsModel(action)
+      setFeedback(result.ok ? null : { tone: 'err', text: result.message || '换模状态未确认，请检查 VTS。' })
+    } catch {
+      setFeedback({ tone: 'err', text: '未收到换模确认，请检查桌面与内核连接。' })
+    } finally { setSubmitting(false) }
+  }
+
   const confirmSwitch = async (setupId?: string) => {
     if (!bridge || !needsConfirm || busy) return
     setSubmitting(true)
@@ -162,7 +182,8 @@ export function RendererSwitchCard({
       <p className="m-0 text-amber-200">
         {pending === 'vts'
           ? current === 'vts'
-            ? '预检通过后才会应用档案、中断播报并重启。请保持 VTS 当前皮套不变。'
+            ? held ? '预检通过后才会应用档案并重启。预检失败将保留当前档案并继续暂停播报。'
+              : '预检通过后才会应用档案、中断播报并重启。请保持 VTS 当前皮套不变。'
             : setupId
               ? '预检通过后才会保存配置、中断播报并重启。预检失败会保留当前舞台。OBS 画面需切到 Spout2。'
               : '请先打开 VTS 并加载对应皮套。预检通过后将中断播报并重启，OBS 需切到 Spout2 画面源。'
@@ -194,6 +215,7 @@ export function RendererSwitchCard({
           options={OPTIONS.map(option => ({ ...option, disabled: !canSwitch }))}
           value={pending}
           onChange={value => {
+            setAskPrepare(false)
             setManaging(false)
             setPending(value)
             setNativeStart('saved')
@@ -201,9 +223,35 @@ export function RendererSwitchCard({
           }}
         />
 
+        {held && info?.managed && (
+          <p role="status" className="m-0 text-xs leading-5 text-amber-200">
+            {vtsState === 'prepared'
+              ? '已暂停注入。现在可在 VTS 更换皮套，加载完成后到「管理皮套档案」识别当前皮套。'
+              : '未确认释放，请勿换模。检查连接与表情，恢复原档案后重试。'}
+            {needsConfirm && '取消配置不会恢复播报，返回后可选择恢复原档案。'}
+          </p>
+        )}
         {current === 'vts' && !needsConfirm && info?.managed && bridge?.vtsProfiles && (
-          <StudioButton size="sm" disabled={!canSwitch}
-            onClick={() => { setManaging(true); setFeedback(null) }}>管理皮套档案</StudioButton>
+          askPrepare && vtsState === 'ready' ? (
+            <div className="flex flex-col gap-2 rounded-lg border border-amber-400/30 bg-studio-well p-2.5 text-xs leading-5">
+              <p className="m-0 text-amber-200">将打断当前播报并暂停新播报，待回复仍会按原规则过期。请等释放确认后再去 VTS 换模。</p>
+              <div className="flex flex-wrap gap-2">
+                <StudioButton size="sm" variant="primary" disabled={busy} onClick={() => void changeModel('prepare')}>确认打断并准备</StudioButton>
+                <StudioButton size="sm" disabled={busy} onClick={() => setAskPrepare(false)}>取消</StudioButton>
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-wrap gap-2">
+              {bridge.changeVtsModel && (held ? (
+                <StudioButton size="sm" disabled={!canSwitch} onClick={() => void changeModel('resume')}>恢复原档案</StudioButton>
+              ) : (
+                <StudioButton size="sm" disabled={!canSwitch || vtsState !== 'ready'}
+                  onClick={() => { setAskPrepare(true); setFeedback(null) }}>准备换模</StudioButton>
+              ))}
+              <StudioButton size="sm" disabled={!canSwitch}
+                onClick={() => { setAskPrepare(false); setManaging(true); setFeedback(null) }}>管理皮套档案</StudioButton>
+            </div>
+          )
         )}
 
         {needsConfirm && (pending === 'vts' && typeof bridge?.vtsSetupState === 'function' ? (

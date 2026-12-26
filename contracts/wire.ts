@@ -269,7 +269,8 @@ export type MemoryOp =
   | { op: 'delete_profile'; uid: string }
   | { op: 'clear_profiles' }
   | { op: 'reset_all' }
-export const vtsStates = ['connecting', 'offline', 'auth', 'model', 'mapping', 'ready', 'error'] as const
+export const vtsStates = ['connecting', 'offline', 'auth', 'model', 'mapping', 'ready', 'error',
+  'preparing', 'prepared', 'unconfirmed', 'resuming'] as const
 export interface VtsStatus {
   state: typeof vtsStates[number]
   fps?: number

@@ -451,6 +451,25 @@ try {
   void blivechatHost.refreshProbe()
   context.resumePendingSummary()
   hub.setTokensReady(true)
+  if (vts && managed && process.send) {
+    // A desktop-only operation. Stage sockets and external control pages cannot request a hold.
+    process.on('message', command => {
+      if (!command || typeof command !== 'object' || !('type' in command) || command.type !== 'vts.change' ||
+          !('id' in command) || typeof command.id !== 'number' || !Number.isSafeInteger(command.id) ||
+          !('action' in command) || (command.action !== 'prepare' && command.action !== 'resume') || closing) return
+      const id = command.id
+      void vts.changeModel(command.action, coordinator).catch(() => {
+        console.error('vts.change_failed')
+        return 'lost'
+      }).then(result => {
+        // Publish the confirmed state immediately instead of waiting for the next heartbeat.
+        if (!closing) hub?.publish({ type: 'health', ...metrics.health() }, 'operator')
+        if (process.connected) process.send?.({ type: 'vts.changed', id, result }, undefined, undefined, error => {
+          if (error) console.warn('vts.change_notify')
+        })
+      }).catch(() => console.warn('vts.change_notify'))
+    })
+  }
   vts?.start()
   // The optional audio package may be absent. Don't restart a missing interpreter forever.
   if (portableDataDir && config.python === '.venv/Scripts/python.exe' && !existsSync(config.python)) {

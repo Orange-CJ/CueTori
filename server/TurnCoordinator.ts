@@ -46,6 +46,7 @@ export class TurnCoordinator {
   private mutedUntil = 0
   private httpAuthBlocked = false
   private lastFillerId: string | null = null
+  private pausedBeforeModelChange?: boolean
   private pendingCutoff: Promise<void> | null = null
   private pendingTimer: ReturnType<typeof setTimeout> | null = null
   private idleTimer: ReturnType<typeof setTimeout> | null = null
@@ -72,7 +73,7 @@ export class TurnCoordinator {
         if (error !== null) this.publishOperatorStatus()
         return error
       },
-      canPreview: voice => this.active === null && !this.local.busy &&
+      canPreview: voice => this.pausedBeforeModelChange === undefined && this.active === null && !this.local.busy &&
         deps.tts.ready && deps.device.ready && deps.voices.includes(voice),
       preview: voice => this.playLocal(randomUUID(), '你好，这是当前音色的试听。', voice, 'neutral'),
       memoryChanged: op => {
@@ -313,7 +314,31 @@ export class TurnCoordinator {
     this.scheduleNextPending()
   }
 
+  // Pause admission before cutting the current turn. Keep queued items, expiry and revocation live.
+  async holdForModelChange(): Promise<void> {
+    if (this.shuttingDown || this.pausedBeforeModelChange !== undefined) throw Error('Speech hold unavailable')
+    const { device } = this.deps
+    const cutting = this.active || this.local.busy || this.lastFillerId || this.pendingCutoff
+    const pid = device.pid
+    this.pausedBeforeModelChange = this.queue.paused
+    this.queue.setPaused(true)
+    this.clearIdleTimer()
+    await Promise.all([this.activeRun, this.local.activeRun, this.operatorInterrupt(false)])
+    // A lost device also resolves pending cutoff promises. Only the original worker can confirm this cut.
+    if (cutting && (!pid || !device.ready || device.pid !== pid)) throw Error('Audio device changed during cutoff')
+  }
+
+  resumeAfterModelChange(): void {
+    if (this.pausedBeforeModelChange === undefined) return
+    this.queue.setPaused(this.pausedBeforeModelChange)
+    this.pausedBeforeModelChange = undefined
+    this.lastActivityAt = performance.now()
+    this.scheduleNextPending()
+  }
+
   private controlQueue(action: QueueAction): string | null {
+    if (this.pausedBeforeModelChange !== undefined && (action.op === 'reply' || !('id' in action)))
+      return '换模期间已暂停播报，请先在 VTS 页恢复原档案或完成换模。'
     if (!('id' in action)) {
       this.queue.setPaused(action.op === 'pause')
       if (this.queue.paused) {
@@ -604,6 +629,7 @@ export class TurnCoordinator {
   }
 
   playLocal(id: string, text: string, voice: string, emotion: EmotionTag, demo = false): Promise<boolean> {
+    if (this.pausedBeforeModelChange !== undefined) return Promise.resolve(false)
     return this.local.play(id, text, voice, emotion, demo)
   }
 
@@ -680,6 +706,7 @@ export class TurnCoordinator {
       return reply(true, '已打断')
     }
     if (this.shuttingDown) return reply(false, '内核正在关闭')
+    if (this.pausedBeforeModelChange !== undefined) return reply(false, '换模期间已暂停播报')
     if (request.type === 'status') {
       return reply(
         this.deps.tts.ready && this.deps.device.ready,

@@ -11,6 +11,10 @@ const messages = {
   mapping: '检查 MouthOpen、表情文件名，以及是否有映射的表情已被占用。',
   error: '桥接异常，正在重试。详情见内核日志。',
   ready: '动作注入已连接',
+  preparing: '正在停止当前播报，等待 VTS 确认释放。',
+  prepared: '换模准备完成，播报与动作注入已暂停。',
+  unconfirmed: '释放未确认，播报已暂停。请检查 VTS，暂勿更换皮套。',
+  resuming: '正在核对原皮套并恢复动作注入。',
 }
 
 export function VtsPanel({ status: { state, fps }, desktop, overview }: {
@@ -27,7 +31,7 @@ export function VtsPanel({ status: { state, fps }, desktop, overview }: {
         {desktop && <p>关闭控制台会退出本次桌面会话。VTS 由你单独管理。</p>}
       </div>
     </StudioCard>}
-    <RendererSwitchCard current="vts" desktop={desktop} />
+    <RendererSwitchCard current="vts" desktop={desktop} vtsState={state} />
     {overview && <StudioCard title="OBS · Spout2" icon={<Layers />} hint="在 OBS 预览中单独核对画面。">
       <div className="flex flex-col gap-2 text-xs leading-5">
         <p>VTS 开启透明黑底和 Spout2，OBS 选择对应实例的发送端（默认 VTubeStudioSpout），使用 Premultiplied Alpha 和 1∶1 缩放。</p>

@@ -545,6 +545,25 @@ if (owner) app.whenReady().then(async () => {
       return { ok: false, message: '无法读取 VTS 配置，请检查桌面组件。' }
     }
   })
+  ipc.handle('desktop:vts-model-change', async (event, action) => {
+    assertControlSender(event)
+    if ((action !== 'prepare' && action !== 'resume') || !usingVts || setupUnavailable() || rendererCheck || setup)
+      return { ok: false, message: '请从托管 VTS 舞台操作，并先结束当前预检或配置。' }
+    rendererCheck = new AbortController()
+    const { signal } = rendererCheck
+    try {
+      setupJob = import('./vtsSetup.mjs').then(({ changeVtsModel }) => {
+        signal.throwIfAborted()
+        if (!isControlSender(event) || setupUnavailable()) throw Error('Desktop unavailable')
+        return changeVtsModel(managedKernel, action, signal)
+      })
+      return await setupJob
+    } catch {
+      return { ok: false, message: '未收到换模确认，请检查桌面与内核连接。' }
+    } finally {
+      rendererCheck = setupJob = null
+    }
+  })
   ipc.handle('desktop:vts-profiles', async (event, edit) => {
     assertControlSender(event)
     try {

@@ -1,6 +1,7 @@
 import { closeSync, fstatSync, lstatSync, openSync, unlinkSync, writeFileSync } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { vtsChangeMs } from '../contracts/vts.mjs'
 import { matchesVtsModel, readProfile, readVtsToken } from '../tools/vts-bridge/profile.mjs'
 import { chooseProfile, displayName, hasProfiles, snapshot } from './vtsProfiles.mjs'
 import { runVoiceProcess as runTool } from './voiceProcess.mjs'
@@ -8,6 +9,41 @@ import { runVoiceProcess as runTool } from './voiceProcess.mjs'
 const changed = 'VTS 配置或授权已变化，请重新选择渲染端。向导不会覆盖已有文件。'
 const storage = '无法使用当前运行目录。请检查读写权限及已有的 VTS 配置和授权文件。'
 const cancelled = '已取消 VTS 配置，当前舞台保持不变。'
+
+let changeId = 0
+
+// Only a managed VTS kernel has this IPC channel. Do not expose model IDs or runtime paths.
+export function changeVtsModel(kernel, action, signal) {
+  const id = ++changeId
+  return new Promise(resolve => {
+    const done = result => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', lost)
+      kernel.off('message', receive)
+      kernel.off('exit', lost)
+      kernel.off('disconnect', lost)
+      if (result === (action === 'prepare' ? 'prepared' : 'ready')) return resolve({ ok: true })
+      const message = result === 'audio' ? '当前播报未能及时停止，未开始换模。请稍后重试。'
+        : result === 'busy' ? '桥接状态已变化，请等连接就绪后重试。'
+        : result === 'lost' ? '未收到桥接确认，请勿换模。请检查连接，必要时重新启动桌面。'
+        : action === 'resume' ? '尚未恢复播报。请在 VTS 加载原皮套，检查连接及表情占用后重试。'
+        : '未确认口型和表情已释放，请勿换模。检查 VTS 后恢复原档案。'
+      resolve({ ok: false, message })
+    }
+    const lost = () => done('lost')
+    const receive = message => {
+      if (message?.type === 'vts.changed' && message.id === id) done(message.result)
+    }
+    const timer = setTimeout(lost, vtsChangeMs + 6000)
+    if (signal.aborted || !kernel.connected) return lost()
+    signal.addEventListener('abort', lost, { once: true })
+    kernel.on('message', receive)
+    kernel.once('exit', lost)
+    kernel.once('disconnect', lost)
+    try { kernel.send({ type: 'vts.change', id, action }, error => { if (error) lost() }) }
+    catch { lost() }
+  })
+}
 
 function setupMode(dir, { profile, token }) {
   if (profile !== null) return token === null ? 'pair' : 'configured'

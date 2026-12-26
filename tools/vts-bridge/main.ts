@@ -9,7 +9,7 @@ import { isVtsStatus, type VtsStatus } from '../../contracts/index'
 import { vtsReleaseUnconfirmed } from '../../contracts/shutdown.mjs'
 import { DEFAULT_MAPPING, checkVtsProfile, expressionMap, matchesVtsModel, readProfile } from './profile.mjs'
 import { bridgeSocketOptions, checkResponseModel, Vts, VtsApiError, VtsModelChangedError, VtsTimeoutError } from './api'
-import { Driver } from './driver'
+import { Driver, neutralPose } from './driver'
 
 const { values: opts } = parseArgs({ options: {
   'runtime-dir': { type: 'string' }, 'vts-port': { type: 'string' },
@@ -22,9 +22,16 @@ const { values: opts } = parseArgs({ options: {
 // IPC may already have disappeared while Node was loading the module graph.
 const managed = opts.managed === true
 const shutdown = new AbortController()
+let holdRequested = false
+let resuming = false
+let wake: (() => void) | undefined
 for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => shutdown.abort())
 if (managed || process.send) {
-  process.on('message', message => { if (message === 'stop') shutdown.abort() })
+  process.on('message', message => {
+    if (message === 'stop') shutdown.abort()
+    else if (managed && message === 'prepare') holdRequested = true
+    else if (managed && message === 'resume') wake?.()
+  })
   process.once('disconnect', () => shutdown.abort())
   if (!process.connected) shutdown.abort()
 }
@@ -148,7 +155,30 @@ async function prepare(vts: Vts): Promise<SessionSetup | undefined> {
   return { modelName: String(model.modelName ?? modelID), modelID, available, resume }
 }
 
-async function session(vts: Vts, setup: SessionSetup) {
+async function verifyRest(vts: Vts, setup: SessionSetup) {
+  // Read back the input registers, not the model's mouth (which may have its own idle animation).
+  const inputs = await vts.request('InputParameterList', {}, 700)
+  checkResponseModel(inputs, setup.modelID)
+  if (!Array.isArray(inputs.defaultParameters) || !Array.isArray(inputs.customParameters)) return false
+  const current = [...inputs.defaultParameters, ...inputs.customParameters]
+  for (const { id, value } of neutralPose(mapping, setup.available)) {
+    const actual = current.find(item => item?.name === id)?.value
+    if (!Number.isFinite(actual) || Math.abs(actual - value) > 0.001) return false
+  }
+  if (bindings.size) {
+    const state = await vts.request('ExpressionState', {}, 700)
+    checkResponseModel(state, setup.modelID)
+    if (!Array.isArray(state.expressions)) return false
+    for (const file of bindings.values()) {
+      if (state.expressions.find(e => e?.file === file)?.active !== false) return false
+    }
+  }
+  // Allow tracking smoothing and the configured expression fade to finish before the operator switches.
+  await sleep(Math.max(300, mapping.fadeInSec * 1000), undefined, { signal: shutdown.signal })
+  return vts.finishPreflight()
+}
+
+async function session(vts: Vts, setup: SessionSetup): Promise<boolean> {
   phase = 'error'
   const { modelName, modelID, available } = setup
   const driver = new Driver(buffer, mapping)
@@ -208,11 +238,13 @@ async function session(vts: Vts, setup: SessionSetup) {
   let injectionUnconfirmed = false
   let nextStats = 0
   let stopped = false
+  let parking = false
   async function resetMouth() {
     await injection
     if (!injected && !injectionUnconfirmed) return true
     if (!vts.open) return false
-    const parameterValues = ['MouthOpen', 'JawOpen'].filter(id => available.has(id)).map(id => ({ id, value: 0 }))
+    const parameterValues = parking ? neutralPose(mapping, available) :
+      ['MouthOpen', 'JawOpen'].filter(id => available.has(id)).map(id => ({ id, value: 0 }))
     await vts.request('InjectParameterData', { mode: 'set', parameterValues }, 500)
     return true
   }
@@ -223,8 +255,8 @@ async function session(vts: Vts, setup: SessionSetup) {
   }
   try {
     try { await once(stage, 'open', { signal: shutdown.signal }) }
-    catch { return } // The stage socket error handler already reported the failure.
-    while (!shutdown.signal.aborted && stage.readyState === WebSocket.OPEN && vts.open) {
+    catch { return false } // The stage socket error handler already reported the failure.
+    while (!holdRequested && !shutdown.signal.aborted && stage.readyState === WebSocket.OPEN && vts.open) {
       if (failure) throw failure
       if (performance.now() - last > 4000) {
         console.warn('stage.timeout')
@@ -245,6 +277,8 @@ async function session(vts: Vts, setup: SessionSetup) {
           .then(() => {
             if (!injected) {
               injected = true
+              if (stopped || failure || !vts.open || stage.readyState !== WebSocket.OPEN) return
+              resuming = false
               console.info('bridge.ready', modelName, 'buffer', buffer, 'ms')
               report({ state: 'ready' })
             }
@@ -274,6 +308,7 @@ async function session(vts: Vts, setup: SessionSetup) {
     if (failure) throw failure
   } finally {
     stopped = true
+    parking = holdRequested && injected && !shutdown.signal.aborted
     stage.close(1000)
     // Each channel drains its last write before releasing it. Keep the original session error.
     const [mouthReset] = await Promise.all([
@@ -281,14 +316,42 @@ async function session(vts: Vts, setup: SessionSetup) {
       releaseExpression().catch(error => console.warn('vts.release_expression', owned?.file, String(error))),
     ])
     releaseUnconfirmed = !mouthReset || !!owned || activationUnconfirmed
-    if (owned && managed && !shutdown.signal.aborted)
+    if (parking && !releaseUnconfirmed && !shutdown.signal.aborted) {
+      releaseUnconfirmed = true
+      try { releaseUnconfirmed = !await verifyRest(vts, setup) }
+      catch { if (!shutdown.signal.aborted) console.warn('vts.rest_unconfirmed') }
+    }
+    if (owned && managed && !shutdown.signal.aborted && !parking)
       interrupted = { ...owned, modelID, expiresAt: performance.now() + recoveryMs }
   }
+  return parking && !releaseUnconfirmed
+}
+
+// Keep the original in-memory profile and pinned model ID. No sockets, retries or timers while parked.
+function waitForResume(verified: boolean) {
+  interrupted = undefined
+  return new Promise<void>(resolve => {
+    const resume = () => {
+      shutdown.signal.removeEventListener('abort', resume)
+      wake = undefined
+      resolve()
+    }
+    wake = resume
+    shutdown.signal.addEventListener('abort', resume, { once: true })
+    report({ state: verified ? 'prepared' : 'unconfirmed' })
+  })
 }
 
 async function main() {
   let recheckId: string | undefined
+  let verified = false
   while (!shutdown.signal.aborted) {
+    if (holdRequested || resuming) {
+      await waitForResume(verified && !releaseUnconfirmed)
+      if (shutdown.signal.aborted) return
+      holdRequested = false
+      resuming = true
+    }
     let vts: Vts | undefined
     phase = 'offline'
     try {
@@ -316,7 +379,10 @@ async function main() {
       // Keep a managed session on the first verified ID, even with a legacy
       // name-only profile. Loading another avatar requires operator confirmation.
       if (managed) requiredModelId ??= setup.modelID
-      await session(vts, setup)
+      if (holdRequested) continue
+      verified = false
+      verified = await session(vts, setup)
+      if (holdRequested || resuming) continue
       if (shutdown.signal.aborted) return
       if (!vts.open) throw Error('VTS disconnected or model switched.')
       console.warn('Stage disconnected, waiting for fresh snapshot')
@@ -330,6 +396,10 @@ async function main() {
         else console.log(vts?.open ? phase : 'offline')
       }
       if (!managed) throw error
+      if (holdRequested || resuming) {
+        console.warn('vts.change_failed', vts?.modelChanged ? 'model' : phase)
+        continue
+      }
       report({ state: vts?.open ? phase : 'offline' })
       console.warn('bridge.retry', String(error))
     } finally {

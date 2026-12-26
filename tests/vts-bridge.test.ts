@@ -11,7 +11,7 @@ import { WebSocketServer } from 'ws'
 import { vtsReleaseUnconfirmed } from '../contracts/shutdown.mjs'
 import { vtsPreflightMs } from '../contracts/vts.mjs'
 import { vtsProfiles } from '../desktop/vtsProfiles.mjs'
-import { prepareVtsSetup, vtsSetupState } from '../desktop/vtsSetup.mjs'
+import { changeVtsModel, prepareVtsSetup, vtsSetupState } from '../desktop/vtsSetup.mjs'
 import { Metrics } from '../server/Metrics'
 import { StandaloneWSServer } from '../server/StandaloneWSServer'
 import { VtsRenderer } from '../server/VtsRenderer'
@@ -322,6 +322,104 @@ test('managed bridge with a legacy model name rejects a different ID on reconnec
     await waitForWorker(retried, 8000)
     assert.ok(calls.slice(count).includes('CurrentModel'))
     assert.ok(!calls.slice(count).includes('InjectParameterData'))
+  } finally { await renderer.close() }
+})
+
+test('desktop model change ignores stale replies and detaches on abort or kernel loss', async () => {
+  let id = 0
+  const kernel = Object.assign(new EventEmitter(), { connected: true,
+    send: (message: { id: number }) => { id = message.id },
+  })
+  const controller = new AbortController()
+  const request = changeVtsModel(kernel, 'prepare', controller.signal)
+  kernel.emit('message', { type: 'vts.changed', id: id - 1, result: 'prepared' })
+  kernel.emit('message', { type: 'vts.changed', id, result: 'unconfirmed' })
+  assert.equal((await request).ok, false)
+  assert.deepEqual(kernel.eventNames(), [])
+  const resume = changeVtsModel(kernel, 'resume', controller.signal)
+  kernel.emit('message', { type: 'vts.changed', id, result: 'ready' })
+  assert.deepEqual(await resume, { ok: true })
+  const interrupted = changeVtsModel(kernel, 'prepare', controller.signal)
+  kernel.emit('disconnect')
+  assert.equal((await interrupted).ok, false)
+  const cancelled = changeVtsModel(kernel, 'prepare', controller.signal)
+  controller.abort()
+  assert.equal((await cancelled).ok, false)
+  assert.deepEqual(kernel.eventNames(), [])
+})
+
+test('preparing a model change releases owned inputs, parks, and only resumes on the pinned model', { timeout: 16_000 }, async t => {
+  const { dir, api, profile } = await fixture(t)
+  await writeFile(join(dir, 'vts.json'), JSON.stringify({ ...profile, model: 'Shared name' }))
+  const stage = new StandaloneWSServer({
+    settings: baseSettings, metrics: new Metrics(), voices: [], token: 'test', modelUrl: '',
+    getVtsStatus: () => ({ state: 'connecting' }), onCommand: async () => {},
+  })
+  await stage.listen(0)
+  t.after(() => stage.close())
+  stage.publish(control)
+  stage.publish({ type: 'playback_start', id: control.id, latencyMs: 0, ts: Date.now() })
+  const model = { modelLoaded: true, modelName: 'Shared name', modelID: 'first' }
+  const inputs = { MouthOpen: 0, JawOpen: 0, MouthSmile: 0.5, CheekPuff: 0 }
+  const owned = { file: 'test.exp3.json', active: false }
+  let stale = false, disconnect = false, writes = 0
+  api.on('connection', ws => ws.on('message', async raw => {
+    const req = JSON.parse(raw.toString())
+    const type = req.messageType.slice(0, -'Request'.length)
+    let data: object = {}
+    if (type === 'Authentication') data = { authenticated: true }
+    if (type === 'CurrentModel') data = model
+    if (type === 'InputParameterList') data = { ...model, customParameters: [],
+      defaultParameters: Object.entries(inputs).map(([name, value]) => ({
+        name, value: stale && name === 'MouthOpen' ? 0.7 : value,
+      })) }
+    if (type === 'ExpressionState') data = { ...model, expressions: [owned, { file: 'manual', active: true }] }
+    if (type === 'ExpressionActivation') {
+      assert.equal(req.data.expressionFile, owned.file)
+      owned.active = req.data.active
+    }
+    if (type === 'Statistics') data = { framerate: 60 }
+    if (type === 'InjectParameterData') {
+      writes++
+      for (const { id, value } of req.data.parameterValues) inputs[id as keyof typeof inputs] = value
+      if (disconnect && req.data.faceFound) {
+        await stage.close()
+        await new Promise(done => setTimeout(done, 80))
+      }
+    }
+    if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ ...req, messageType: type + 'Response', data }))
+  }))
+  const renderer = await VtsRenderer.load(dir, stage.boundPort)
+  const speech = { holdForModelChange: t.mock.fn(async () => {}), resumeAfterModelChange: t.mock.fn(() => {}) }
+  renderer.start()
+  try {
+    const deadline = AbortSignal.timeout(5500)
+    while (renderer.status.state !== 'ready' || !owned.active) {
+      deadline.throwIfAborted()
+      await new Promise(done => setTimeout(done, 20))
+    }
+    const pending = renderer.changeModel('prepare', speech)
+    assert.equal(await renderer.changeModel('prepare', speech), 'busy')
+    assert.equal(await pending, 'prepared')
+    assert.equal(api.clients.size, 0)
+    assert.deepEqual(inputs, { MouthOpen: 0, JawOpen: 0, MouthSmile: 0.5, CheekPuff: 0 })
+    assert.equal(owned.active, false)
+    const previous = writes
+    stage.publish({ type: 'BARGE_IN', id: control.id, reason: 'operator' })
+    model.modelID = 'same-name-different-id'
+    assert.notEqual(await renderer.changeModel('resume', speech), 'ready')
+    assert.equal(writes, previous)
+    assert.equal(speech.resumeAfterModelChange.mock.callCount(), 0)
+    model.modelID = 'first'
+    assert.equal(await renderer.changeModel('resume', speech), 'ready')
+    assert.equal(speech.resumeAfterModelChange.mock.callCount(), 1)
+    stale = true
+    assert.equal(await renderer.changeModel('prepare', speech), 'unconfirmed')
+    stale = false
+    disconnect = true
+    assert.notEqual(await renderer.changeModel('resume', speech), 'ready')
+    assert.equal(speech.resumeAfterModelChange.mock.callCount(), 1)
+    assert.equal(speech.holdForModelChange.mock.callCount(), 2)
   } finally { await renderer.close() }
 })
 
