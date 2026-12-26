@@ -417,9 +417,10 @@ test('preparing a model change releases owned inputs, parks, and only resumes on
     assert.equal(await renderer.changeModel('prepare', speech), 'unconfirmed')
     stale = false
     disconnect = true
-    assert.notEqual(await renderer.changeModel('resume', speech), 'ready')
+    assert.equal(await renderer.changeModel('resume', speech), 'unconfirmed')
     assert.equal(speech.resumeAfterModelChange.mock.callCount(), 1)
     assert.equal(speech.holdForModelChange.mock.callCount(), 2)
+    assert.equal(await renderer.close(), 'unconfirmed')
   } finally { await renderer.close() }
 })
 

@@ -84,6 +84,13 @@ const bindings = profile?.bindings ?? expressionMap(opts.expressions ? JSON.pars
 const mapping = profile?.mapping ?? DEFAULT_MAPPING
 let phase: VtsStatus['state'] = 'offline'
 let releaseUnconfirmed = false
+let parkVerified = false
+
+// A failed resume can close the mouth without confirming the full pose or a new first frame.
+function releasePending() {
+  return releaseUnconfirmed || ((holdRequested || resuming) && !parkVerified)
+}
+
 function report(status: VtsStatus) {
   if (!managed || shutdown.signal.aborted) return
   if (!process.connected) return shutdown.abort()
@@ -328,7 +335,7 @@ async function session(vts: Vts, setup: SessionSetup): Promise<boolean> {
 }
 
 // Keep the original in-memory profile and pinned model ID. No sockets, retries or timers while parked.
-function waitForResume(verified: boolean) {
+function waitForResume() {
   interrupted = undefined
   return new Promise<void>(resolve => {
     const resume = () => {
@@ -338,16 +345,15 @@ function waitForResume(verified: boolean) {
     }
     wake = resume
     shutdown.signal.addEventListener('abort', resume, { once: true })
-    report({ state: verified ? 'prepared' : 'unconfirmed' })
+    report({ state: releasePending() ? 'unconfirmed' : 'prepared' })
   })
 }
 
 async function main() {
   let recheckId: string | undefined
-  let verified = false
   while (!shutdown.signal.aborted) {
     if (holdRequested || resuming) {
-      await waitForResume(verified && !releaseUnconfirmed)
+      await waitForResume()
       if (shutdown.signal.aborted) return
       holdRequested = false
       resuming = true
@@ -380,8 +386,8 @@ async function main() {
       // name-only profile. Loading another avatar requires operator confirmation.
       if (managed) requiredModelId ??= setup.modelID
       if (holdRequested) continue
-      verified = false
-      verified = await session(vts, setup)
+      parkVerified = false
+      parkVerified = await session(vts, setup)
       if (holdRequested || resuming) continue
       if (shutdown.signal.aborted) return
       if (!vts.open) throw Error('VTS disconnected or model switched.')
@@ -411,7 +417,7 @@ async function main() {
   }
 }
 main().then(() => {
-  if (releaseUnconfirmed) {
+  if (releasePending()) {
     console.warn('vts.release_unconfirmed')
     process.exitCode = vtsReleaseUnconfirmed
   }
