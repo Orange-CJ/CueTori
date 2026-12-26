@@ -21,7 +21,7 @@ interface Props {
   feedback: AckState | null
   clear: () => void
   cancel: () => void
-  inspect: (port: number, choice: ProfileChoice) => void
+  inspect?: (port: number, choice: ProfileChoice) => void
 }
 
 const done = { rename: '档案已重命名。', backup: '已备份这套皮套的参数和表情映射。', remove: '已移除本地档案及其备份。' }
@@ -86,7 +86,7 @@ export function VtsProfiles({ bridge, busy, feedback, clear, cancel, inspect }: 
   }
 
   const read = (auto: boolean, restore = false) => {
-    if (disabled || !list || !selected) return
+    if (disabled || !list || !selected || !inspect) return
     reset()
     inspect(selected.port, { revision: list.revision, index: auto ? null : selected.index, restore })
   }
@@ -105,10 +105,15 @@ export function VtsProfiles({ bridge, busy, feedback, clear, cancel, inspect }: 
       </div>
       {selected ? (
         <>
-          {active
-            ? <p className="m-0 text-slate-300">先在 VTS 加载皮套，再识别或选择档案。</p>
-            : <p className="m-0 text-amber-200">当前配置缺失或无法读取。请从下方选择档案，连接前请核对端口 {selected.port}。</p>}
-          <StudioButton variant="primary" size="sm" disabled={disabled} onClick={() => read(true)}>
+          {!inspect
+            ? <p className="m-0 text-amber-200">
+                现在可整理档案。识别皮套、选用档案或恢复备份前，请点「取消」返回，连接原皮套并完成「准备换模」。
+                原皮套无法加载时，可先切回原生舞台，再选用档案。
+              </p>
+            : active
+              ? <p className="m-0 text-slate-300">先在 VTS 加载皮套，再识别或选择档案。</p>
+              : <p className="m-0 text-amber-200">当前配置缺失或无法读取。请从下方选择档案，连接前请核对端口 {selected.port}。</p>}
+          <StudioButton variant="primary" size="sm" disabled={disabled || !inspect} onClick={() => read(true)}>
             <ScanFace className="size-4" />识别当前皮套
           </StudioButton>
           <label className="flex min-w-0 flex-col gap-1 text-slate-300">
@@ -144,9 +149,9 @@ export function VtsProfiles({ bridge, busy, feedback, clear, cancel, inspect }: 
             </div>
           ) : (
             <div className="flex flex-wrap gap-1.5">
-              <StudioButton size="xs" disabled={disabled} onClick={() => read(false)}>选用档案</StudioButton>
+              <StudioButton size="xs" disabled={disabled || !inspect} onClick={() => read(false)}>选用档案</StudioButton>
               <StudioButton size="xs" disabled={disabled} onClick={() => void edit('backup')}>备份</StudioButton>
-              <StudioButton size="xs" disabled={disabled || !selected.backedUp} onClick={() => read(false, true)}>恢复备份</StudioButton>
+              <StudioButton size="xs" disabled={disabled || !inspect || !selected.backedUp} onClick={() => read(false, true)}>恢复备份</StudioButton>
               <StudioButton size="xs" disabled={disabled} onClick={() => void edit('rename')}>重命名</StudioButton>
               {active && !selected.current && <StudioButton size="xs" variant="ghost" disabled={disabled}
                 onClick={() => void edit('remove')}>移除</StudioButton>}

@@ -22,8 +22,9 @@ export function changeVtsModel(kernel, action, signal) {
       kernel.off('message', receive)
       kernel.off('exit', lost)
       kernel.off('disconnect', lost)
-      if (result === (action === 'prepare' ? 'prepared' : 'ready')) return resolve({ ok: true })
+      if (result === (action === 'resume' ? 'ready' : 'prepared')) return resolve({ ok: true })
       const message = result === 'audio' ? '当前播报未能及时停止，未开始换模。请稍后重试。'
+        : action === 'check' ? '换模准备尚未确认。请取消配置，检查桥接连接并完成「准备换模」后再应用档案。'
         : result === 'busy' ? '桥接状态已变化，请等连接就绪后重试。'
         : result === 'lost' ? '未收到桥接确认，请勿换模。请检查连接，必要时重新启动桌面。'
         : action === 'resume' ? '尚未恢复播报。请在 VTS 加载原皮套，检查连接及表情占用后重试。'
@@ -34,7 +35,7 @@ export function changeVtsModel(kernel, action, signal) {
     const receive = message => {
       if (message?.type === 'vts.changed' && message.id === id) done(message.result)
     }
-    const timer = setTimeout(lost, vtsChangeMs + 6000)
+    const timer = setTimeout(lost, action === 'check' ? 2000 : vtsChangeMs + 6000)
     if (signal.aborted || !kernel.connected) return lost()
     signal.addEventListener('abort', lost, { once: true })
     kernel.on('message', receive)
@@ -107,9 +108,10 @@ function save(dir, before, profile, token) {
 /**
  * @param {{ dir: string, port: number, stagePort: number, nodeBin: string, env: NodeJS.ProcessEnv,
  *   signal: AbortSignal, mode: string, approveReuse: (port: number) => Promise<boolean>,
+ *   checkPrepared?: (signal: AbortSignal) => Promise<string | null>,
  *   choice?: { revision: string, index: number | null, restore: boolean, separate?: boolean } }} options
  */
-export async function prepareVtsSetup({ dir, port, stagePort, nodeBin, env, signal, mode, approveReuse, choice }) {
+export async function prepareVtsSetup({ dir, port, stagePort, nodeBin, env, signal, mode, approveReuse, choice, checkPrepared }) {
   if (!Number.isInteger(port) || port < 1 || port > 65535 || port === stagePort)
     return { ok: false, message: '请填写 1–65535 的 VTS 插件 API 端口，不能与内核端口相同。' }
   let message = storage
@@ -120,6 +122,10 @@ export async function prepareVtsSetup({ dir, port, stagePort, nodeBin, env, sign
       if (selection?.port !== port) return { ok: false, message: changed }
     } else if (!['new', 'inspect', 'pair'].includes(mode) || mode !== setupMode(dir, before)) {
       return { ok: false, message: changed }
+    }
+    if (checkPrepared) {
+      const error = await checkPrepared(signal)
+      if (error) return { ok: false, message: error }
     }
     // A token left by manual pairing has no saved port. Confirm its destination outside the page.
     if (before.token !== null && (!selection || selection.approve) && !await approveReuse(port)) return { ok: false, message: cancelled }
@@ -160,13 +166,20 @@ export async function prepareVtsSetup({ dir, port, stagePort, nodeBin, env, sign
         ok: true,
         preview: { name: name || '当前模型', port, expressions: expressions.length,
           ...(selected && { archive: selected.details }) },
-        preflight: check => temporary(dir, async pending => {
-          await writeFile(join(pending, 'vts-token'), token, { flag: 'wx', mode: 0o600 })
-          // Check both the exact preview ID and the unmodified profile (which may bind by name).
-          await writeFile(join(pending, 'preview-model-id'), id, { flag: 'wx', mode: 0o600 })
-          await writeFile(join(pending, 'vts.json'), profile, { flag: 'wx', mode: 0o600 })
-          return check(pending)
-        }),
+        preflight: async (check, checkSignal = signal) => {
+          // A parked bridge may exit while the operator reviews the draft or the check runs.
+          const blocked = await checkPrepared?.(checkSignal)
+          if (blocked) return blocked
+          const result = await temporary(dir, async pending => {
+            await writeFile(join(pending, 'vts-token'), token, { flag: 'wx', mode: 0o600 })
+            // Check both the exact preview ID and the unmodified profile (which may bind by name).
+            await writeFile(join(pending, 'preview-model-id'), id, { flag: 'wx', mode: 0o600 })
+            await writeFile(join(pending, 'vts.json'), profile, { flag: 'wx', mode: 0o600 })
+            return check(pending)
+          })
+          if (result !== null || !checkPrepared) return result
+          return checkPrepared(checkSignal)
+        },
         save: selected?.save ?? (() => save(dir, before, profile, token)),
       }
     })

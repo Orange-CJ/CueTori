@@ -182,8 +182,7 @@ export function RendererSwitchCard({
       <p className="m-0 text-amber-200">
         {pending === 'vts'
           ? current === 'vts'
-            ? held ? '预检通过后才会应用档案并重启。预检失败将保留当前档案并继续暂停播报。'
-              : '预检通过后才会应用档案、中断播报并重启。请保持 VTS 当前皮套不变。'
+            ? '预检通过后才会应用档案并重启。预检失败将保留当前档案并继续暂停播报。'
             : setupId
               ? '预检通过后才会保存配置、中断播报并重启。预检失败会保留当前舞台。OBS 画面需切到 Spout2。'
               : '请先打开 VTS 并加载对应皮套。预检通过后将中断播报并重启，OBS 需切到 Spout2 画面源。'
@@ -256,7 +255,8 @@ export function RendererSwitchCard({
 
         {needsConfirm && (pending === 'vts' && typeof bridge?.vtsSetupState === 'function' ? (
           <Suspense fallback={<p className="m-0 text-xs text-slate-400">正在打开 VTS 设置…</p>}>
-            <VtsSetupWizard bridge={bridge} usingVts={current === 'vts'} confirming={busy} confirmation={confirmation}
+            <VtsSetupWizard bridge={bridge} usingVts={current === 'vts'} canApplyProfiles={current !== 'vts' || vtsState === 'prepared'}
+              confirming={busy} confirmation={confirmation}
               cancel={cancel} clearAck={() => setFeedback(null)} />
           </Suspense>
         ) : confirmation())}

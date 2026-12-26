@@ -456,14 +456,14 @@ try {
     process.on('message', command => {
       if (!command || typeof command !== 'object' || !('type' in command) || command.type !== 'vts.change' ||
           !('id' in command) || typeof command.id !== 'number' || !Number.isSafeInteger(command.id) ||
-          !('action' in command) || (command.action !== 'prepare' && command.action !== 'resume') || closing) return
+          !('action' in command) || (command.action !== 'prepare' && command.action !== 'resume' && command.action !== 'check') || closing) return
       const id = command.id
       void vts.changeModel(command.action, coordinator).catch(() => {
         console.error('vts.change_failed')
         return 'lost'
       }).then(result => {
         // Publish the confirmed state immediately instead of waiting for the next heartbeat.
-        if (!closing) hub?.publish({ type: 'health', ...metrics.health() }, 'operator')
+        if (!closing && command.action !== 'check') hub?.publish({ type: 'health', ...metrics.health() }, 'operator')
         if (process.connected) process.send?.({ type: 'vts.changed', id, result }, undefined, undefined, error => {
           if (error) console.warn('vts.change_notify')
         })

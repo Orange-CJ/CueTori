@@ -20,6 +20,7 @@ export interface VtsSetupBridge {
 
 interface Props {
   usingVts: boolean
+  canApplyProfiles: boolean
   bridge: VtsSetupBridge
   confirming: boolean
   confirmation: (id?: string) => ReactNode
@@ -29,7 +30,7 @@ interface Props {
 
 const sourceLabel = { new: '创建档案', saved: '使用档案', backup: '恢复备份' }
 
-export default function VtsSetupWizard({ bridge, usingVts, confirming, confirmation, cancel, clearAck }: Props) {
+export default function VtsSetupWizard({ bridge, usingVts, canApplyProfiles, confirming, confirmation, cancel, clearAck }: Props) {
   const [managing, setManaging] = useState(usingVts)
   const [state, setState] = useState<Awaited<ReturnType<VtsSetupBridge['vtsSetupState']>>>()
   const [attempt, setAttempt] = useState(0)
@@ -113,7 +114,7 @@ export default function VtsSetupWizard({ bridge, usingVts, confirming, confirmat
           {entry.byName && (
             <>
               <span className="text-amber-200">按原名称匹配，请确认这是原皮套。保存后将按模型 ID 识别。</span>
-              {choice && entry.source !== 'backup' && (
+              {canApplyProfiles && choice && entry.source !== 'backup' && (
                 <StudioButton className="self-start" size="xs" disabled={confirming} onClick={() => {
                   back()
                   void connect(preview.port, 'profiles', { ...choice, index: null, separate: true })
@@ -123,10 +124,16 @@ export default function VtsSetupWizard({ bridge, usingVts, confirming, confirmat
           )}
           {entry.recovery && <span className="text-amber-200">将重建当前配置。无法解析的原文件会另存为本地备份。</span>}
         </div>
-        {confirmation(preview.id)}
+        {canApplyProfiles ? confirmation(preview.id) : (
+          <div role="alert" className="flex flex-wrap items-center gap-2 text-amber-200">
+            换模准备已失效，请检查桥接状态后重新准备。
+            <StudioButton size="sm" disabled={confirming} onClick={cancel}>取消</StudioButton>
+          </div>
+        )}
       </section>
     ) : <VtsProfiles bridge={bridge} busy={waiting || confirming} feedback={ack} cancel={cancel}
-      clear={() => { setAck(null); clearAck() }} inspect={(target, choice) => void connect(target, 'profiles', choice)} />
+      clear={() => { setAck(null); clearAck() }}
+      inspect={canApplyProfiles ? (target, choice) => void connect(target, 'profiles', choice) : undefined} />
   }
 
   if (!state?.ok) return (

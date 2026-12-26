@@ -83,9 +83,10 @@ export class VtsRenderer {
     this.retry = setTimeout(() => this.start(), 10_000).unref()
   }
 
-  async changeModel(action: 'prepare' | 'resume', speech: SpeechGate) {
+  async changeModel(action: 'prepare' | 'resume' | 'check', speech: SpeechGate) {
     const child = this.child
     if (this.closing || !child?.connected) return 'lost'
+    if (action === 'check') return this.change === 'prepared' ? 'prepared' : 'busy'
     if (action === 'prepare') {
       if (this.status.state !== 'ready') return 'busy'
       this.change = 'preparing'

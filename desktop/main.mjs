@@ -588,8 +588,13 @@ if (owner) app.whenReady().then(async () => {
     const { signal } = rendererCheck
     setup = { id }
     try {
-      setupJob = import('./vtsSetup.mjs').then(({ prepareVtsSetup }) => prepareVtsSetup({
+      const kernel = managedKernel
+      setupJob = import('./vtsSetup.mjs').then(({ prepareVtsSetup, changeVtsModel }) => prepareVtsSetup({
         ...nodeRuntime(), dir: runtimeDir, port: vtsPort, stagePort: port, signal, mode, choice,
+        checkPrepared: usingVts ? async checkSignal => {
+          const result = await changeVtsModel(kernel, 'check', checkSignal)
+          return result.ok ? null : result.message
+        } : undefined,
         approveReuse: async destination => {
           signal.throwIfAborted()
           const { response } = await dialog.showMessageBox(control, {
@@ -632,7 +637,7 @@ if (owner) app.whenReady().then(async () => {
     rendererCheck = new AbortController()
     const { signal } = rendererCheck
     try {
-      if (draft) setupJob = draft.preflight(dir => checkRenderer(target, port, signal, { candidateDir: dir }))
+      if (draft) setupJob = draft.preflight(dir => checkRenderer(target, port, signal, { candidateDir: dir }), signal)
       const message = await (setupJob ?? checkRenderer(target, port, signal, { nativeStart }))
       if (message !== null) return { ok: false, message }
       if (shuttingDown || signal.aborted || !managedKernel || !isControlSender(event))

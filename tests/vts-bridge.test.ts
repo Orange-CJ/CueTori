@@ -339,6 +339,11 @@ test('desktop model change ignores stale replies and detaches on abort or kernel
   const resume = changeVtsModel(kernel, 'resume', controller.signal)
   kernel.emit('message', { type: 'vts.changed', id, result: 'ready' })
   assert.deepEqual(await resume, { ok: true })
+  for (const result of ['ready', 'unconfirmed', 'busy', 'prepared']) {
+    const check = changeVtsModel(kernel, 'check', controller.signal)
+    kernel.emit('message', { type: 'vts.changed', id, result })
+    assert.equal((await check).ok, result === 'prepared')
+  }
   const interrupted = changeVtsModel(kernel, 'prepare', controller.signal)
   kernel.emit('disconnect')
   assert.equal((await interrupted).ok, false)
@@ -398,9 +403,11 @@ test('preparing a model change releases owned inputs, parks, and only resumes on
       deadline.throwIfAborted()
       await new Promise(done => setTimeout(done, 20))
     }
+    assert.equal(await renderer.changeModel('check', speech), 'busy')
     const pending = renderer.changeModel('prepare', speech)
     assert.equal(await renderer.changeModel('prepare', speech), 'busy')
     assert.equal(await pending, 'prepared')
+    assert.equal(await renderer.changeModel('check', speech), 'prepared')
     assert.equal(api.clients.size, 0)
     assert.deepEqual(inputs, { MouthOpen: 0, JawOpen: 0, MouthSmile: 0.5, CheekPuff: 0 })
     assert.equal(owned.active, false)
@@ -415,6 +422,7 @@ test('preparing a model change releases owned inputs, parks, and only resumes on
     assert.equal(speech.resumeAfterModelChange.mock.callCount(), 1)
     stale = true
     assert.equal(await renderer.changeModel('prepare', speech), 'unconfirmed')
+    assert.equal(await renderer.changeModel('check', speech), 'busy')
     stale = false
     disconnect = true
     assert.equal(await renderer.changeModel('resume', speech), 'unconfirmed')
@@ -482,6 +490,29 @@ function profileList(dir: string) {
   assert.ok('profiles' in result)
   return result
 }
+
+test('managed VTS checks the parked bridge before preview and on both sides of profile preflight', async t => {
+  const { dir, options, calls, file } = await setupPeer(t)
+  const original = await readFile(file, 'utf8')
+  let parked = false
+  const preview = () => prepareVtsSetup({ ...options, mode: 'profiles',
+    choice: { revision: profileList(dir).revision, index: null, restore: false },
+    checkPrepared: async () => parked ? null : 'prepare first',
+  })
+  assert.equal((await preview()).ok, false)
+  assert.equal(calls.length, 0)
+  parked = true
+  const draft = await preview()
+  assert.ok(draft.ok && draft.preflight)
+  parked = false
+  assert.equal(await draft.preflight(() => assert.fail('must not check active expressions')), 'prepare first')
+  parked = true
+  assert.equal(await draft.preflight(() => { parked = false; return null }), 'prepare first')
+  parked = true
+  assert.equal(await draft.preflight(() => 'mapping'), 'mapping')
+  assert.equal(await draft.preflight(() => null), null)
+  assert.equal(await readFile(file, 'utf8'), original)
+})
 
 test('VTS profiles isolate two IDs with the same name, preflight the selection and restore its own backup', async t => {
   const { dir, file, token, profile, options, calls, model, verify } = await setupPeer(t)
