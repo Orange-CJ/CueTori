@@ -493,12 +493,15 @@ if (owner) app.whenReady().then(async () => {
   ]
   let switchingRenderer = false
   let promptingSetup = false
+  const isControlSender = event => !control.isDestroyed() && event.sender === control.webContents &&
+    event.senderFrame === control.webContents.mainFrame && event.senderFrame.url === controlPage
   const assertControlSender = event => {
-    if (event.sender !== control.webContents || event.senderFrame !== control.webContents.mainFrame ||
-        event.senderFrame.url !== controlPage) {
-      throw new Error('Invalid desktop control request')
-    }
+    if (!isControlSender(event)) throw new Error('Invalid desktop control request')
   }
+  control.webContents.ipc.on('desktop:close-control', event => {
+    if (!isControlSender(event)) return console.warn('desktop.control.invalid_close')
+    control.close()
+  })
   ipcMain.handle('desktop:renderer-state', event => {
     assertControlSender(event)
     const managed = managedKernel !== null
@@ -539,6 +542,8 @@ if (owner) app.whenReady().then(async () => {
   control.once('closed', () => {
     ipcMain.removeHandler('desktop:renderer-state')
     ipcMain.removeHandler('desktop:switch-renderer')
+    // With VTS there is no stage to own shutdown if the control was destroyed directly.
+    if (!stage && !switchingRenderer) void exitApp(0)
   })
   for (const [window, page] of pages) {
     window.on('page-title-updated', event => event.preventDefault())

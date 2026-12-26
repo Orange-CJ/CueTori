@@ -189,13 +189,25 @@ test('voice navigation preserves listening until header stop or desktop close, a
     app.disableHardwareAcceleration()
     setTimeout(() => app.exit(2), 15000)
     app.whenReady().then(async () => {
-      const win = new BrowserWindow({ show: false, webPreferences: { sandbox: true, backgroundThrottling: false } })
+      const win = new BrowserWindow({ show: false, webPreferences: {
+        sandbox: true, backgroundThrottling: false, preload: ${JSON.stringify(resolve('desktop/control-preload.cjs'))},
+      } })
       const session = win.webContents.session
       session.setPermissionRequestHandler((_, __, allow) => allow(false))
       session.setPermissionCheckHandler(() => false)
       session.webRequest.onBeforeRequest((req, cb) => cb({ cancel: !req.url.startsWith('file:') }))
       await win.loadFile('index.html')
       await win.webContents.executeJavaScript('window.voiceTest()')
+      // A page close must leave the control alive until the desktop can confirm capture release.
+      const requested = new Promise((resolve, reject) => {
+        win.once('closed', () => reject(Error('page bypassed desktop close')))
+        win.webContents.ipc.once('desktop:close-control', (event, ...args) => {
+          if (event.senderFrame !== win.webContents.mainFrame || args.length) return reject(Error('unexpected close request'))
+          resolve()
+        })
+      })
+      await Promise.all([requested, win.webContents.executeJavaScript('window.close()')])
+      if (win.isDestroyed()) throw Error('control destroyed before capture release')
       app.exit(0)
     }).catch(error => { console.error(error); app.exit(1) })
   `)

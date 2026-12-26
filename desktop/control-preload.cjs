@@ -10,3 +10,10 @@ contextBridge.exposeInMainWorld('desktopControl', {
     return ipcRenderer.invoke('desktop:switch-renderer', renderer)
   },
 })
+
+// Electron's page close can destroy the control without BrowserWindow's cancellable close event.
+// Pass only a fixed request so the desktop can release capture before hiding or quitting.
+contextBridge.executeInMainWorld({
+  func: close => { window.close = close },
+  args: [() => ipcRenderer.send('desktop:close-control')],
+})
