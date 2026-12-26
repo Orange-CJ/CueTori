@@ -36,7 +36,7 @@ export function ModelPanel({
 
   return (
     <>
-      <RendererSwitchCard current={external ? 'vts' : 'live2d'} desktop={desktop} />
+      {!external && <RendererSwitchCard current="live2d" desktop={desktop} />}
       {!external && <StudioCard
         title="舞台角色"
         icon={<FolderOpen className="w-3.5 h-3.5" />}

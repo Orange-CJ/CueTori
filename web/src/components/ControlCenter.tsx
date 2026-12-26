@@ -172,8 +172,12 @@ export function ControlCenter({
         aria-labelledby={`tab-${tabs[activeIndex].id}`}
         className="studio-panel studio-scroll" data-panel={active}
       >
-        {active === 'viewport' && (vts ? <VtsPanel status={vts} desktop={desktopControl} />
-          : <ViewportPanel store={stores.viewport} ctx={ctx} visible={!collapsed} />)}
+        {/* Keep a single switch mounted across both VTS tabs, even while another panel is open. */}
+        {vts ? (
+          <div style={{ display: active === 'viewport' || active === 'model' ? 'contents' : 'none' }}>
+            <VtsPanel status={vts} desktop={desktopControl} overview={active === 'viewport'} />
+          </div>
+        ) : active === 'viewport' && <ViewportPanel store={stores.viewport} ctx={ctx} visible={!collapsed} />}
         {active === 'queue' && operatorTools && <QueuePanel store={stores.telemetry}
           openTrace={id => { setTrace(id); setActive('diagnostics') }} />}
         {modelVisited && (

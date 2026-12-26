@@ -516,6 +516,7 @@ if (owner) app.whenReady().then(async () => {
     return {
       current: usingVts ? 'vts' : 'live2d',
       managed,
+      checking: rendererCheck !== null,
       switching: switchingRenderer,
       launchSource: danmakuSource,
       hasNativeDefault: Boolean(configSource.modelUrl),

@@ -20,6 +20,7 @@ type NativeStart = 'config' | 'bird'
 export interface DesktopRendererState {
   current: RendererKind
   managed: boolean
+  checking: boolean
   switching: boolean
   launchSource?: 'web' | 'blivechat'
   hasNativeDefault?: boolean
@@ -64,8 +65,11 @@ export function RendererSwitchCard({
   const [info, setInfo] = useState<DesktopRendererState | null>(null)
   const [pending, setPending] = useState<RendererKind>(current)
   const [nativeStart, setNativeStart] = useState<'saved' | NativeStart>('saved')
-  const [busy, setBusy] = useState(false)
-  const [ack, setAck] = useState<AckState | null>(null)
+  const [submitting, setSubmitting] = useState(false)
+  const [feedback, setFeedback] = useState<AckState | null>(null)
+  const busy = submitting || !!info?.checking || !!info?.switching
+  const ack: AckState | null = info?.switching ? { tone: 'pending', text: '正在重启桌面与托管内核…' }
+    : info?.checking ? { tone: 'pending', text: '正在检查渲染端…' } : feedback
 
   useEffect(() => {
     setPending(current)
@@ -78,25 +82,27 @@ export function RendererSwitchCard({
       return
     }
     let disposed = false
-    void bridge.rendererState()
-      .then(state => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const refresh = async () => {
+      try {
+        const state = await bridge.rendererState()
         if (disposed) return
         setInfo(state)
-        if (state.switching) {
-          setBusy(true)
-          setAck({ tone: 'pending', text: '正在重启桌面与托管内核…' })
-        }
-      })
-      .catch(error => {
+        // Only a page reopened mid-check lacks the original switch promise.
+        if (state.checking && !state.switching) timer = setTimeout(refresh, 500)
+      } catch (error) {
         if (disposed) return
         setInfo({
           current,
           managed: false,
+          checking: false,
           switching: false,
           reason: `无法读取桌面切换状态：${error instanceof Error ? error.message : String(error)}`,
         })
-      })
-    return () => { disposed = true }
+      }
+    }
+    void refresh()
+    return () => { disposed = true; clearTimeout(timer) }
   }, [bridge, current])
 
   const canSwitch = Boolean(bridge && info?.managed && !busy)
@@ -104,7 +110,7 @@ export function RendererSwitchCard({
 
   const cancel = () => {
     setPending(current)
-    setAck(null)
+    setFeedback(null)
   }
   useEffect(() => {
     if (!needsConfirm) return
@@ -114,20 +120,20 @@ export function RendererSwitchCard({
 
   const confirmSwitch = async (setupId?: string) => {
     if (!bridge || !needsConfirm || busy) return
-    setBusy(true)
-    setAck({ tone: 'pending', text: pending === 'vts' ? '正在检查 VTS 授权、皮套和表情映射…' : '正在检查原生角色资源和所需组件…' })
+    setSubmitting(true)
+    setFeedback({ tone: 'pending', text: pending === 'vts' ? '正在检查 VTS 授权、皮套和表情映射…' : '正在检查原生角色资源和所需组件…' })
     try {
       const start = pending === 'live2d' && nativeStart !== 'saved' ? nativeStart : undefined
       const result = await bridge.switchRenderer(pending, setupId, start)
       if (!result.ok) {
-        setBusy(false)
-        setAck({ tone: 'err', text: result.message || '切换渲染端失败，请检查配置后重试。' })
+        setSubmitting(false)
+        setFeedback({ tone: 'err', text: result.message || '切换渲染端失败，请检查配置后重试。' })
         return
       }
-      setAck({ tone: 'ok', text: '校验通过，正在重启桌面与托管内核…' })
+      setFeedback({ tone: 'ok', text: '校验通过，正在重启桌面与托管内核…' })
     } catch (error) {
-      setBusy(false)
-      setAck({ tone: 'err', text: error instanceof Error ? error.message : String(error) })
+      setSubmitting(false)
+      setFeedback({ tone: 'err', text: error instanceof Error ? error.message : String(error) })
     }
   }
 
@@ -142,7 +148,7 @@ export function RendererSwitchCard({
             { value: 'bird', label: '应声雀', disabled: busy },
           ]}
           value={nativeStart}
-          onChange={value => { setNativeStart(value); setAck(null) }}
+          onChange={value => { setNativeStart(value); setFeedback(null) }}
         />
         <p className="m-0 text-slate-400">
           {nativeStart === 'saved'
@@ -185,14 +191,14 @@ export function RendererSwitchCard({
           onChange={value => {
             setPending(value)
             setNativeStart('saved')
-            setAck(null)
+            setFeedback(null)
           }}
         />
 
         {needsConfirm && (pending === 'vts' && typeof bridge?.vtsSetupState === 'function' ? (
           <Suspense fallback={<p className="m-0 text-xs text-slate-400">正在打开 VTS 设置…</p>}>
             <VtsSetupWizard bridge={bridge} confirming={busy} confirmation={confirmation}
-              cancel={cancel} clearAck={() => setAck(null)} />
+              cancel={cancel} clearAck={() => setFeedback(null)} />
           </Suspense>
         ) : confirmation())}
 

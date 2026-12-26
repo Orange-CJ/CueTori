@@ -96,6 +96,9 @@ test('operator renders ten panels and isolates operator tools from viewers and s
   assert.match(external, /渲染端.*VTS 桥接/s)
   assert.match(external, /人设/)
   assert.doesNotMatch(external, /舞台构图|tab-calibration/)
+  const persona = renderToStaticMarkup(createElement(ModelPanel, { store: stores.model, client, external: true, desktop: true }))
+  assert.match(persona, /人设与情绪基线/)
+  assert.doesNotMatch(persona, /渲染端|舞台角色/)
   bus.emit('health', { ok: true, status: 'ready', faults: [] })
   assert.match(renderToStaticMarkup(createElement(OperatorApp, props)), /舞台构图/)
   const status = { llm: 'auth_failed', failures: 1, paused: false, busy: false, current: null,
