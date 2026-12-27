@@ -141,7 +141,7 @@ export class TurnCoordinator {
     this.window.onActivity?.(this.noteViewerActivity, () => this.resetIdleTimer(), (event, reason) => {
       if (reason === 'cancelled') this.deps.metrics.count('drop.window_cancelled')
       this.queue.settle(event, reason)
-      if (reason === 'filtered' && priority(event) >= 3) this.publishOperatorStatus()
+      if ((reason === 'filtered' || reason === 'expired') && priority(event) >= 3) this.publishOperatorStatus()
     })
   }
 
@@ -152,15 +152,18 @@ export class TurnCoordinator {
     return turn && !turn.abort.signal.aborted && !turn.playback.ended && !turn.filteredWithoutReply ? turn : null
   }
 
+  private preemptIdle(now: number): void {
+    const turn = this.preemptibleTurn
+    if (!turn?.decision.proactive || this.shuttingDown || this.llmAuthBlocked || this.queue.paused || now < this.resumeAt) return
+    this.deps.metrics.count('idle.preempted')
+    this.interrupt('priority')
+  }
+
   noteViewerActivity = (): boolean => {
     this.lastActivityAt = performance.now()
     this.clearIdleTimer()
-    if (!this.queue.paused && this.lastActivityAt >= this.resumeAt && this.preemptibleTurn?.decision.proactive) {
-      this.deps.metrics.count('idle.preempted')
-      this.interrupt('priority')
-    }
-    return !this.active && !this.local.busy && !this.pending && !this.pendingCutoff &&
-      !this.queue.paused && !this.llmAuthBlocked && this.lastActivityAt >= this.resumeAt
+    this.preemptIdle(this.lastActivityAt)
+    return !this.pendingCutoff && this.admission('window', this.lastActivityAt) === 'start'
   }
 
   get currentSettings(): Settings {
@@ -240,15 +243,7 @@ export class TurnCoordinator {
   }
 
   canTriggerFiller = (id: string): boolean => {
-    const triggered =
-      this.hasReplySource &&
-      !this.queue.paused &&
-      !this.llmAuthBlocked &&
-      !this.local.busy &&
-      this.pendingCutoff === null &&
-      (this.active === null || this.active.decision.id === id) &&
-      this.pending === null &&
-      performance.now() >= this.resumeAt &&
+    const triggered = !this.pendingCutoff && this.admission('filler', performance.now(), id) === 'start' &&
       this.deps.device.filler(id)
     if (triggered) this.lastFillerId = id
     return triggered
@@ -340,6 +335,19 @@ export class TurnCoordinator {
     this.scheduleNextPending()
   }
 
+  // Decide before taking a queued item, detaching a filler or changing the idle topic.
+  private admission(trigger: 'window' | 'pending' | 'manual' | 'idle' | 'filler', now: number, fillerId?: string) {
+    if (this.shuttingDown) return 'shutdown'
+    if (this.llmAuthBlocked) return 'llm_auth'
+    if (this.local.busy || (this.active && (trigger !== 'filler' || this.active.decision.id !== fillerId))) return 'busy'
+    if (this.pausedBeforeModelChange !== undefined || (this.queue.paused && trigger !== 'manual')) return 'paused'
+    if (trigger !== 'pending' && trigger !== 'manual' && this.pending) return 'pending'
+    if (trigger === 'idle' && (!this.hub || !this.window || this.window.hasCandidates)) return 'viewer'
+    if (trigger !== 'pending' && trigger !== 'window' && !this.hasReplySource) return 'no_key'
+    if (now < this.resumeAt) return 'backoff'
+    return 'start'
+  }
+
   private controlQueue(action: QueueAction): string | null {
     if (this.pausedBeforeModelChange !== undefined && (action.op === 'reply' || !('id' in action)))
       return '换模期间已暂停播报，请先在 VTS 页恢复原档案或完成换模。'
@@ -353,13 +361,14 @@ export class TurnCoordinator {
       this.scheduleNextPending()
       return null
     }
-    this.queue.expire(performance.now())
+    const now = performance.now()
+    this.queue.expire(now)
     const item = this.queue.find(action.id)
     if (!item) return '该条已处理或已过期'
     if (action.op === 'reply') {
-      if (this.active || this.local.busy) return '请等当前播报结束'
-      if (this.llmAuthBlocked || !this.hasReplySource || performance.now() < this.resumeAt)
-        return '模型暂不可用'
+      const gate = this.admission('manual', now)
+      if (gate === 'busy') return '请等当前播报结束'
+      if (gate !== 'start') return '模型暂不可用'
       this.deps.metrics.traces.note(item.selected, 'reply')
       this.queue.take(item)
       this.startRun(item)
@@ -380,15 +389,15 @@ export class TurnCoordinator {
     }
   }
 
-  private canStartIdleTurn(): boolean {
-    return this.currentSettings.idleTalkEnabled === true && !this.queue.paused && !this.shuttingDown &&
-      !this.llmAuthBlocked && this.active === null && !this.local.busy && this.pending === null &&
-      !!this.hub && !!this.window && this.window.hasCandidates !== true
+  private idleAdmission() {
+    if (!this.currentSettings.idleTalkEnabled) return
+    const gate = this.admission('idle', performance.now())
+    if (gate === 'start' || gate === 'backoff' || gate === 'no_key') return gate
   }
 
   resetIdleTimer(): void {
     this.clearIdleTimer()
-    if (!this.canStartIdleTurn()) return
+    if (!this.idleAdmission()) return
     const intervalMs =
       this.deps.idleIntervalOverrideMs ??
       Math.max(30, Math.min(600, this.currentSettings.idleTalkIntervalSec ?? 75)) * 1000
@@ -406,14 +415,15 @@ export class TurnCoordinator {
   }
 
   private triggerIdleTurn(): void {
-    if (!this.canStartIdleTurn()) return
-    if (!this.deps.tts?.ready || !this.deps.device?.ready || !this.hasReplySource) {
+    const gate = this.idleAdmission()
+    if (!gate) return
+    if (!this.deps.tts?.ready || !this.deps.device?.ready || gate === 'no_key') {
       this.lastActivityAt = performance.now()
       this.resetIdleTimer()
       return
     }
     // Only recover when a turn is due. Warmup notifies us, but quota expiry can be silent.
-    if (performance.now() < this.resumeAt) {
+    if (gate === 'backoff') {
       const retryAt = this.deps.replyProvider?.recover(this.currentSettings.persona) ?? Infinity
       this.armIdleTimer(Math.min(this.resumeAt, retryAt))
       return
@@ -466,22 +476,21 @@ export class TurnCoordinator {
   }
 
   schedule = (decision: Decision): void => {
-    if (this.shuttingDown) {
-      this.stopFiller(decision.id, 'operator')
-      return
-    }
+    const now = performance.now()
+    this.queue.expire(now)
+    const gate = this.admission('window', now)
     if (!decision.proactive) {
-      this.lastActivityAt = performance.now()
+      this.lastActivityAt = now
       this.clearIdleTimer()
     }
-    if (this.llmAuthBlocked) {
+    if (gate === 'shutdown' || gate === 'llm_auth') {
       this.stopFiller(decision.id, 'operator')
-      this.deps.metrics.count('drop.llm_auth')
+      if (gate === 'llm_auth') this.deps.metrics.count('drop.llm_auth')
       for (const event of [decision.selected, ...decision.others.filter(other => priority(other) >= 3)]) {
-        this.deps.metrics.traces.note(event, 'llm_auth')
-        this.queue.settle(event, 'failed')
+        if (gate === 'llm_auth') this.deps.metrics.traces.note(event, 'llm_auth')
+        this.queue.settle(event, gate === 'llm_auth' ? 'failed' : 'cancelled')
       }
-      if (decision.priority >= 3) this.publishOperatorStatus()
+      if (gate !== 'shutdown' && decision.priority >= 3) this.publishOperatorStatus()
       return
     }
     const paidOthers = decision.others.filter(event => priority(event) >= 3)
@@ -503,9 +512,7 @@ export class TurnCoordinator {
         })
       }
     }
-    const now = performance.now()
-    this.queue.expire(now)
-    if (this.active !== null || this.local.busy || this.queue.paused || now < this.resumeAt || this.pending !== null) {
+    if (gate !== 'start') {
       // The device and stage reject stopped playback IDs. Keep the original event for revocation.
       if (this.stopFiller(decision.id, 'priority')) decision = { ...decision, id: randomUUID() }
       const admitted = this.queue.enqueue(decision)
@@ -514,8 +521,7 @@ export class TurnCoordinator {
       const turn = this.preemptibleTurn
       if (!this.queue.paused && admitted && head !== null && now >= this.resumeAt && turn !== null) {
         if (turn.decision.proactive && head.priority >= 0) {
-          this.deps.metrics.count('idle.preempted')
-          this.interrupt('priority')
+          this.preemptIdle(now)
         } else if (
           head.priority > turn.decision.priority &&
           now - turn.started < 4000 &&
@@ -625,11 +631,10 @@ export class TurnCoordinator {
     this.queue.expire(now)
     if (this.llmAuthBlocked) this.queue.clear('llm_auth')
     while (this.pending !== null) {
-      const blocked = this.active !== null || this.local.busy || this.queue.paused
-      const resumeAt = this.resumeAt
-      if (blocked || resumeAt > now) {
-        const retryAt = blocked ? Infinity : this.deps.replyProvider?.recover(this.currentSettings.persona) ?? Infinity
-        this.armPendingTimer(Math.min(blocked ? Infinity : resumeAt, retryAt, this.queue.nextExpiry))
+      const gate = this.admission('pending', now)
+      if (gate !== 'start') {
+        const retryAt = gate === 'backoff' ? this.deps.replyProvider?.recover(this.currentSettings.persona) ?? Infinity : Infinity
+        this.armPendingTimer(Math.min(gate === 'backoff' ? this.resumeAt : Infinity, retryAt, this.queue.nextExpiry))
         break
       }
       const next = this.pending

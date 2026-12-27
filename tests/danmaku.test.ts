@@ -257,6 +257,20 @@ function webGift(id: string, uid: string, coins: object, giftName = '辣条') {
   }, 1, 'bilibili', '123', makeDummyConfig())!
 }
 
+test('an expired filter result does not interrupt idle speech or trigger a filler', async t => {
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  const metrics = new Metrics()
+  const win = new Window(metrics, () => assert.fail('expired'), () => assert.fail('filler'), undefined, async e => e)
+  win.onActivity(() => assert.fail('viewer activity'))
+  win.accept(makeEvent())
+  now += replyLimits.chatMs
+  await Promise.resolve()
+  assert.equal(metrics.counters.get('drop.pending_expired'), 1)
+  assert.equal(win.hasCandidates, false)
+  win.close()
+})
+
 test('only positive gold gifts receive paid priority and settlement on either input', () => {
   const bridgeGift = (coins: object) => normalizeWorld({
     kind: 'gift', id: 'g', open_id: 'viewer', nickname: '观众', giftName: '小心心', count: 1, ...coins,

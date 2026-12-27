@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { budgetMs, initial } from '../contracts/index'
+import { budgetMs, initial, replyLimits } from '../contracts/index'
 import type { WorldEvent } from '../contracts/index'
 import type { Metrics } from './Metrics'
 import { normalizeEventId } from './types'
@@ -13,6 +13,8 @@ export const selectionRank = (event: WorldEvent, rank = priority(event)): number
   event.tags.includes('free_gift') ? recentViewerRank - 1 : rank
 
 const GIFT_TEXT_PATTERN = /^送出 (.+) ×(\d+)$/u
+
+export const expiryAt = (arrived: number, rank: number) => arrived + (rank >= 3 ? replyLimits.paidMs : replyLimits.chatMs)
 
 export function mergeGiftEvent(prev: WorldEvent, next: WorldEvent): WorldEvent | null {
   if (prev.uid === null || prev.uid !== next.uid) return null
@@ -62,6 +64,7 @@ export interface Decision {
   proactive?: boolean
   idleTopic?: string
 }
+type Removal = 'cancelled' | 'revoked' | 'filtered' | 'expired'
 interface PendingInput {
   abort: AbortController
   original: WorldEvent
@@ -84,7 +87,7 @@ export class Window {
   // A true result permits a short window for an isolated message.
   private activityListener: (() => boolean | void) | null = null
   private filtersEmpty?: () => void
-  private onRemoved?: (event: WorldEvent, reason: 'cancelled' | 'revoked' | 'filtered') => void
+  private onRemoved?: (event: WorldEvent, reason: Removal) => void
   constructor(
     private readonly metrics: Metrics,
     private readonly decide: (d: Decision) => void,
@@ -162,19 +165,22 @@ export class Window {
       } else this.removed(original, 'filtered')
     }
   }
-  private removed(event: WorldEvent, reason: 'cancelled' | 'revoked' | 'filtered'): void {
+  private removed(event: WorldEvent, reason: Removal): void {
     if (reason === 'cancelled') this.metrics.traces.note(event, 'clear')
     this.metrics.traces.finish(event, reason)
     this.onRemoved?.(event, reason)
   }
   private admit(event: WorldEvent, arrived: number): void {
+    // The timer may be late after a blocked event loop. Never extend that window with a new arrival.
+    if (this.candidates.length && arrived - this.arrived >= budgetMs.arrivalToDecision) this.flush()
     const now = performance.now()
     const eventPrio = priority(event)
-    if (
-      event.uid !== null &&
-      eventPrio === 0 &&
-      now - (this.replied.get(event.uid) ?? -Infinity) < initial.viewerCooldownMs
-    ) {
+    if (expiryAt(arrived, eventPrio) <= now) {
+      this.metrics.count('drop.pending_expired')
+      this.removed(event, 'expired')
+      return
+    }
+    if (eventPrio === 0 && this.isCoolingDown(event.uid, now)) {
       this.metrics.traces.finish(event, 'recent_viewer')
       this.metrics.count('drop.recent_viewer')
       return
