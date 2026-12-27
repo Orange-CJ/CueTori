@@ -177,7 +177,7 @@ export class TurnCoordinator {
   }
 
   get pendingCount(): number {
-    return this.queue.count
+    return this.queue?.count ?? 0
   }
 
   // Only a single-provider setup can permanently reject every queued decision.
@@ -717,7 +717,7 @@ export class TurnCoordinator {
     if (this.pendingTimer !== null) clearTimeout(this.pendingTimer)
     this.pendingTimer = null
     this.clearIdleTimer()
-    this.queue.clear('operator')
+    this.queue?.clear('operator')
     this.window?.discard?.()
     this.interrupt('operator')
   }

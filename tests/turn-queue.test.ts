@@ -13,11 +13,21 @@ import { setupCoordinator } from './fixtures/coordinator'
 
 const delay = (ms: number) => new Promise<void>(r => setTimeout(r, ms))
 
-test('B3 cooldown preserves pending priority and delays run without empty UI events', async () => {
-  const c = new TurnCoordinator({ initialSettings: baseSettings, initialStageState: {},
+function unattachedCoordinator() {
+  return new TurnCoordinator({ initialSettings: baseSettings, initialStageState: {},
     config: makeDummyConfig(), shutdownSignal: new AbortController().signal, metrics: new Metrics(),
     context: { isEventRevoked: () => false },
   } as any)
+}
+
+test('a coordinator can report pending count and close before attachment', () => {
+  const c = unattachedCoordinator()
+  assert.equal(c.pendingCount, 0)
+  c.close()
+})
+
+test('B3 cooldown preserves pending priority and delays run without empty UI events', async () => {
+  const c = unattachedCoordinator()
   const internal = c as any
   const runs: string[] = []
   internal.run = async (d: any) => { runs.push(d.selected.id) }
