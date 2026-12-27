@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
+import { initial, replyLimits } from '../contracts/index'
 import { Window, priority } from '../server/Window'
 import { normalizeWorld } from '../server/DanmakuClient'
 import { Metrics } from '../server/Metrics'
@@ -15,6 +16,7 @@ const delay = (ms: number) => new Promise<void>(r => setTimeout(r, ms))
 test('B3 cooldown preserves pending priority and delays run without empty UI events', async () => {
   const c = new TurnCoordinator({ initialSettings: baseSettings, initialStageState: {},
     config: makeDummyConfig(), shutdownSignal: new AbortController().signal, metrics: new Metrics(),
+    context: { isEventRevoked: () => false },
   } as any)
   const internal = c as any
   const runs: string[] = []
@@ -112,6 +114,121 @@ test('model change does not certify a cutoff completed by device replacement', a
   await assert.rejects(c.holdForModelChange(), /device changed/)
   c.resumeAfterModelChange()
   assert.equal(c.operatorStatus.paused, false)
+})
+
+const chat = (id: string, uid: string, text: string) => makeEvent({ id, uid, nickname: uid, text })
+
+test('equal-time gift overflow uses original member order after packing', async t => {
+  const { coordinator, window } = await setupTurn(t, () => assert.fail('paused'))
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  t.mock.method(performance, 'now', () => 100_000)
+  for (let i = 0; i < 4; i++) window.accept(makeEvent({ id: 'sc' + i, tags: ['sc'] }))
+  window.flush()
+  const gift = (id: string, uid: string) => window.accept({ ...chat(id, uid, '送出 花 ×1'), tags: ['gift'] })
+  for (let i = 1; i <= 63; i++) gift('a' + i, 'A')
+  window.flush()
+  gift('a64', 'A')
+  gift('b1', 'B')
+  gift('a65', 'A')
+  window.flush()
+  const { waiting, recentPaid } = coordinator.operatorStatus
+  assert.deepEqual(waiting.slice(4).map(row => [row.nickname, row.text]), [['A', '送出 花 ×64'], ['B', '送出 花 ×1']])
+  assert.deepEqual(recentPaid.map(row => [row.nickname, row.text, row.outcome]), [['A', '送出 花 ×1', 'overflow']])
+})
+
+for (const chatAt of [470, 490]) test('a 63-member combo accepts one more across a window boundary at ' + chatAt, async t => {
+  const { coordinator, window, metrics } = await setupTurn(t, () => assert.fail('paused'))
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const tick = (ms: number) => { now += ms; t.mock.timers.tick(ms) }
+  for (let i = 0; i < 5; i++) window.accept(makeEvent({ id: 'sc' + i, tags: ['sc'] }))
+  tick(500)
+  const gift = (i: number) => makeEvent({ id: 'g' + i, tags: ['gift'], text: '送出 花 ×' + (i === 64 ? 7 : 1) })
+  for (let i = 1; i <= 63; i++) window.accept(gift(i))
+  tick(chatAt)
+  window.accept(chat('x', 'x', 'x'))
+  tick(500 - chatAt)
+  window.accept(gift(64))
+  tick(380)
+  window.accept(gift(65))
+  tick(420)
+  const { waiting, recentPaid } = coordinator.operatorStatus
+  assert.deepEqual([waiting[5].text, waiting[5].remainingMs], ['送出 花 ×70', 59_200])
+  assert.deepEqual(recentPaid.map(p => [p.text, p.outcome]), [['送出 花 ×1', 'overflow']])
+  assert.equal(metrics.traces.read(recentPaid[0].id)?.outcome, 'overflow')
+  window.revoke(Array.from({ length: initial.dedupLimit }, (_, i) => 'other-' + i))
+  window.accept(gift(64))
+  assert.equal(metrics.counters.get('drop.duplicate_id'), 1)
+})
+
+test('late window closure uses the same expiry boundary as the queue', async t => {
+  const turn = await setupTurn(t, (req, res) => { req.resume(); writeDelta(res, firstSentence); finishStream(res) })
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  for (const age of [replyLimits.chatMs, replyLimits.chatMs - 1]) {
+    turn.window.accept(makeEvent({ id: String(age), uid: String(age) }))
+    now += age
+    turn.window.flush()
+    await turn.coordinator.waitForActiveTurn()
+  }
+  assert.deepEqual(turn.context.getMemorySnapshot().pairs.map(p => p.eventId), [String(replyLimits.chatMs - 1)])
+  assert.equal(turn.metrics.counters.get('drop.pending_expired'), 1)
+})
+
+for (const kind of ['gift', 'guard', 'sc'] as const) test('in-flight paid redelivery cannot start a second ' + kind, async t => {
+  const event = makeEvent({ id: 'paid', tags: [kind] })
+  let requests = 0
+  const turn = await setupTurn(t, (req, res) => {
+    req.resume()
+    if (++requests === 1) {
+      turn.window.revoke(Array.from({ length: initial.dedupLimit }, (_, i) => 'other-' + i))
+      turn.window.accept({ ...event })
+      turn.window.flush()
+    }
+    writeDelta(res, firstSentence)
+    finishStream(res)
+  })
+  assert.ok((await turn.start(event)).ok)
+  await turn.coordinator.waitForActiveTurn()
+  assert.equal(requests, 1)
+  assert.deepEqual(turn.coordinator.operatorStatus.recentPaid.map(p => p.outcome), ['replied'])
+  assert.equal(turn.metrics.counters.get('drop.duplicate_id'), 1)
+})
+
+test('in-flight gift members survive cache churn without extending their expiry', async t => {
+  const turn = await setupTurn(t, () => assert.fail('paused'))
+  const { coordinator, window } = turn
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'pause' })
+  const gift = (id: string) => makeEvent({ id, uid: 'giver', tags: ['gift'], text: '送出 测试 ×1' })
+  const churn = (n: number) => {
+    for (let i = 0; i < initial.dedupLimit; i++)
+      window.accept(makeEvent({ source: 'external:test', id: 'ext:' + n + ':' + i, uid: 'other', text: '路过' }))
+    window.flush()
+  }
+  const head = () => coordinator.operatorStatus.waiting[0]
+  window.accept(gift('G'))
+  now += 300
+  window.accept(gift('H'))
+  window.flush()
+  const id = head().id
+  assert.equal(head().remainingMs, replyLimits.paidMs)
+  window.accept(gift('I'))
+  window.flush()
+  now += 1234
+  churn(1)
+  for (const member of ['G', 'H', 'I']) window.accept(gift(member))
+  window.flush()
+  assert.deepEqual([head().id, head().text, head().remainingMs], [id, '送出 测试 ×3', replyLimits.paidMs - 1234])
+  assert.equal(turn.metrics.counters.get('drop.duplicate_id'), 3)
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'skip', id, requestId: 'skip' })
+  churn(2)
+  window.accept(gift('G'))
+  window.flush()
+  assert.equal(head().text, '送出 测试 ×1')
 })
 
 test('paused queue expires chat before paid replies and exposes capped overflow and expiry records', async t => {

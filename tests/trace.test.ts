@@ -114,7 +114,7 @@ test('a recent SC can be withdrawn from a closed recap without affecting the nex
 test('revoking an SC settled after recording stopped cannot debit an uncounted receipt', async t => {
   const metrics = new Metrics()
   const directory = await openRecap(t, metrics)
-  const queue = new ReplyQueue(metrics)
+  const queue = new ReplyQueue(metrics, null)
   const { recap, traces } = metrics
   const sc = makeEvent({ tags: ['sc'] })
   traces.receive(sc, true)
@@ -288,7 +288,7 @@ test('manual skip has a trace before a turn exists, revocation updates it, dupli
 test('window and queue gift merges preserve the first trace through plugin clones and expiry', async t => {
   const metrics = new Metrics()
   await openRecap(t, metrics)
-  const queue = new ReplyQueue(metrics)
+  const queue = new ReplyQueue(metrics, event => window.releasePaid(event))
   const window = new Window(metrics, d => queue.enqueue(d), () => false, undefined, async e => ({ ...e }))
   const gift = () => makeEvent({ tags: ['gift'], text: '送出 测试 ×1' })
   window.accept(gift())

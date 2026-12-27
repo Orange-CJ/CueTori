@@ -2,13 +2,14 @@ import { randomUUID } from 'node:crypto'
 import { replyLimits, type PaidOutcome, type ReplyItem, type ReplyStatus, type WorldEvent } from '../contracts/index'
 import type { Metrics } from './Metrics'
 import { normalizeEventId, viewerKind } from './types'
-import { mergeGiftEvent, priority, recentViewerRank, revokePeers, selectionRank, type Decision } from './Window'
+import { expiryAt, packGift, priority, recentViewerRank, revokePeers, sealGift, selectionRank, type Decision } from './Window'
 
 type DiscardReason = 'pending_replaced' | 'pending_lower_priority' | 'pending_expired' | 'operator' | 'llm_auth' | 'recent_viewer'
 
 const rank = (d: Decision) => selectionRank(d.selected, d.rank ?? d.priority)
 const firstArrival = (d: Decision) => d.firstArrived ?? d.arrived
-const expires = (d: Decision) => d.arrived + (d.priority >= 3 ? replyLimits.paidMs : replyLimits.chatMs)
+const lastArrival = (d: Decision) => d.lastArrived ?? d.arrived
+const expires = (d: Decision) => expiryAt(lastArrival(d), d.priority)
 function describe(event: WorldEvent, id: string): ReplyItem {
   return { id, kind: viewerKind(event), nickname: event.nickname, text: event.text }
 }
@@ -17,12 +18,14 @@ function describe(event: WorldEvent, id: string): ReplyItem {
 export class ReplyQueue {
   private items: Decision[] = []
   private pinned: Decision | null = null
-  private readonly paidOrder = new WeakMap<WorldEvent, number>()
   private nextPaidOrder = 0
   private recent: { eventId: string; row: ReplyStatus['recentPaid'][number] }[] = []
   paused = false
 
-  constructor(private readonly metrics: Metrics) {}
+  constructor(
+    private readonly metrics: Metrics,
+    private readonly releasePaid: ((event: WorldEvent) => void) | null,
+  ) {}
 
   get head(): Decision | null { return this.items[0] ?? null }
   get count(): number { return this.items.length }
@@ -41,6 +44,13 @@ export class ReplyQueue {
   }
 
   settle(event: WorldEvent, outcome: PaidOutcome): void {
+    sealGift(event, this.metrics)
+    if (priority(event) >= 3) this.releasePaid?.(event)
+    this.recordOutcome(event, outcome)
+  }
+
+  // A live revocation is visible immediately, even while the device is still stopping.
+  recordOutcome(event: WorldEvent, outcome: PaidOutcome): void {
     if (priority(event) < 3) return this.metrics.traces.finish(event, outcome)
     const row = { ...describe(event, randomUUID()), outcome, at: Date.now() }
     this.metrics.traces.link(event, row.id)
@@ -50,20 +60,15 @@ export class ReplyQueue {
     if (this.recent.length > replyLimits.history) this.recent.pop()
   }
 
-  // A window shares one arrival timestamp. Retries change the playback ID but keep the event.
-  rememberPaidOrder(event: WorldEvent): void {
-    if (!this.paidOrder.has(event)) this.paidOrder.set(event, this.nextPaidOrder++)
-  }
-
   private comparePaid(a: Decision, b: Decision): number {
-    return firstArrival(a) - firstArrival(b) || this.paidOrder.get(a.selected)! - this.paidOrder.get(b.selected)!
+    return firstArrival(a) - firstArrival(b) || a.firstOrder! - b.firstOrder!
   }
 
   private sort(): void {
     // Paid events always take precedence. Within a group, keep paid FIFO and prefer fresh chat.
     this.items.sort((a, b) => Number(b.priority >= 3) - Number(a.priority >= 3) ||
       Number(b === this.pinned) - Number(a === this.pinned) || rank(b) - rank(a) ||
-      (a.priority >= 3 ? this.comparePaid(a, b) : b.arrived - a.arrived))
+      (a.priority >= 3 ? this.comparePaid(a, b) : lastArrival(b) - lastArrival(a)))
   }
 
   find(id: string): Decision | undefined { return this.items.find(item => item.id === id) }
@@ -135,42 +140,77 @@ export class ReplyQueue {
     return removed
   }
 
+  admitWindow(item: Decision, now: number, revoked: (id: string) => boolean): Decision | null {
+    if (this.dropExpired(item, now)) return null
+    if (!revoked(item.selected.id)) return item
+    this.settle(item.selected, 'revoked')
+    return null
+  }
+
+  // A late window and a retry must both expire before they can displace a fresh reply.
+  private dropExpired(decision: Decision, now: number): boolean {
+    if (expires(decision) > now) return false
+    this.recordDiscard(decision, 'pending_expired')
+    return true
+  }
+
   requeue(decision: Decision, now: number): void {
     this.expire(now)
-    // Reject expired retries before they can replace chat, merge gifts or displace paid replies.
-    if (expires(decision) <= now) {
-      this.recordDiscard(decision, 'pending_expired')
-      return
+    if (!this.dropExpired(decision, now)) this.enqueue(decision)
+  }
+
+  private insert(decision: Decision): void {
+    const { selected } = decision
+    this.metrics.traces.link(selected, decision.id)
+    this.metrics.traces.note(selected, 'queued')
+    if (this.paused) this.metrics.traces.note(selected, 'paused')
+    this.items.push(decision)
+    this.sort()
+  }
+
+  private mergePaid(decision: Decision): Decision | null {
+    decision.firstOrder ??= this.nextPaidOrder++
+    // Iterate in FIFO order even if the operator has pinned a later group.
+    const gifts = this.items.filter(item => item.selected.tags.includes('gift')).sort((a, b) => this.comparePaid(a, b))
+    for (const item of gifts) {
+      const queued = item.selected
+      const age = lastArrival(decision) - lastArrival(item)
+      const earlier = this.comparePaid(decision, item) < 0
+      const older = age < 0 || (age === 0 && earlier)
+      const packed = packGift(queued, decision.selected, older, this.metrics)
+      if (!packed) continue
+      if (earlier) item.firstOrder = decision.firstOrder
+      item.selected = packed.merged
+      item.firstArrived = Math.min(firstArrival(item), firstArrival(decision))
+      if (!older) {
+        item.arrived = decision.arrived
+        item.lastArrived = packed.lastMerged ?? lastArrival(decision)
+        item.decidedAt = decision.decidedAt
+        item.others = decision.others
+      }
+      this.metrics.count('queue.gift_merged')
+      this.sort()
+      if (!packed.remainder) return null
+      decision = {
+        ...decision, selected: packed.remainder, others: [],
+        firstArrived: packed.firstRemaining.received, firstOrder: packed.firstRemaining.order,
+      }
     }
-    this.enqueue(decision)
+    sealGift(decision.selected, this.metrics)
+    return decision
   }
 
   enqueue(decision: Decision): boolean {
     const incoming = decision.selected
     const paid = decision.priority >= 3
+    let partlyMerged = false
     if (paid) {
-      this.rememberPaidOrder(incoming)
       const chat = this.items.find(item => item.priority < 3 && incoming.uid !== null && item.selected.uid === incoming.uid)
       if (chat) this.discard(chat, 'pending_replaced')
-      for (const item of this.items) {
-        const queued = item.selected
-        const older = incoming.ts < queued.ts || (incoming.ts === queued.ts && decision.arrived < item.arrived)
-        const merged = older ? mergeGiftEvent(incoming, queued) : mergeGiftEvent(queued, incoming)
-        if (!merged) continue
-        const first = this.comparePaid(decision, item) < 0 ? incoming : queued
-        this.paidOrder.set(merged, this.paidOrder.get(first)!)
-        this.metrics.traces.merge(queued, incoming, merged)
-        item.selected = merged
-        item.firstArrived = Math.min(firstArrival(item), firstArrival(decision))
-        if (decision.arrived >= item.arrived) {
-          item.decidedAt = decision.decidedAt
-          item.others = decision.others
-        }
-        item.arrived = Math.max(item.arrived, decision.arrived)
-        this.metrics.count('queue.gift_merged')
-        this.sort()
-        return true
-      }
+      const remaining = this.mergePaid(decision)
+      if (!remaining) return true
+      partlyMerged = remaining !== decision
+      decision = remaining
     } else {
       const chats = this.items.filter(item => item.priority < 3)
       const conflicts = chats.filter(item => item.selected.text === incoming.text ||
@@ -182,16 +222,12 @@ export class ReplyQueue {
       }
       for (const item of conflicts) this.discard(item, 'pending_replaced')
     }
-    this.metrics.traces.link(incoming, decision.id)
-    this.metrics.traces.note(incoming, 'queued')
-    if (this.paused) this.metrics.traces.note(incoming, 'paused')
-    this.items.push(decision)
-    this.sort()
+    this.insert(decision)
     if (this.items.length > replyLimits.pending ||
         this.items.filter(item => item.priority < 3).length > replyLimits.chats) {
       const last = this.items[this.items.length - 1]
       this.discard(last, !paid && last !== decision ? 'pending_replaced' : 'pending_lower_priority')
-      return last !== decision
+      return partlyMerged || last !== decision
     }
     return true
   }

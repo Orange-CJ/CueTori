@@ -67,7 +67,7 @@ test('repeated questions retain one source per known viewer and discard counts e
   const win = new Window(new Metrics(), d => {
     assert.equal(d.selected.id, 'mention')
     assert.deepEqual(d.others.map(e => [e.id, e.sameText?.map(peer => peer.id)]), [['preferred', ['peer']]])
-    const queue = new ReplyQueue(new Metrics())
+    const queue = new ReplyQueue(new Metrics(), event => win.releasePaid(event))
     queue.enqueue(d)
     queue.revoke(new Set(['preferred']))
     assert.equal(queue.head?.selected.id, 'mention')
@@ -178,6 +178,7 @@ test('TurnCoordinator drops queued same-viewer turn after markReplied and protec
     config: makeDummyConfig(),
     shutdownSignal: new AbortController().signal,
     metrics,
+    context: { isEventRevoked: () => false },
     observe() {},
   } as any)
   const win = new Window(metrics, c.schedule, () => false)
@@ -271,11 +272,31 @@ test('an expired filter result does not interrupt idle speech or trigger a fille
   win.close()
 })
 
+test('in-flight paid IDs are protected before filter dispatch and released on removal', async t => {
+  const metrics = new Metrics()
+  const gift = webGift('G', '1', { coin_type: 'gold', total_coin: 100 })
+  const evict = () => win.revoke(Array.from({ length: initial.dedupLimit }, (_, i) => 'other-' + i))
+  let calls = 0
+  const win = new Window(metrics, () => assert.fail('filtered'), () => false, undefined, async () => {
+    calls++
+    return null
+  })
+  t.after(() => win.close())
+  win.accept(gift)
+  evict()
+  win.accept(gift)
+  assert.equal(calls, 1)
+  await Promise.resolve()
+  evict()
+  win.accept(gift)
+  assert.equal(calls, 2)
+})
+
 test('only positive gold gifts receive paid priority and settlement on either input', () => {
   const bridgeGift = (coins: object) => normalizeWorld({
     kind: 'gift', id: 'g', open_id: 'viewer', nickname: '观众', giftName: '小心心', count: 1, ...coins,
   }, 1, 'blivechat-open', '123', makeDummyConfig())!
-  const queue = new ReplyQueue(new Metrics())
+  const queue = new ReplyQueue(new Metrics(), null)
   for (const gift of [
     webGift('silver', '1', { coin_type: 'silver', total_coin: 100 }),
     webGift('unknown', '1', { total_coin: 100 }),
@@ -301,7 +322,7 @@ test('only positive gold gifts receive paid priority and settlement on either in
 
 test('free gift bursts cannot displace questions within a window or across queued windows', () => {
   const metrics = new Metrics()
-  const queue = new ReplyQueue(metrics)
+  const queue = new ReplyQueue(metrics, event => win.releasePaid(event))
   const win = new Window(metrics, d => queue.enqueue(d), () => false)
   const free = (i: number, uid = String(i + 100)) =>
     webGift('free-' + i, uid, { coin_type: 'silver', total_coin: 100 }, '小心心' + i)
@@ -326,7 +347,7 @@ test('free gift bursts cannot displace questions within a window or across queue
 })
 
 test('free gifts expire as chat and never count towards a paid combo from the same viewer', () => {
-  const queue = new ReplyQueue(new Metrics())
+  const queue = new ReplyQueue(new Metrics(), null)
   const free = webGift('free', '42', { coin_type: 'silver', total_coin: 100 })
   const paid = webGift('paid', '42', { coin_type: 'gold', total_coin: 100 })
   const enqueue = (selected: WorldEvent) =>
@@ -344,7 +365,7 @@ test('free gifts expire as chat and never count towards a paid combo from the sa
 })
 
 test('gift combos retain their FIFO position and take the latest peer window and expiry', () => {
-  const queue = new ReplyQueue(new Metrics())
+  const queue = new ReplyQueue(new Metrics(), null)
   const gift = (id: string, uid: string, arrived: number) => ({
     id, arrived, decidedAt: arrived + 1, priority: 3,
     selected: makeEvent({ id, uid, ts: arrived, tags: ['gift'], text: '送出 玫瑰 ×1' }),
@@ -396,6 +417,7 @@ test('TurnCoordinator rate limits preemption without changing gift and guard rep
     config: makeDummyConfig(),
     shutdownSignal: new AbortController().signal,
     metrics,
+    context: { isEventRevoked: () => false },
     observe() {},
     device: { async cutoff(id: string) { cutoffs.push(id) } },
   } as any)

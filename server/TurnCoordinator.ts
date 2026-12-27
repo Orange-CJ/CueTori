@@ -21,7 +21,7 @@ import { LiveReply } from './turn/LiveReply'
 import { LocalSpeech } from './turn/LocalSpeech'
 import type { ActiveTurn, CoordinatorDeps, PlaybackHost } from './turn/types'
 import { PlaybackSession } from './PlaybackSession'
-import { livePeers, priority, revokePeers, type Decision, type Window } from './Window'
+import { livePeers, priority, revokePeers, sealGift, type Decision, type Window } from './Window'
 import { ReplyQueue } from './ReplyQueue'
 import type { StandaloneWSServer } from './StandaloneWSServer'
 import { normalizeEventId } from './types'
@@ -59,7 +59,10 @@ export class TurnCoordinator {
   private readonly getLlmKey: () => string | undefined
 
   constructor(private readonly deps: CoordinatorDeps) {
-    this.queue = new ReplyQueue(deps.metrics)
+    this.queue = new ReplyQueue(
+      deps.metrics,
+      event => this.window.releasePaid(event),
+    )
     this.mood = { ...deps.initialSettings.mood_baseline }
     this.getLlmKey = deps.getLlmKey ?? (() => llmApiKey(deps.config))
     this.commands = new OperatorCommands(deps, {
@@ -140,7 +143,7 @@ export class TurnCoordinator {
     this.window = window
     this.window.onActivity?.(this.noteViewerActivity, () => this.resetIdleTimer(), (event, reason) => {
       if (reason === 'cancelled') this.deps.metrics.count('drop.window_cancelled')
-      this.queue.settle(event, reason)
+      this.queue.recordOutcome(event, reason)
       if ((reason === 'filtered' || reason === 'expired') && priority(event) >= 3) this.publishOperatorStatus()
     })
   }
@@ -501,17 +504,22 @@ export class TurnCoordinator {
     const enqueuePaidOthers = () => {
       for (const paidEvent of paidOthers) {
         const prio = priority(paidEvent)
-        this.queue.enqueue({
-          id: randomUUID(),
-          selected: paidEvent,
-          others: [],
-          arrived: decision.arrived,
-          decidedAt: decision.decidedAt,
-          priority: prio,
-          rank: prio,
-        })
+        const peer: Decision = {
+          id: randomUUID(), selected: paidEvent, others: [],
+          arrived: decision.arrived, ...this.window.paidTiming(paidEvent), decidedAt: decision.decidedAt,
+          priority: prio, rank: prio,
+        }
+        if (this.queue.admitWindow(peer, now, this.deps.context.isEventRevoked)) this.queue.enqueue(peer)
       }
     }
+    const candidate = this.queue.admitWindow(decision, now, this.deps.context.isEventRevoked)
+    if (!candidate) {
+      this.stopFiller(decision.id, 'priority')
+      enqueuePaidOthers()
+      this.scheduleNextPending()
+      return
+    }
+    decision = candidate
     if (gate !== 'start') {
       // The device and stage reject stopped playback IDs. Keep the original event for revocation.
       if (this.stopFiller(decision.id, 'priority')) decision = { ...decision, id: randomUUID() }
@@ -539,7 +547,6 @@ export class TurnCoordinator {
       this.scheduleNextPending()
       return
     }
-    if (decision.priority >= 3) this.queue.rememberPaidOrder(decision.selected)
     enqueuePaidOthers()
     if (this.viewerOnCooldown(decision, now)) {
       this.stopFiller(decision.id, 'priority')
@@ -558,6 +565,7 @@ export class TurnCoordinator {
   }
 
   private startRun(decision: Decision): void {
+    sealGift(decision.selected, this.deps.metrics)
     const run = this.run(decision).catch(error => {
       // The queue owns the terminal trace. A failed attempt may already be queued for retry.
       this.deps.metrics.count('turn.error')
@@ -599,7 +607,7 @@ export class TurnCoordinator {
     const context = this.active?.promptSources
     const stale = context && (context.unattributedSummary || [...idSet].some(id => context.events.has(id)))
     if (this.active !== null && matches(this.active.decision)) {
-      if (!this.active.revoked) this.queue.settle(this.active.decision.selected, 'revoked')
+      if (!this.active.revoked) this.queue.recordOutcome(this.active.decision.selected, 'revoked')
       this.active.revoked = true
       if (!this.active.abort.signal.aborted) activeRemoved = 1
       this.interrupt('operator')
@@ -687,7 +695,8 @@ export class TurnCoordinator {
       this.deps.metrics.traces.note(decision.id, 'retry')
       this.refreshPeers(decision)
       this.queue.requeue({ ...decision, id: randomUUID() }, this.lastActivityAt)
-    } else if (!turn.revoked) this.queue.settle(decision.selected, paidOutcome)
+    } else if (turn.revoked) this.window.releasePaid(decision.selected)
+    else this.queue.settle(decision.selected, paidOutcome)
     this.scheduleNextPending()
   }
 

@@ -14,21 +14,70 @@ export const selectionRank = (event: WorldEvent, rank = priority(event)): number
 
 const GIFT_TEXT_PATTERN = /^送出 (.+) ×(\d+)$/u
 
-export const expiryAt = (arrived: number, rank: number) => arrived + (rank >= 3 ? replyLimits.paidMs : replyLimits.chatMs)
+export const sameViewer = (a: WorldEvent, b: WorldEvent) => a.uid !== null && a.uid === b.uid
+export const strongerMessage = (previous: WorldEvent, incoming: WorldEvent) =>
+  sameViewer(previous, incoming) && selectionRank(previous) > selectionRank(incoming)
+export const sameQuestion = (a: WorldEvent, b: WorldEvent) => a.text === b.text && priority(a) < 3 && priority(b) < 3
 
-export function mergeGiftEvent(prev: WorldEvent, next: WorldEvent): WorldEvent | null {
-  if (prev.uid === null || prev.uid !== next.uid) return null
+// Bound each combo independently of the short-lived input cache.
+export const maxGiftMembers = 64
+export const expiryAt = (arrived: number, rank: number) => arrived + (rank >= 3 ? replyLimits.paidMs : replyLimits.chatMs)
+type Arrival = { received: number; order: number }
+type GiftMember = Arrival & { event: WorldEvent }
+type PaidEvent = WorldEvent & { giftKeys?: readonly string[]; parts?: readonly GiftMember[] }
+const paidKeys = (event: PaidEvent) => event.giftKeys ?? [normalizeEventId(event.id)]
+
+export function mergeGiftEvent(prev: PaidEvent, next: PaidEvent): PaidEvent | null {
+  if (!sameViewer(prev, next)) return null
   if (!prev.tags.includes('gift') || !next.tags.includes('gift')) return null
+  const keys = [...paidKeys(prev), ...paidKeys(next)]
+  if (keys.length > maxGiftMembers) return null
   const prevMatch = prev.text.match(GIFT_TEXT_PATTERN)
   const nextMatch = next.text.match(GIFT_TEXT_PATTERN)
   if (!prevMatch || !nextMatch || prevMatch[1] !== nextMatch[1]) return null
   const count = Number(prevMatch[2]) + Number(nextMatch[2])
   if (!Number.isSafeInteger(count) || count <= 0) return null
   return {
-    ...next,
+    ...next, giftKeys: keys,
     tags: [...new Set([...prev.tags, ...next.tags])],
     text: `送出 ${prevMatch[1]} ×${count}`,
   }
+}
+
+// A window combo is provisional. A partially filled waiting combo may take a
+// prefix. Commit trace links only after the members have a final group.
+export function sealGift(event: PaidEvent, metrics: Metrics): void {
+  if (!event.parts) return
+  for (const part of event.parts.slice(1)) metrics.traces.merge(event, part.event, event)
+  delete event.parts
+}
+
+export function packGift(queued: PaidEvent, incoming: PaidEvent, older: boolean, metrics: Metrics) {
+  const merged = older ? mergeGiftEvent(incoming, queued) : mergeGiftEvent(queued, incoming)
+  if (merged) {
+    sealGift(incoming, metrics)
+    delete merged.parts
+    metrics.traces.merge(queued, incoming, merged)
+    return { merged }
+  }
+  // Retries have already been sealed. Never divide an attempted reply.
+  const room = maxGiftMembers - paidKeys(queued).length
+  const parts = incoming.parts
+  if (older || !parts || room <= 0 || room >= parts.length) return null
+  let filled = queued
+  for (const part of parts.slice(0, room)) {
+    const next = mergeGiftEvent(filled, part.event)
+    if (!next) return null
+    filled = next
+  }
+  const rest = parts.slice(room)
+  let remainder: PaidEvent = rest[0].event
+  for (const part of rest.slice(1)) remainder = mergeGiftEvent(remainder, part.event)!
+  if (rest.length > 1) remainder.parts = rest
+  for (const part of parts.slice(0, room)) metrics.traces.merge(queued, part.event, filled)
+  metrics.traces.adopt(rest[0].event, remainder)
+  metrics.traces.note(remainder, 'selected')
+  return { merged: filled, remainder, firstRemaining: rest[0], lastMerged: parts[room - 1].received }
 }
 
 export type WindowCandidate = WorldEvent & { sameText?: readonly WorldEvent[] }
@@ -56,8 +105,10 @@ export interface Decision {
   selected: WorldEvent
   others: WindowCandidate[]
   arrived: number
-  /** Gift combos keep FIFO position while arrival, TTL and peers follow the latest window. */
+  /** Paid FIFO and expiry use the first and last actual member arrivals. */
   firstArrived?: number
+  firstOrder?: number
+  lastArrived?: number
   decidedAt?: number
   priority: number
   rank?: number
@@ -74,6 +125,8 @@ interface PendingInput {
 /** 输入已通过清洗边界；此类独占窗口、去重和旁路资格。 */
 export class Window {
   private ids = new Map<string, true>()
+  private readonly paidInFlight = new Map<string, Arrival>()
+  private nextPaidOrder = 0
   private replied = new Map<string, number>()
   // One slot per distinct text. Its representative is first, followed by bounded
   // alternatives in case one viewer changes their message before the window closes.
@@ -108,6 +161,17 @@ export class Window {
     this.ids.set(id, true)
     if (this.ids.size > initial.dedupLimit) this.ids.delete(this.ids.keys().next().value!)
   }
+  // Retries stay inside the pipeline. Only terminal outcomes give the keys back to the short cache.
+  releasePaid(event: WorldEvent): void {
+    for (const id of paidKeys(event)) if (this.paidInFlight.delete(id)) this.rememberId(id)
+  }
+  paidTiming(event: WorldEvent) {
+    const keys = paidKeys(event)
+    const first = this.paidInFlight.get(keys[0])
+    const last = this.paidInFlight.get(keys[keys.length - 1])
+    if (!first || !last) throw new Error('Paid event was not admitted')
+    return { firstArrived: first.received, firstOrder: first.order, lastArrived: last.received }
+  }
   accept(event: WorldEvent): void {
     if (event.tags.includes('sc') && this.isEventRevoked(event.id)) {
       this.metrics.traces.receive(event, priority(event) >= 3, 'revoked')
@@ -115,15 +179,17 @@ export class Window {
       return
     }
     const id = normalizeEventId(event.id)
-    if (this.ids.has(id)) {
+    if (this.ids.has(id) || this.paidInFlight.has(id)) {
       this.rememberId(id)
       this.metrics.traces.receive(event, false, 'duplicate')
       this.metrics.count('drop.duplicate_id')
       return
     }
     this.rememberId(id)
-    this.metrics.traces.receive(event, priority(event) >= 3)
+    const paid = priority(event) >= 3
     const arrived = performance.now()
+    if (paid) this.paidInFlight.set(id, { received: arrived, order: this.nextPaidOrder++ })
+    this.metrics.traces.receive(event, paid)
     if (!this.beforeEvent) return this.admit(event, arrived)
 
     // Dispatch concurrently but admit in input order. Bound the queue even during bursts.
@@ -135,7 +201,12 @@ export class Window {
       this.drainFilters()
     }
     const abort = new AbortController()
-    const check = this.beforeEvent(event, abort.signal)
+    let check: Promise<WorldEvent | null> | undefined
+    try {
+      check = this.beforeEvent(event, abort.signal)
+    } catch (error) {
+      check = Promise.reject(error)
+    }
     if (!check && this.filtering.length === 0) return this.admit(event, arrived)
     if (check) this.metrics.traces.note(event, 'filter_start')
     const slot: PendingInput = { original: event, arrived, abort }
@@ -166,8 +237,10 @@ export class Window {
     }
   }
   private removed(event: WorldEvent, reason: Removal): void {
+    sealGift(event, this.metrics)
     if (reason === 'cancelled') this.metrics.traces.note(event, 'clear')
     this.metrics.traces.finish(event, reason)
+    if (priority(event) >= 3) this.releasePaid(event)
     this.onRemoved?.(event, reason)
   }
   private admit(event: WorldEvent, arrived: number): void {
@@ -190,24 +263,27 @@ export class Window {
       for (const slot of this.candidates) {
         const merged = mergeGiftEvent(slot[0], event)
         if (!merged) continue
-        this.metrics.traces.merge(slot[0], event, merged)
+        const first: PaidEvent = slot[0]
+        const member = (e: WorldEvent) => ({ event: e, ...this.paidInFlight.get(normalizeEventId(e.id))! })
+        merged.parts = [...(first.parts ?? [member(first)]), member(event)]
+        this.metrics.traces.adopt(first, merged)
         slot[0] = merged
         this.metrics.count('window.gift_merged')
         this.metrics.count('window.compressed')
         return
       }
-    } else if (event.uid !== null && this.candidates.some(([x]) => x.uid === event.uid && priority(x) >= 3)) {
+    } else if (this.candidates.some(([x]) => sameViewer(x, event) && priority(x) >= 3)) {
       this.metrics.traces.finish(event, 'compressed')
       this.metrics.count('window.compressed')
       return
     }
-    const same = eventPrio < 3 && this.candidates.find(([x]) => priority(x) < 3 && x.text === event.text)
+    const same = this.candidates.find(([x]) => sameQuestion(x, event))
     if (event.uid !== null) {
       for (const [index, slot] of this.candidates.entries()) {
         if (priority(slot[0]) >= 3) continue
-        const previous = slot.findIndex(x => x.uid === event.uid)
+        const previous = slot.findIndex(x => sameViewer(x, event))
         if (previous === -1) continue
-        if (selectionRank(slot[previous]) > selectionRank(event, eventPrio)) {
+        if (strongerMessage(slot[previous], event)) {
           this.metrics.traces.finish(event, 'compressed', slot[previous])
           this.metrics.count('window.compressed')
           return
@@ -330,6 +406,7 @@ export class Window {
       selected: winner[0],
       others: others.map(candidate),
       arrived: this.arrived,
+      ...(priority(winner[0]) >= 3 ? this.paidTiming(winner[0]) : {}),
       decidedAt: now,
       priority: priority(winner[0]),
       rank: this.effectivePriority(winner[0], now),
