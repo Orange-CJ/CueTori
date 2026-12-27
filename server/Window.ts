@@ -80,30 +80,84 @@ export function packGift(queued: PaidEvent, incoming: PaidEvent, older: boolean,
   return { merged: filled, remainder, firstRemaining: rest[0], lastMerged: parts[room - 1].received }
 }
 
-export type WindowCandidate = WorldEvent & { sameText?: readonly WorldEvent[] }
+// A folded peer retains the original events, including the representative's trace identity.
+export type WindowCandidate = WorldEvent & { group?: readonly WorldEvent[] }
+const members = (event: WindowCandidate) => event.group ?? [event]
+const candidate = (group: readonly WorldEvent[]): WindowCandidate =>
+  group.length === 1 ? group[0] : { ...group[0], group }
 
-function candidate([first, ...sameText]: WorldEvent[]): WindowCandidate {
-  return sameText.length ? { ...first, sameText } : first
-}
+// Before launch the Map preserves the original order, independent of the last winner.
+// Each key is the original trace object. The representative and peers are projections.
+export type Choices = Map<WorldEvent, { slot: number; received: number; windowAt: number; decidedAt: number }>
+type Score = (event: WorldEvent) => number | null
 
-// Keep the window's order and the surviving viewer's own identity when a representative is revoked.
-export function livePeers(others: readonly WindowCandidate[], isRevoked: (id: string) => boolean): WindowCandidate[] {
-  return others.flatMap(peer => {
-    if (!peer.sameText) return isRevoked(peer.id) ? [] : [peer]
-    const { sameText, ...first } = peer
-    const kept = [first, ...sameText].filter(event => !isRevoked(event.id))
+export function filterPeers(decision: Decision, keep: (event: WorldEvent) => boolean): void {
+  decision.others = decision.others.flatMap(peer => {
+    const kept = members(peer).filter(keep)
     return kept.length ? [candidate(kept)] : []
   })
 }
 
-export function revokePeers(decision: Decision, ids: ReadonlySet<string>): void {
-  decision.others = livePeers(decision.others, id => ids.has(normalizeEventId(id)))
+export function prunePeers(decision: Decision, isRevoked: (id: string) => boolean, metrics: Metrics): void {
+  filterPeers(decision, event => {
+    if (!isRevoked(event.id)) return true
+    metrics.traces.finish(event, 'revoked')
+    return false
+  })
+}
+
+function questionGroups(choices: Choices) {
+  const groups: WorldEvent[][] = []
+  for (const [event, { slot }] of choices) (groups[slot] ??= []).push(event)
+  return groups.filter(group => group.length)
+}
+
+export function finishPeers(decision: Decision, metrics: Metrics, rank: Score = selectionRank, discussionStartedAt = -Infinity): void {
+  const { traces } = metrics
+  const { choices } = decision
+  // Manual, pinned and discarded entries may never pass through auto-selection.
+  // Materialize their final peers from the same live set, including transfers.
+  if (choices) {
+    const groups = questionGroups(choices)
+    const otherGroups = groups.filter(group => !sameQuestion(group[0], decision.selected))
+    decision.others = rankedGroups(otherGroups, rank).map(candidate)
+    for (const other of choices.keys())
+      if (other !== decision.selected && sameQuestion(other, decision.selected)) traces.finish(other, 'compressed', decision.selected)
+  }
+  for (const peer of decision.others) {
+    const [first, ...rest] = members(peer)
+    if (priority(first) < 3) traces.finish(first, 'peer', decision.selected)
+    for (const other of rest) traces.finish(other, 'compressed', first)
+  }
+  if (choices) {
+    filterPeers(decision, event => choices.get(event)!.windowAt >= discussionStartedAt)
+    delete decision.choices
+  }
+}
+
+function rankedGroups(groups: readonly (readonly WorldEvent[])[], rank: Score) {
+  const compare = (a: WorldEvent, b: WorldEvent) => (rank(b) ?? Number.MIN_SAFE_INTEGER) - (rank(a) ?? Number.MIN_SAFE_INTEGER)
+  return groups.map(group => [...group].sort(compare)).sort(([a], [b]) => compare(a, b))
+}
+
+// A null score excludes a speaker, not their question. Permanent removals are
+// made in the candidate set before ranking. Stable ties use the original slots.
+export function chooseChat(choices: Choices, rank: Score) {
+  const [winner, ...others] = rankedGroups(questionGroups(choices), rank)
+  if (!winner) return null
+  const selected = winner[0]
+  const score = rank(selected)
+  if (score === null) return null
+  const { windowAt, decidedAt } = choices.get(selected)!
+  return { selected, choices, others: others.map(candidate), priority: priority(selected), rank: score, arrived: windowAt, decidedAt }
 }
 
 export interface Decision {
   id: string
   selected: WorldEvent
+  choices?: Choices
   others: WindowCandidate[]
+  /** The start of the peer window determines discussion membership and latency. */
   arrived: number
   /** Paid FIFO and expiry use the first and last actual member arrivals. */
   firstArrived?: number
@@ -127,6 +181,7 @@ export class Window {
   private ids = new Map<string, true>()
   private readonly paidInFlight = new Map<string, Arrival>()
   private nextPaidOrder = 0
+  private readonly received = new WeakMap<WorldEvent, number>()
   private replied = new Map<string, number>()
   // One slot per distinct text. Its representative is first, followed by bounded
   // alternatives in case one viewer changes their message before the window closes.
@@ -258,6 +313,7 @@ export class Window {
       this.metrics.count('drop.recent_viewer')
       return
     }
+    if (eventPrio < 3) this.received.set(event, arrived)
     const idle = this.activityListener?.() === true
     if (eventPrio >= 3) {
       for (const slot of this.candidates) {
@@ -372,12 +428,14 @@ export class Window {
     if (this.filled.size > 128) this.filled.delete(this.filled.values().next().value!)
     return true
   }
-  private effectivePriority(event: WorldEvent, now: number): number {
+  // An active viewer already owns a turn when competing for queue space.
+  // This is a soft ranking input only. Settlement alone writes the cooldown.
+  effectivePriority(event: WorldEvent, now = performance.now(), activeUid?: string | null): number {
     const base = selectionRank(event)
     if (
       base === 0 &&
       event.uid !== null &&
-      now - (this.replied.get(event.uid) ?? -Infinity) < initial.dedupMs
+      (event.uid === activeUid || now - (this.replied.get(event.uid) ?? -Infinity) < initial.dedupMs)
     ) {
       return recentViewerRank
     }
@@ -388,29 +446,27 @@ export class Window {
     this.timer = null
     if (!this.candidates.length) return
     const now = performance.now()
-    const [winner, ...others] = this.candidates.sort(
-      ([a], [b]) => this.effectivePriority(b, now) - this.effectivePriority(a, now)
-    )
+    const slots = this.candidates
     this.candidates = []
-    const traces = this.metrics.traces
-    traces.note(winner[0], 'selected')
-    for (const peer of winner.slice(1)) traces.finish(peer, 'compressed', winner[0])
-    for (const [first, ...same] of others) {
-      if (priority(first) >= 3) traces.note(first, 'selected')
-      else traces.finish(first, 'peer', winner[0])
-      for (const peer of same) traces.finish(peer, 'compressed', first)
+    const rank = (event: WorldEvent) => this.effectivePriority(event, now)
+    let decision: Decision
+    if (slots.some(([event]) => priority(event) >= 3)) {
+      const [[selected], ...others] = rankedGroups(slots, rank)
+      decision = {
+        id: this.id, selected, others: others.map(candidate), arrived: this.arrived,
+        ...this.paidTiming(selected), decidedAt: now, priority: priority(selected), rank: rank(selected),
+      }
+    } else {
+      const choices: Choices = new Map()
+      for (const [slot, events] of slots.entries()) for (const event of events)
+        choices.set(event, { slot, received: this.received.get(event)!, windowAt: this.arrived, decidedAt: now })
+      decision = { id: this.id, ...chooseChat(choices, rank)! }
     }
+    this.metrics.traces.note(decision.selected, 'selected')
+    for (const other of decision.others) if (priority(other) >= 3) this.metrics.traces.note(other, 'selected')
     this.metrics.sample('arrivalToDecision', now - this.arrived)
-    this.decide({
-      id: this.id,
-      selected: winner[0],
-      others: others.map(candidate),
-      arrived: this.arrived,
-      ...(priority(winner[0]) >= 3 ? this.paidTiming(winner[0]) : {}),
-      decidedAt: now,
-      priority: priority(winner[0]),
-      rank: this.effectivePriority(winner[0], now),
-    })
+    if (decision.priority >= 3) finishPeers(decision, this.metrics)
+    this.decide(decision)
   }
   isCoolingDown(uid: string | null, now = performance.now()): boolean {
     return uid !== null && now - (this.replied.get(uid) ?? -Infinity) < initial.viewerCooldownMs

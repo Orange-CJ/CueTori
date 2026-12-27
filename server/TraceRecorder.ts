@@ -15,6 +15,7 @@ type Fields = Pick<TraceStep, 'memory' | 'segmentIndex' | 'delayMs' | 'status' |
 interface Entry {
   data: EventTrace
   ticket?: RecapTicket
+  selected?: boolean
   start: number
   updated: number
   paid: boolean
@@ -135,7 +136,11 @@ export class TraceRecorder {
         }
       } catch { /* retain the event without a snapshot */ }
     }
-    if (code === 'selected' && entry.ticket) this.recap?.selected(entry.ticket)
+    // Replacing the representative can select a previously queued viewer again.
+    if (code === 'selected' && entry.ticket && !entry.selected) {
+      entry.selected = true
+      this.recap?.selected(entry.ticket)
+    }
     if (code === 'committed') entry.saving = true
     if (data.steps.length === traceStepLimit) {
       data.steps.splice(1, 1) // preserve arrival and the newest tail

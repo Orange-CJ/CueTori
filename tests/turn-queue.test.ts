@@ -118,6 +118,139 @@ test('model change does not certify a cutoff completed by device replacement', a
 
 const chat = (id: string, uid: string, text: string) => makeEvent({ id, uid, nickname: uid, text })
 
+for (const order of ['AB', 'BA']) test('SC replaces even a hidden mention before promotion: ' + order, async t => {
+  const { coordinator, window, context } = await setupTurn(t, (req, res) => {
+    req.resume(); writeDelta(res, firstSentence); finishStream(res)
+  })
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  for (const uid of 'AB') window.accept({ ...chat('at' + uid, uid, '@' + uid), tags: ['chat', 'mention'] })
+  window.flush()
+  for (const uid of order) window.accept({ ...chat('sc' + uid, uid, 'SC' + uid), tags: ['sc'] })
+  window.flush()
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'resume', requestId: 'r' })
+  for (let i = 0; i < 2 && coordinator.operatorStatus.busy; i++) await coordinator.waitForActiveTurn()
+  assert.equal(coordinator.operatorStatus.busy, false)
+  assert.deepEqual(context.getMemorySnapshot().pairs.map(p => p.eventId), [...order].map(uid => 'sc' + uid))
+})
+
+test('cross-window transfer cannot restore an older question beside the same viewer', async t => {
+  const prompts: { selected: { text: string }; otherViewers: { nickname: string }[] }[] = []
+  const { coordinator, window, context } = await setupTurn(t, async (req, res) => {
+    let body = ''
+    for await (const chunk of req) body += chunk
+    prompts.push(JSON.parse(JSON.parse(body).messages.at(-1).content))
+    writeDelta(res, firstSentence); finishStream(res)
+  })
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  const a = chat('A', 'A', 'X')
+  window.accept(chat('B1', 'B', 'X'))
+  window.flush()
+  window.accept(a)
+  window.accept(chat('B2', 'B', 'Y?'))
+  window.flush()
+  window.markReplied(a)
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'resume', requestId: 'r' })
+  await coordinator.waitForActiveTurn()
+  assert.deepEqual(context.getMemorySnapshot().pairs.map(p => p.eventId), ['B2'])
+  assert.deepEqual(prompts.map(p => [p.selected.text, p.otherViewers.map(v => v.nickname)]), [['Y?', ['A']]])
+})
+
+for (const closeAt of [14_999, 15_000]) test('expiry of a promoted viewer leaves the new window alive at ' + closeAt, async t => {
+  const { coordinator, window, context } = await setupTurn(t, (req, res) => {
+    req.resume(); writeDelta(res, firstSentence); finishStream(res)
+  })
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const tick = (ms: number) => { now += ms; t.mock.timers.tick(ms) }
+  window.accept(chat('B', 'B', 'X'))
+  tick(400); tick(9600)
+  window.accept(chat('A', 'A', 'X'))
+  window.accept(chat('C', 'C', 'Z'))
+  tick(400); tick(closeAt - 10_800)
+  window.accept(chat('U', 'A', 'U'))
+  tick(400)
+  const before = coordinator.operatorStatus.waiting[1]
+  if (closeAt === 14_999) assert.equal(before.remainingMs, 1)
+  tick(15_000 - closeAt)
+  const next = coordinator.operatorStatus.waiting[1]
+  assert.equal(next?.text, 'Z')
+  assert.equal(next.remainingMs, 10_000)
+  if (closeAt === 14_999) assert.notEqual(before.id, next.id)
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'resume', requestId: 'r' })
+  for (let i = 0; i < 2 && coordinator.operatorStatus.busy; i++) await coordinator.waitForActiveTurn()
+  assert.equal(coordinator.operatorStatus.busy, false)
+  assert.deepEqual(context.getMemorySnapshot().pairs.map(p => p.eventId), ['U', 'C'])
+})
+
+for (const pinned of [true, false]) for (const order of ['AB', 'BA'])
+test('blocked primary leaves room for another question: pin=' + pinned + ' ' + order, async t => {
+  const { coordinator, window } = await setupTurn(t, () => assert.fail('paused'))
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  window.accept({ ...chat('old', 'A', 'old'), tags: pinned ? ['chat'] : ['chat', 'mention'] })
+  window.flush()
+  const id = coordinator.operatorStatus.waiting[0].id
+  if (pinned) await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pin', id, requestId: 'pin' })
+  for (const uid of order) window.accept(chat(uid, uid, uid))
+  window.flush()
+  assert.deepEqual(coordinator.operatorStatus.waiting.map(row => [row.text, row.pinned]), [['old', pinned], ['B', false]])
+})
+
+test('a change in rank alone preserves the queue ID and trace', async t => {
+  const { coordinator, metrics, context, window } = await setupTurn(t, (req, res) => {
+    req.resume(); writeDelta(res, firstSentence); finishStream(res)
+  })
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  const event = chat('next', 'A', 'Y')
+  window.markReplied(event)
+  now += initial.dedupMs - 1
+  window.accept(event)
+  window.flush()
+  const id = coordinator.operatorStatus.waiting[0].id
+  now += 10
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'resume', requestId: 'r' })
+  await coordinator.waitForActiveTurn()
+  assert.equal(context.getMemorySnapshot().pairs[0]?.id, id)
+  assert.equal(metrics.traces.read(id)?.steps.filter(step => step.code === 'queued').length, 1)
+})
+
+test('a manual answer consumes a same-text reserve from an older window', async t => {
+  const { coordinator, window, context } = await setupTurn(t, (req, res) => {
+    req.resume(); writeDelta(res, firstSentence); finishStream(res)
+  })
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  window.accept(chat('A', 'A', 'X'))
+  window.accept(chat('B', 'B', 'Y'))
+  window.flush()
+  window.accept(chat('C', 'C', 'Y'))
+  window.flush()
+  const id = coordinator.operatorStatus.waiting.find(row => row.nickname === 'C')!.id
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'reply', id, requestId: 'one' })
+  await coordinator.waitForActiveTurn()
+  window.accept({ ...chat('SC', 'A', 'paid'), tags: ['sc'] })
+  window.flush()
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'resume', requestId: 'r' })
+  for (let i = 0; i < 2 && coordinator.operatorStatus.busy; i++) await coordinator.waitForActiveTurn()
+  assert.equal(coordinator.operatorStatus.busy, false)
+  assert.deepEqual(context.getMemorySnapshot().pairs.map(p => p.eventId), ['C', 'SC'])
+})
+
+test('a free gift cannot overwrite a hidden keyword from that viewer', async t => {
+  const { coordinator, window } = await setupTurn(t, () => assert.fail('paused'))
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  window.accept({ ...chat('A', 'A', '@host'), tags: ['chat', 'mention'] })
+  window.accept({ ...chat('B', 'B', 'keyword'), tags: ['chat', 'keyword'] })
+  window.flush()
+  window.accept({ ...chat('free', 'B', '送出 花 ×1'), tags: ['free_gift'] })
+  window.flush()
+  window.accept({ ...chat('SC', 'A', 'paid'), tags: ['sc'] })
+  window.flush()
+  assert.deepEqual(coordinator.operatorStatus.waiting.map(row => row.text), ['paid', 'keyword'])
+})
+
 test('equal-time gift overflow uses original member order after packing', async t => {
   const { coordinator, window } = await setupTurn(t, () => assert.fail('paused'))
   await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
@@ -161,6 +294,58 @@ for (const chatAt of [470, 490]) test('a 63-member combo accepts one more across
   window.revoke(Array.from({ length: initial.dedupLimit }, (_, i) => 'other-' + i))
   window.accept(gift(64))
   assert.equal(metrics.counters.get('drop.duplicate_id'), 1)
+})
+
+test('a known revocation cannot become a reply through same-text promotion', async t => {
+  const { coordinator, window, context, metrics } = await setupTurn(t, (req, res) => {
+    req.resume(); writeDelta(res, firstSentence); finishStream(res)
+  })
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'pause' })
+  const main = makeEvent({ id: 'A', uid: 'A' })
+  window.accept({ ...main, id: 'B', uid: 'B' })
+  window.accept(main)
+  window.flush()
+  window.markReplied(main)
+  context.revoke(new Set(['B']))
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'resume', requestId: 'resume' })
+  await coordinator.waitForActiveTurn()
+  assert.deepEqual(metrics.traces.list('recent').map(e => e.outcome).sort(), ['recent_viewer', 'revoked'])
+  assert.equal(context.getMemorySnapshot().pairs.length, 0)
+})
+
+for (const [tag, text] of [['chat', 'new'], ['chat', 'B'], ['sc', 'new']] as const)
+test('a new ' + tag + ' from A keeps B eligible across windows: ' + text, async t => {
+  const { coordinator, window, context } = await setupTurn(t, (req, res) => {
+    req.resume(); writeDelta(res, firstSentence); finishStream(res)
+  })
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'pause' })
+  const a = makeEvent({ id: 'A', uid: 'A', text: 'A' })
+  window.accept(a)
+  window.accept(makeEvent({ id: 'B', uid: 'B', text: 'B' }))
+  window.flush()
+  window.accept({ ...a, id: 'new', text, tags: [tag] })
+  window.flush()
+  window.markReplied(a)
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'resume', requestId: 'resume' })
+  await coordinator.waitForActiveTurn()
+  await coordinator.waitForActiveTurn()
+  assert.deepEqual(context.getMemorySnapshot().pairs.map(p => p.eventId), tag === 'sc' ? ['new', 'B'] : ['B'])
+})
+
+test('batch revocation removes all conflicting items before promoting a peer', async t => {
+  const { coordinator, window } = await setupTurn(t, () => assert.fail('paused'))
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'pause' })
+  window.accept(makeEvent({ id: 'old', uid: 'B', text: 'old' }))
+  window.flush()
+  window.accept(makeEvent({ id: 'A', uid: 'A', text: 'A' }))
+  window.accept(makeEvent({ id: 'new', uid: 'B', text: 'new' }))
+  window.flush()
+  const item = coordinator.operatorStatus.waiting.find(row => row.text === 'A')!
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pin', id: item.id, requestId: 'pin' })
+  coordinator.revokeEvents(['A', 'old'])
+  const waiting = coordinator.operatorStatus.waiting
+  assert.deepEqual(waiting.map(row => [row.text, row.pinned]), [['new', false]])
+  assert.notEqual(waiting[0].id, item.id)
 })
 
 test('late window closure uses the same expiry boundary as the queue', async t => {

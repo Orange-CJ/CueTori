@@ -57,7 +57,7 @@ test('a viewer changing their message or sending SC does not erase another viewe
     win.flush()
     assert.equal(result[0].id, paid ? 'next' : 'mention')
     assert.deepEqual(result.map(row => row.id).sort(), [uid === 'a' ? 'b' : 'a', 'mention', 'next'])
-    assert.ok(result.every(row => !row.sameText?.length))
+    assert.ok(result.every(row => !row.group?.length))
     win.close()
   }
 })
@@ -66,7 +66,7 @@ test('repeated questions retain one source per known viewer and discard counts e
   const removed: string[] = []
   const win = new Window(new Metrics(), d => {
     assert.equal(d.selected.id, 'mention')
-    assert.deepEqual(d.others.map(e => [e.id, e.sameText?.map(peer => peer.id)]), [['preferred', ['peer']]])
+    assert.deepEqual(d.others.map(e => [e.id, e.group?.map(peer => peer.id)]), [['preferred', ['preferred', 'peer']]])
     const queue = new ReplyQueue(new Metrics(), event => win.releasePaid(event))
     queue.enqueue(d)
     queue.revoke(new Set(['preferred']))

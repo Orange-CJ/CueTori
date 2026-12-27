@@ -285,6 +285,31 @@ test('manual skip has a trace before a turn exists, revocation updates it, dupli
   assert.equal(metrics.traces.list('paid').length, 1)
 })
 
+for (const age of [14_999, 15_000]) test('same-text promotion preserves the old deadline and selection count at ' + age, async t => {
+  const { coordinator, metrics, context, window } = await setupTurn(t, (req, res) => {
+    req.resume(); writeDelta(res, firstSentence); finishStream(res)
+  })
+  await openRecap(t, metrics)
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'pause' })
+  const newer = makeEvent({ uid: 'A', id: 'A', text: '同问？' })
+  window.accept({ ...newer, uid: 'B', id: 'B' })
+  window.flush()
+  const oldId = coordinator.operatorStatus.waiting[0].id
+  now += 1000
+  window.accept(newer)
+  window.flush()
+  now = 100_000 + age
+  window.markReplied(newer)
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'resume', requestId: 'resume' })
+  await coordinator.waitForActiveTurn()
+  const expected = age < 15_000
+  assert.deepEqual(context.getMemorySnapshot().pairs.map(p => p.eventId), expected ? ['B'] : [])
+  assert.equal(metrics.traces.read(oldId)?.outcome, expected ? 'replied' : 'pending_expired')
+  assert.equal(metrics.recap.page().sessions[0].counts.selected, 2)
+})
+
 test('window and queue gift merges preserve the first trace through plugin clones and expiry', async t => {
   const metrics = new Metrics()
   await openRecap(t, metrics)
@@ -317,6 +342,20 @@ test('window and queue gift merges preserve the first trace through plugin clone
     assert.equal(other.steps.at(-1)?.relatedTraceId, first)
   }
   window.close()
+})
+
+test('clear finishes every peer transferred between unlaunched windows', async t => {
+  const { coordinator, window, metrics } = await setupTurn(t, () => assert.fail('paused'))
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  for (const uid of ['A', 'B']) {
+    window.accept(makeEvent({ uid, text: uid }))
+    window.accept(makeEvent({ uid: 'peer' + uid, text: '同问？' }))
+    window.flush()
+  }
+  await coordinator.handleCommand({ type: 'BARGE_IN', scope: 'all', requestId: 'clear' })
+  const rows = metrics.traces.list('recent')
+  assert.equal(rows.length, 4)
+  assert.ok(rows.every(entry => entry.outcome))
 })
 
 test('active, paid and anomalous traces survive chat churn, trim large traces and expire all aliases', t => {

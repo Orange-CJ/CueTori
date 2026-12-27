@@ -573,12 +573,15 @@ for (const status of [401, 429]) test('SSE error after finish still applies turn
   assert.equal(turn.sentences.map(s => s.text).join(''), '已经说完。')
 })
 
-for (const delay of [80, 520]) test('auto reply rechecks viewer cooldown after SSE tail at ' + delay + ' ms', async t => {
+for (const delay of [80, 520]) for (const order of ['A', 'AB', 'BA', 'AB same', 'BA same', 'BAC same'])
+test('auto reply rechecks viewer cooldown after SSE tail at ' + delay + ' ms: ' + order, async t => {
   let response!: ServerResponse
-  let requests = 0
-  const turn = await setupTurn(t, (req, res) => {
-    req.resume()
-    if (++requests === 1) {
+  const prompts: { otherViewers: { nickname: string }[] }[] = []
+  const turn = await setupTurn(t, async (req, res) => {
+    let body = ''
+    for await (const chunk of req) body += chunk
+    prompts.push(JSON.parse(JSON.parse(body).messages.at(-1).content))
+    if (prompts.length === 1) {
       response = res
       res.write('data: {"choices":[{"delta":{"content":"已播完。"},"finish_reason":"stop"}]}\n\n')
     } else {
@@ -594,8 +597,17 @@ for (const delay of [80, 520]) test('auto reply rechecks viewer cooldown after S
   const first = turn.start(makeEvent({ id: 'first' }))
   await ended
   await new Promise<void>(resolve => setImmediate(resolve))
-  turn.window.accept(makeEvent({ id: 'second', text: '还有一个问题' }))
-  tick(delay)
+  const { traces } = turn.metrics
+  const ids = new Map<string, string>()
+  for (const viewer of order.split(' ')[0]) {
+    tick(1) // Keep the trace timestamp distinct from the first turn.
+    turn.window.accept(makeEvent({
+      id: viewer, uid: viewer === 'A' ? '1001' : viewer, nickname: viewer,
+      text: viewer === 'A' || (viewer === 'B' && order.endsWith('same')) ? '还有一个问题？' : '另一件事',
+    }))
+    ids.set(viewer, traces.list('recent')[0].traceId)
+  }
+  tick(delay - (ids.size - 1))
   const remaining = Math.max(0, budgetMs.arrivalToDecision - delay)
   assert.equal(turn.window.hasCandidates, remaining > 0)
   assert.equal(turn.coordinator.pendingCount, remaining > 0 ? 0 : 1)
@@ -603,13 +615,82 @@ for (const delay of [80, 520]) test('auto reply rechecks viewer cooldown after S
   assert.ok((await first).ok)
   if (remaining) tick(remaining)
   await turn.coordinator.waitForActiveTurn()
-  assert.equal(requests, 1)
-  assert.equal(turn.metrics.counters.get('drop.recent_viewer'), 1)
   assert.equal(turn.coordinator.pendingCount, 0)
   assert.equal(turn.coordinator.operatorStatus.busy, false)
+  const a = traces.read(ids.get('A')!)!
+  assert.equal(a.attempts, 0)
+  assert.ok(a.outcome)
+  if (ids.has('B')) {
+    assert.equal(prompts.length, 2)
+    const same = order.endsWith('same')
+    assert.deepEqual(prompts[1].otherViewers.map(e => e.nickname), ids.has('C') ? ['C'] : same ? [] : ['A'])
+    const idle = turn.context.assemble(makeEvent(), [], turn.coordinator.currentSettings, { proactiveTopic: '暖场' })
+    assert.deepEqual(JSON.parse(idle.at(-1)!.content).unselectedQuestions,
+      same ? undefined : [{ text: '还有一个问题？', occurrences: 1 }])
+    const pairs = turn.context.getMemorySnapshot().pairs
+    assert.deepEqual(pairs.map(p => p.eventId), ['first', 'B'])
+    assert.equal(pairs[1].nickname, 'B')
+    const b = traces.read(ids.get('B')!)!
+    assert.equal(b.outcome, 'replied')
+    assert.equal(b.attempts, 1)
+    assert.equal(traces.read(pairs[1].id)?.traceId, b.traceId)
+    for (const code of ['selected', 'started', 'request', 'committed']) assert.ok(b.steps.some(s => s.code === code))
+    return
+  }
+  assert.equal(prompts.length, 1)
+  assert.equal(turn.metrics.counters.get('drop.recent_viewer'), 1)
   tick(initial.viewerCooldownMs - remaining)
   assert.ok((await turn.start(makeEvent({ id: 'third', text: '冷却结束了' }))).ok)
-  assert.equal(requests, 2)
+  assert.equal(prompts.length, 2)
+})
+
+for (const tail of [80, 520]) for (const { backlog, order, recent, delay, answers } of [
+  { backlog: '', order: 'CAB', recent: 'BC', delay: 0, answers: 'C' },
+  { backlog: '', order: 'AB', recent: '', delay: 9000, answers: 'B' },
+  { backlog: 'X', order: 'AB', recent: 'B', delay: 520, answers: 'X' },
+  { backlog: 'XYZ', order: 'A', recent: '', delay: 520, answers: 'ZYX' },
+])
+test('soft ranking uses original topic order after an SSE tail: ' + tail + ', waiting=' + backlog + ', order=' + order, async t => {
+  let response: ServerResponse | undefined
+  const { coordinator, start, window, context, notices } = await setupTurn(t, (req, res) => {
+    req.resume()
+    if (!response) {
+      response = res
+      res.write('data: {"choices":[{"delta":{"content":"已播完。"},"finish_reason":"stop"}]}\n\n')
+    } else {
+      writeDelta(res, secondSentence); finishStream(res)
+    }
+  })
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const tick = (ms: number) => { now += ms; t.mock.timers.tick(ms) }
+  for (const uid of recent) window.markReplied(makeEvent({ uid }))
+  tick(30_000)
+  const ended = once(notices, 'end', { signal: AbortSignal.timeout(1500) })
+  const first = start(makeEvent({ id: 'first', uid: 'A' }))
+  await ended
+  await new Promise<void>(resolve => setImmediate(resolve))
+  if (delay) await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  for (const uid of backlog) {
+    tick(1)
+    window.accept(makeEvent({ id: uid, uid, text: uid }))
+    tick(budgetMs.arrivalToDecision)
+  }
+  for (const uid of order) {
+    tick(1)
+    window.accept(makeEvent({ id: uid, uid, text: !delay && uid === 'B' ? 'A' : uid }))
+  }
+  tick(tail)
+  response!.end('data: [DONE]\n\n')
+  await first
+  if (delay) {
+    tick(delay - tail)
+    await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'resume', requestId: 'r' })
+  } else if (tail < budgetMs.arrivalToDecision) tick(budgetMs.arrivalToDecision - tail)
+  for (const _ of answers) await coordinator.waitForActiveTurn()
+  assert.equal(coordinator.operatorStatus.busy, false)
+  assert.deepEqual(context.getMemorySnapshot().pairs.map(p => p.eventId), ['first', ...answers])
 })
 
 for (const tail of ['done', '401', '429', 'idle']) test('priority waits for the SSE tail after playback ends: ' + tail, async t => {

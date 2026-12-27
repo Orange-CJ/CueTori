@@ -407,7 +407,7 @@ export class ContextManager {
       if (pair.kind === 'idle') this.resetDiscussion(live.settings.revision)
       else this.liveTurns.set(saved, {
         at: Date.now(), topic: live.settings.streamTopic, activity: live.settings.streamActivity,
-        questions: live.others.flatMap(e => e.sameText ? [e, ...e.sameText] : [e])
+        questions: live.others.flatMap(e => e.group ?? [e])
           .filter(e => viewerKind(e) === 'chat' && /[?？吗呢]\s*$/u.test(e.text) && !this.isEventRevoked(e.id))
           .map(e => ({ id: normalizeEventId(e.id), text: e.text })),
       })
