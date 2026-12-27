@@ -787,7 +787,7 @@ test('an interrupt during the SSE tail cancels settlement even after device end'
   const done = await completion
   assert.equal(done.cancelled, true)
   assert.equal(done.ok, false)
-  assert.deepEqual(turn.deviceCalls, ['submit', 'end', 'cutoff', 'speak_done'])
+  assert.deepEqual(turn.deviceCalls, ['submit', 'end', 'speak_done'])
   assert.equal(turn.context.getMemorySnapshot().pairs[0].ending, 'interrupted')
   assert.equal(turn.context.getMemorySnapshot().pairs[0].said, '已播完。')
 })

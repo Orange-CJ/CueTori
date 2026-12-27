@@ -113,7 +113,8 @@ test('TurnCoordinator PREVIEW with zero PCM output emits speak_done ok=false and
 })
 
 for (const source of ['live', 'preview'] as const) {
-  test(`${source} drains an interrupt between device end and result publication`, async t => {
+  for (const acknowledged of [false, true]) test(`${source} interrupts before publication, end acknowledged=${acknowledged}`, async t => {
+    let cutoffs = 0
     const entered = deferred()
     const ended = deferred()
     const stopped = deferred()
@@ -125,20 +126,23 @@ for (const source of ['live', 'preview'] as const) {
         ready: true, pid: 0, filler: () => false,
         async submit() { return true },
         end() { entered.resolve(); return ended.promise },
-        cutoff() { return stopped.promise },
+        cutoff() { cutoffs++; return stopped.promise },
       },
     })
     const run = source === 'live' ? turn.start() :
       turn.coordinator.handleCommand({ type: 'PREVIEW', requestId: 'stop-preview', voice: 'bench' })
     await entered.promise
+    if (!acknowledged) turn.coordinator.interrupt('operator')
     ended.resolve()
-    queueMicrotask(() => turn.coordinator.interrupt('operator'))
+    if (acknowledged) queueMicrotask(() => turn.coordinator.interrupt('operator'))
     await new Promise<void>(resolve => setImmediate(resolve))
     const beforeRelease = turn.events.map(e => e.type)
     stopped.resolve()
     await run
     assert.ok(beforeRelease.includes('BARGE_IN'))
-    assert.ok(!beforeRelease.includes('speak_done') && !beforeRelease.includes('ack'))
+    assert.equal(cutoffs, acknowledged ? 0 : 1)
+    assert.equal(beforeRelease.includes('speak_done'), acknowledged)
+    if (source === 'preview') assert.equal(beforeRelease.includes('ack'), acknowledged)
     assert.deepEqual(turn.events.filter(e => e.type === 'speak_done').map(e => [e.ok, e.cancelled]), [[false, true]])
     if (source === 'preview') assert.equal(turn.events.find(e => e.type === 'ack')?.ok, false)
   })
@@ -248,6 +252,101 @@ for (const started of [false, true]) test(`targeted demo stop ${started ? 'after
   turn.window.flush()
   assert.equal(c.pendingCount, 2)
   assert.equal(c.operatorStatus.recentPaid.length, 0)
+})
+
+for (const demo of [false, true]) for (const failure of ['empty', 'setup']) {
+  test(`local ${failure} failure waits for the filler to stop, demo=${demo}`, async t => {
+    const stop = deferred()
+    t.after(stop.resolve)
+    const { coordinator, events, notices } = await setupTurn(t, () => assert.fail('unexpected model request'), {
+      device: {
+        ready: true, pid: 1, filler: () => true, async cutoff() { await stop.promise },
+        async submit() { assert.fail('empty audio') }, async end() { assert.fail('empty audio') },
+      },
+      async *synthesize() {},
+    })
+    if (failure === 'setup') notices.once('control', () => { throw new Error('setup failed') })
+    assert.ok(coordinator.canTriggerFiller('intro'))
+    const play = demo
+      ? coordinator.handleDemo({ type: 'speak', text: firstSentence, emotion: 'neutral' })
+      : coordinator.handleCommand({ type: 'PREVIEW', voice: 'bench', requestId: 'preview' })
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.ok(coordinator.operatorStatus.busy)
+    assert.ok(!events.some(e => e.type === 'speak_done' || e.type === 'ack'))
+    stop.resolve()
+    await play
+    await coordinator.waitForActiveTurn()
+    assert.deepEqual(events.flatMap(e => e.type === 'speak_done' ? [e.ok] : []), [false])
+    if (!demo) assert.equal(events.find(e => e.type === 'ack')?.ok, false)
+  })
+}
+
+for (const early of [false, true]) test('live playback retains a failed filler stop across synthesis, early=' + early, async t => {
+  const stop = deferred()
+  const synthesized = deferred()
+  const calls: string[] = []
+  const turn = await setupTurn(t, (req, res) => {
+    req.resume(); writeDelta(res, firstSentence); finishStream(res)
+  }, {
+    device: {
+      ready: true, pid: 1, filler() { calls.push('filler'); return true },
+      async cutoff() { calls.push('cutoff'); await stop.promise; return false },
+      async submit() { calls.push('submit') }, async end() { calls.push('end') },
+    },
+    async *synthesize() {
+      synthesized.resolve()
+      yield { samples, sampleRate: audioFormat.sampleRate }
+    },
+  })
+  const { coordinator, window } = turn
+  const completed = once(turn.notices, 'speak_done', { signal: AbortSignal.timeout(3000) })
+  window.accept(makeEvent({ tags: ['sc'] }))
+  const interrupt = coordinator.handleCommand({ type: 'BARGE_IN', scope: 'current', requestId: 'cut' })
+  window.flush()
+  if (!early) {
+    await Promise.race([synthesized.promise, completed])
+    await new Promise<void>(resolve => setImmediate(resolve))
+  }
+  stop.resolve()
+  await interrupt
+  assert.equal((await completed)[0].ok, false)
+  assert.deepEqual(calls, ['filler', 'cutoff'])
+  assert.equal(coordinator.operatorStatus.recentPaid[0].outcome, 'failed')
+})
+
+for (const cleared of [false, true]) test('demo stop retains a failed filler cutoff, cleared=' + cleared, async t => {
+  const filler = deferred()
+  const demo = deferred()
+  const synthesis = deferred()
+  const turn = await setupTurn(t, () => assert.fail('unexpected model request'), {
+    async *synthesize() {
+      await synthesis.promise
+      yield { samples, sampleRate: audioFormat.sampleRate }
+    },
+    device: {
+      ready: true, pid: 1, filler: () => true, async submit() {}, async end() {},
+      async cutoff(id) { await (id === 'intro' ? filler : demo).promise; return id !== 'intro' && cleared },
+    },
+  })
+  const c = turn.coordinator
+  assert.ok(c.canTriggerFiller('intro'))
+  const { id } = await c.handleDemo({ type: 'speak', text: firstSentence, emotion: 'neutral' })
+  assert.ok(id)
+  if (cleared) {
+    filler.resolve()
+    await new Promise<void>(resolve => setImmediate(resolve))
+  }
+  const stopping = c.handleDemo({ type: 'stop_demo', id })
+  if (!cleared) filler.resolve()
+  synthesis.resolve()
+  await new Promise<void>(resolve => setImmediate(resolve))
+  const before = turn.deviceCalls.slice()
+  demo.resolve()
+  const stopped = await stopping
+  assert.deepEqual(before, [])
+  assert.equal(stopped.ok, false)
+  assert.deepEqual(turn.deviceCalls, ['speak_done'])
+  assert.equal(c.operatorStatus.busy, false)
 })
 
 test('a local TTS error and BARGE_IN share the in-flight device cutoff', async t => {

@@ -43,7 +43,6 @@ export interface PlaybackHost {
   emit: Submit
   emitSpeakDone(result: ServerPayloads['speak_done']): void
   getMood(priority?: number): Mood
-  pendingCutoff(): Promise<void> | null
 }
 
 export interface ActiveTurn {

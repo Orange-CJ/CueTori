@@ -2,15 +2,28 @@ import type { AudioChunk, Sentence } from '../contracts/index'
 import type { TraceRecorder } from './TraceRecorder'
 import type { DeviceSink } from './DeviceSink'
 import type { TTSPipeline } from './TTSPipeline'
+import { notify, notifyTrace } from './types'
 
-export type PlaybackDevice = Pick<DeviceSink, 'ready' | 'pid' | 'filler' | 'cutoff'> & {
+export type PlaybackDevice = Pick<DeviceSink, 'ready' | 'pid' | 'filler'> & {
+  cutoff(id: string): Promise<boolean | void>
   submit(chunk: AudioChunk, sentence: Sentence, signal: AbortSignal, onFirstWrite?: () => void): Promise<boolean | void>
   end(id: string): Promise<boolean | void>
 }
 
+// Attach the failure handler at dispatch, even when a provider tail delays the waiter.
+export async function stopDevice(device: PlaybackDevice, id: string): Promise<boolean> {
+  try {
+    if (await device.cutoff(id) !== false) return true
+    console.error('device.cutoff', id, 'not acknowledged')
+  } catch (error) {
+    console.error('device.cutoff', id, String(error))
+  }
+  return false
+}
+
 /** One device stream per turn. Captions, reply credits and preview ACKs belong to the caller. */
 export class PlaybackSession {
-  private stopping: Promise<void> | null = null
+  private stopping: Promise<boolean> | null = null
   private cutoffAt = Infinity
   private readonly starts = new Map<number, number>()
   firstPcm: number | null = null
@@ -21,18 +34,30 @@ export class PlaybackSession {
   constructor(
     private readonly id: string,
     private readonly device: PlaybackDevice,
+    private readonly previousStop: Promise<boolean> | null = null,
     private readonly onStopped?: () => void,
     private readonly traces?: TraceRecorder,
   ) {}
 
+  get cutoffResult(): Promise<boolean> | null { return this.stopping ?? this.previousStop }
   get stopped(): boolean { return this.stopping !== null }
 
-  cutoff(): Promise<void> {
-    if (!this.stopping) {
-      this.cutoffAt = performance.now()
-      this.traces?.note(this.id, 'cutoff')
-    }
-    return this.stopping ??= this.device.cutoff(this.id).then(this.onStopped)
+  cutoff(): Promise<boolean> {
+    // A later cancellation can still abort settlement, but the device has already released this ID.
+    if (this.ended) return Promise.resolve(true)
+    if (this.stopping) return this.stopping
+    this.cutoffAt = performance.now()
+    // A command needs both acknowledgements. Only this ID owns its speech_end.
+    const own = stopDevice(this.device, this.id)
+    this.stopping = this.previousStop
+      ? Promise.all([this.previousStop, own]).then(([previous, current]) => previous && current)
+      : own
+    notifyTrace(this.traces, this.id, 'cutoff')
+    const { onStopped } = this
+    if (onStopped) void own.then(ok => {
+      if (ok) notify('playback.speech_end', onStopped)
+    })
+    return this.stopping
   }
 
   played(ts: number, index?: number): void {
@@ -58,41 +83,50 @@ export class PlaybackSession {
   private accepted = (now?: number) => {
     if (this.firstAccepted !== null) return
     this.firstAccepted = now ?? performance.now()
-    this.traces?.note(this.id, 'accepted')
+    notifyTrace(this.traces, this.id, 'accepted')
   }
 
   async pump(
     pipeline: TTSPipeline,
     input: AsyncIterable<Sentence>,
-    pendingCutoff: () => Promise<void> | null,
     onFirstPcm?: (at: number) => void,
   ): Promise<boolean> {
-    for await (const chunk of pipeline.run(input)) {
-      const pending = pendingCutoff()
-      if (pending) await pending
-      pipeline.failure.throwIfAborted()
-      if (pipeline.playbackSignal.aborted || this.stopped) break
-      if (!chunk.samples.length) continue
-      if (this.firstPcm === null) {
-        this.firstPcm = performance.now()
-        this.traces?.note(this.id, 'submit', { segmentIndex: chunk.sentence.index })
-        onFirstPcm?.(this.firstPcm)
+    let previousStop = this.previousStop
+    try {
+      for await (const chunk of pipeline.run(input)) {
+        if (previousStop) {
+          const stopped = await previousStop
+          previousStop = null
+          if (!stopped) return false
+        }
+        pipeline.failure.throwIfAborted()
+        if (pipeline.playbackSignal.aborted || this.stopped) break
+        if (!chunk.samples.length) continue
+        if (this.firstPcm === null) {
+          this.firstPcm = performance.now()
+          notifyTrace(this.traces, this.id, 'submit', { segmentIndex: chunk.sentence.index })
+          onFirstPcm?.(this.firstPcm)
+        }
+        const accepted = await this.device.submit(chunk, chunk.sentence, pipeline.playbackSignal, this.accepted)
+        pipeline.failure.throwIfAborted()
+        if (pipeline.playbackSignal.aborted || this.stopped) break
+        if (accepted === false || !this.device.ready) return false
+        this.accepted()
       }
-      const accepted = await this.device.submit(chunk, chunk.sentence, pipeline.playbackSignal, this.accepted)
-      pipeline.failure.throwIfAborted()
-      if (pipeline.playbackSignal.aborted || this.stopped) break
-      if (accepted === false || !this.device.ready) return false
-      this.accepted()
+      return true
+    } finally {
+      // Even an empty or failed synthesis must not release the turn ahead of the previous stop.
+      if (previousStop) await previousStop
     }
-    return true
   }
 
   async finish(pipeline: TTSPipeline): Promise<boolean> {
-    this.ended = !this.stopped && this.firstPcm !== null && !pipeline.playbackSignal.aborted &&
-      (await this.device.end(this.id)) !== false
-    if (this.ended) this.traces?.note(this.id, 'ended')
-    else if (!this.stopped && this.firstPcm !== null && !pipeline.playbackSignal.aborted)
-      this.traces?.note(this.id, 'end_failed')
+    if (this.stopped || this.firstPcm === null || pipeline.playbackSignal.aborted) return false
+    const ended = await this.device.end(this.id)
+    // A cutoff can win while end() is waiting for the device.
+    if (this.stopped || pipeline.playbackSignal.aborted) return false
+    this.ended = ended !== false
+    notifyTrace(this.traces, this.id, this.ended ? 'ended' : 'end_failed')
     // Callers must check for a cutoff again in the same tick that publishes the result.
     return this.ended && !this.stopped && !pipeline.playbackSignal.aborted && !pipeline.hasSentenceFailure && this.device.ready
   }

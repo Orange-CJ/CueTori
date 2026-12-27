@@ -131,7 +131,7 @@ export class ReplyOutput {
       notify('turn.audioError', () => recap.alert('audioError', session))
     }
     pipeline.failure.addEventListener('abort', () => failAudio(pipeline.failure.reason), { once: true })
-    const audio = playback.pump(pipeline, sentences, this.host.pendingCutoff, at => {
+    const audio = playback.pump(pipeline, sentences, at => {
       const { firstToken } = watchdog
       if (firstToken !== null) notify('turn.firstTokenToPcm', () => this.deps.metrics.sample('firstTokenToPcm', at - firstToken))
     }).then(submitted => {

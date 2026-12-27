@@ -20,7 +20,7 @@ import { llmApiKey } from './LlmEndpoint'
 import { LiveReply } from './turn/LiveReply'
 import { LocalSpeech } from './turn/LocalSpeech'
 import type { ActiveTurn, CoordinatorDeps, PlaybackHost } from './turn/types'
-import { PlaybackSession } from './PlaybackSession'
+import { PlaybackSession, stopDevice } from './PlaybackSession'
 import type { PrepareWindow, Window, WindowBatch } from './Window'
 import { priority, type Decision, type PendingReply, type Selection } from './ReplyCandidates'
 import { ReplyQueue, type QueueChange } from './ReplyQueue'
@@ -48,7 +48,7 @@ export class TurnCoordinator {
   private httpAuthBlocked = false
   private lastFillerId: string | null = null
   private pausedBeforeModelChange?: boolean
-  private pendingCutoff: Promise<void> | null = null
+  private pendingCutoff: Promise<boolean> | null = null
   private pendingTimer: ReturnType<typeof setTimeout> | null = null
   private idleTimer: ReturnType<typeof setTimeout> | null = null
   private closed = false
@@ -97,13 +97,13 @@ export class TurnCoordinator {
       emit: (event, audience) => this.emit(event, audience),
       emitSpeakDone: result => this.emitSpeakDone(result),
       getMood: priority => this.getMood(priority),
-      pendingCutoff: () => this.pendingCutoff,
     }
     this.local = new LocalSpeech(deps, this.commands, {
       ...playback,
       shuttingDown: () => this.shuttingDown,
       stopFiller: () => {
         if (this.lastFillerId !== null) this.stopFiller(this.lastFillerId, 'operator')
+        return this.pendingCutoff
       },
       publishStatus: () => this.publishOperatorStatus(),
       settled: () => {
@@ -302,7 +302,7 @@ export class TurnCoordinator {
     if (this.lastFillerId !== id) return false
     this.lastFillerId = null
     this.window.detachFiller(id)
-    const cutoff = Promise.resolve(this.deps.device.cutoff(id)).finally(() => {
+    const cutoff = stopDevice(this.deps.device, id).finally(() => {
       if (this.pendingCutoff === cutoff) this.pendingCutoff = null
     })
     this.pendingCutoff = cutoff
@@ -318,8 +318,19 @@ export class TurnCoordinator {
     // A preempted, unwritten paid reply is already stopping. Only an explicit
     // queue clear may cancel its retry while the device cutoff is pending.
     if (clear || !this.active?.abort.signal.aborted || !this.active.retryUnplayedPaid) this.interrupt('operator')
-    if (this.pendingCutoff !== null) await this.pendingCutoff
+    if (this.pendingCutoff) await this.pendingCutoff
     this.scheduleNextPending()
+  }
+
+  // Capture the requested stops now. By the time the run releases its slot
+  // another turn may own the device, and no new cutoff should be issued.
+  private async waitForStop(...runs: (Promise<void> | null)[]): Promise<boolean> {
+    const results = await Promise.allSettled([
+      ...runs, this.active?.playback.cutoffResult, this.local.playback?.cutoffResult, this.pendingCutoff,
+    ])
+    const failure = results.find(result => result.status === 'rejected')
+    if (failure) throw failure.reason
+    return results.every(result => result.status === 'fulfilled' && result.value !== false)
   }
 
   // Pause admission before cutting the current turn. Keep queued items, expiry and revocation live.
@@ -331,11 +342,9 @@ export class TurnCoordinator {
     this.pausedBeforeModelChange = this.queue.paused
     this.queue.setPaused(true)
     this.clearIdleTimer()
-    // A failed run must not release the hold while another cutoff is still pending.
-    const results = await Promise.allSettled([this.activeRun, this.local.activeRun, this.operatorInterrupt(false)])
-    const failure = results.find(result => result.status === 'rejected')
-    if (failure) throw failure.reason
-    // A lost device also resolves pending cutoff promises. Only the original worker can confirm this cut.
+    const stopped = await this.waitForStop(this.activeRun, this.local.activeRun, this.operatorInterrupt(false))
+    if (!stopped) throw Error('Playback cutoff was not acknowledged')
+    // A successful cutoff must still belong to the original worker.
     if (cutting && (!pid || !device.ready || device.pid !== pid)) throw Error('Audio device changed during cutoff')
   }
 
@@ -648,9 +657,9 @@ export class TurnCoordinator {
 
   private run(decision: Decision): Promise<void> {
     const abort = new AbortController()
-    const playback = new PlaybackSession(decision.id, this.deps.device, () => {
+    const playback = new PlaybackSession(decision.id, this.deps.device, this.pendingCutoff, () => {
       // Cutoff suppresses the device's speech_end. Keep captions alive until speak_done.
-      if (!abort.signal.aborted) this.emit({ type: 'speech_end', id: decision.id, ts: Date.now() })
+      if (!abort.signal.aborted) return this.emit({ type: 'speech_end', id: decision.id, ts: Date.now() })
     }, this.deps.metrics.traces)
     const turn: ActiveTurn = {
       decision, abort, playback,
@@ -709,14 +718,13 @@ export class TurnCoordinator {
         return reply(false, '该演示已结束', null)
       const target = this.local.activeRun
       this.interrupt('operator')
-      await target
-      return reply(true, '已打断演示', request.id)
+      const stopped = await this.waitForStop(target)
+      return reply(stopped, stopped ? '已打断演示' : '设备未确认停止', request.id)
     }
     if (request.type === 'interrupt') {
       const target = this.local.activeRun ?? this.activeRun
-      await this.operatorInterrupt(true)
-      await target
-      return reply(true, '已打断')
+      const stopped = await this.waitForStop(target, this.operatorInterrupt(true))
+      return reply(stopped, stopped ? '已打断' : '设备未确认停止')
     }
     if (this.shuttingDown) return reply(false, '内核正在关闭')
     if (this.pausedBeforeModelChange !== undefined) return reply(false, '换模期间已暂停播报')

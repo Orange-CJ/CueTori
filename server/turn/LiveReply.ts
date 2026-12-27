@@ -141,7 +141,7 @@ export class LiveReply {
         const audioOk = await audio.finish()
         const { text } = output
         if (text.clamped) notifyTrace(this.deps.metrics.traces, decision.id, 'clamped')
-        if (playback.stopped) await playback.cutoff()
+        if (playback.stopped) await playback.cutoffResult
         const said = playback.confirmedText(audio.pipeline)
         settlement = decideReply(turn, text, {
           finishAccepted: request.finishAccepted, audioOk,
@@ -159,13 +159,12 @@ export class LiveReply {
         if (!settlement) {
           request?.watchdog.stop()
           output?.cancelModel()
-          // Let startRun register this turn before settling the next. A preemption may start a cutoff meanwhile.
-          await Promise.resolve()
+          // Yield to startRun and wait for any prior filler stop even if the pump never started.
+          await playback.cutoffResult
           if (playback.stopped || playback.firstPcm !== null || this.host.hasFiller(decision.id)) {
-            await playback.cutoff().catch(error => console.error('turn.cutoff', decision.id, String(error)))
+            await playback.cutoff()
           }
         }
-        // Telemetry errors cannot undo an acknowledged delivery.
         this.host.emitSpeakDone({
           id: decision.id,
           ok: settlement?.ok ?? false,

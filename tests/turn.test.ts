@@ -85,6 +85,116 @@ for (const split of [false, true]) for (const limited of [false, true]) {
   })
 }
 
+for (const fault of ['none', 'observe', 'publish', 'trace', 'reject', 'missing'] as const) {
+  test('a delayed SSE tail cannot change the stop result: ' + fault, async t => {
+    const ack = deferred()
+    const tail = deferred()
+    const stopping = deferred()
+    const errors = t.mock.method(console, 'error', () => {})
+    t.after(() => { ack.resolve(); tail.resolve() })
+    let stops = 0
+    let requests = 0
+    const turn = await setupTurn(t, async (req, res) => {
+      req.resume()
+      if (++requests > 1) {
+        writeDelta(res, firstSentence)
+        return finishStream(res)
+      }
+      res.write('data: {"choices":[{"delta":{"content":"已经说完。"},"finish_reason":"stop"}]}\n\n')
+      await tail.promise
+      res.end('data: [DONE]\n\n')
+    }, {
+      device: {
+        ready: true, pid: 1, filler: () => false, async end() {},
+        async submit() { return requests > 1 },
+        async cutoff() {
+          stops++
+          stopping.resolve()
+          await ack.promise
+          if (fault === 'reject') throw Error('device refused stop')
+          return fault !== 'missing'
+        },
+      },
+      observe(source, event) {
+        if (fault !== 'observe' || source !== 'hub') return
+        if (event.type === 'speech_end') throw Error('stop observer')
+        if (event.type === 'speak_done') return Promise.reject(Error('async completion observer'))
+      },
+    })
+    if (fault === 'trace') {
+      const note = turn.metrics.traces.note.bind(turn.metrics.traces)
+      turn.metrics.traces.note = (key, code, fields) => {
+        if (code === 'audio_error') throw Error('audio diagnostic')
+        return note(key, code, fields)
+      }
+    }
+    if (fault === 'publish') {
+      const hub = turn.coordinator['hub']
+      const publish = hub.publish.bind(hub)
+      hub.publish = (event, audience) => {
+        publish(event, audience)
+        if (requests === 1 && ['speech_end', 'metrics', 'speak_done'].includes(event.type))
+          return Promise.reject(Error('publish ' + event.type))
+      }
+    }
+    const done = turn.start(makeEvent({ tags: ['sc'] }))
+    await Promise.race([stopping.promise, done])
+    assert.equal(stops, 1)
+    assert.equal(turn.events.some(e => e.type === 'speak_done' || e.type === 'speech_end'), false)
+    ack.resolve()
+    // Leave a full event-loop turn before the provider lets LiveReply await the stop.
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(turn.events.filter(e => e.type === 'speech_end').length, fault === 'reject' || fault === 'missing' ? 0 : 1)
+    assert.equal(turn.events.some(e => e.type === 'speak_done'), false)
+    tail.resolve()
+    assert.equal((await done).ok, false)
+    await turn.coordinator.waitForActiveTurn()
+    assert.deepEqual(turn.metrics.timings().turns.map(row => row.outcome), ['incomplete'])
+    assert.deepEqual(turn.coordinator.operatorStatus.recentPaid.map(p => p.outcome), ['failed'])
+    assert.deepEqual(turn.context.getMemorySnapshot().pairs.map(p => [p.ending, p.delivery]), [['truncated', 'caption_only']])
+    assert.deepEqual(turn.deviceCalls, ['speak_done'])
+    assert.equal(stops, 1)
+    assert.equal(requests, 1)
+    const log = errors.mock.calls.map(call => call.arguments.join(' ')).join('\n')
+    if (fault === 'observe') {
+      assert.match(log, /stop observer/)
+      assert.match(log, /async completion observer/)
+    }
+    if (fault === 'publish') {
+      for (const type of ['speech_end', 'metrics', 'speak_done']) assert.match(log, new RegExp('publish ' + type))
+      assert.equal(turn.metrics.counters.get('turn.error') ?? 0, 0)
+    }
+    if (fault === 'trace') assert.match(log, /audio diagnostic/)
+    if (fault === 'reject') assert.match(log, /device refused stop/)
+    if (fault === 'missing') assert.match(log, /cutoff/)
+    assert.ok((await turn.start(makeEvent({ uid: '2002' }))).ok)
+  })
+}
+
+test('an end reply after cutoff cannot confirm the tail sentence', async t => {
+  const ending = deferred()
+  const release = deferred()
+  let cuts = 0
+  const turn = await setupTurn(t, (req, res) => {
+    req.resume()
+    writeDelta(res, firstSentence)
+    finishStream(res)
+  }, {
+    device: {
+      ready: true, pid: 1, filler: () => false, async submit() {},
+      async end() { ending.resolve(); await release.promise; return true },
+      async cutoff() { cuts++ },
+    },
+  })
+  const done = turn.start()
+  await Promise.race([ending.promise, done])
+  turn.coordinator.interrupt('operator')
+  release.resolve()
+  assert.equal((await done).cancelled, true)
+  assert.equal(cuts, 1)
+  assert.deepEqual(turn.context.getMemorySnapshot().pairs.map(p => [p.said, p.delivery]), [['', 'unconfirmed']])
+})
+
 for (const split of [false, true]) for (const future of [false, true]) {
   test('drain failure settles the SC once, split=' + split + ', future=' + future, async t => {
     const second = deferred()

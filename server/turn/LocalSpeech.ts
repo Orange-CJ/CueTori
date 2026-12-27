@@ -16,7 +16,7 @@ interface LocalPlayback {
 
 interface LocalHost extends PlaybackHost {
   shuttingDown(): boolean
-  stopFiller(): void
+  stopFiller(): Promise<boolean> | null
   publishStatus(): void
   settled(): void
 }
@@ -31,6 +31,7 @@ export class LocalSpeech {
     private readonly host: LocalHost,
   ) {}
 
+  get playback() { return this.current?.playback }
   get busy(): boolean { return this.current !== null }
   get id(): string | null { return this.current?.id ?? null }
   get demoId(): string | null { return this.current?.demoText == null ? null : this.current.id }
@@ -96,13 +97,13 @@ export class LocalSpeech {
 
   async play(id: string, text: string, voice: string, emotion: EmotionTag, demo = false): Promise<boolean> {
     if (this.host.shuttingDown()) return false
-    this.host.stopFiller()
+    const previousStop = this.host.stopFiller()
     let settleLocalRun!: () => void
     const turn: LocalPlayback = {
       id,
       run: new Promise<void>(resolve => { settleLocalRun = resolve }),
       abort: new AbortController(),
-      playback: new PlaybackSession(id, this.deps.device),
+      playback: new PlaybackSession(id, this.deps.device, previousStop),
       demoText: demo ? text : null,
       captionSent: false,
       emotion,
@@ -115,20 +116,20 @@ export class LocalSpeech {
     this.current = turn
     try {
       pipeline = this.prepare(turn, text, voice)
-      const cutoff = this.host.pendingCutoff()
-      if (cutoff !== null) await cutoff
-      const submitted = await turn.playback.pump(pipeline, input(), this.host.pendingCutoff)
-      if (!submitted) void turn.playback.cutoff()
+      const submitted = await turn.playback.pump(pipeline, input())
+      if (!submitted && turn.playback.firstPcm !== null) void turn.playback.cutoff()
       const ended = await turn.playback.finish(pipeline)
-      if (turn.playback.stopped) await turn.playback.cutoff()
-      succeeded = ended && !turn.playback.stopped
+      succeeded = ended && !turn.abort.signal.aborted && !turn.playback.stopped
       return succeeded
     } catch (error) {
       // Setup alone owns no device audio. Don't replace a pending filler cutoff.
-      if (pipeline || turn.playback.stopped) await turn.playback.cutoff()
+      if (pipeline) void turn.playback.cutoff()
+      else if (previousStop) await previousStop
       throw error
     } finally {
       try {
+        // A stop may have arrived while setup was waiting for the filler.
+        if (turn.playback.stopped) await turn.playback.cutoffResult
         this.host.emitSpeakDone({
           id,
           ok: succeeded,

@@ -44,7 +44,7 @@ test('tracing includes same-emotion playout and only acknowledges a real cutoff 
       playback.played(frame.ts, frame.index)
     }
   }, undefined, null, { onSameEmotionStart: (_id, index, ts) => playback.played(ts, index) })
-  const playback = new PlaybackSession(id, sink, undefined, metrics.traces)
+  const playback = new PlaybackSession(id, sink, null, undefined, metrics.traces)
   const worker = Object.create(WorkerProcess.prototype)
   worker.send = async () => {}
   sink['worker'] = worker
@@ -63,6 +63,91 @@ test('tracing includes same-emotion playout and only acknowledges a real cutoff 
   await sink['receive'](worker, { type: 'cutoff_done', id })
   await done
   assert.equal(steps.at(-1)?.code, 'cutoff_done')
+})
+
+for (const reset of [false, true]) test('stop observers cannot change device acknowledgement, reset=' + reset, async t => {
+  const errors = t.mock.method(console, 'error', () => {})
+  const sink = new DeviceSink(makeDummyConfig(), new Metrics(), () => {}, frame => {
+    if (frame.type === 'cutoff_done') throw Error('observer refused cutoff')
+  })
+  const worker = Object.create(WorkerProcess.prototype)
+  worker.send = async () => {}
+  sink['worker'] = worker
+  await sink['receive'](worker, { type: 'ready' })
+  let notifications = 0
+  const session = new PlaybackSession('id', sink, null, () => { notifications++ })
+  const pending = session.cutoff()
+  assert.equal(session.cutoff(), pending)
+  if (reset) sink['resetState']()
+  else await sink['receive'](worker, { type: 'cutoff_done', id: 'id' })
+  await pending
+  assert.equal(notifications, reset ? 0 : 1)
+  assert.match(errors.mock.calls.flatMap(call => call.arguments).join(' '), reset ? /cutoff/ : /observer refused cutoff/)
+})
+
+test('stage failures leave valid device frames and playout progress intact', async t => {
+  const errors = t.mock.method(console, 'error', () => {})
+  const frames: string[] = []
+  const sink = new DeviceSink(makeDummyConfig(), new Metrics(), event => {
+    frames.push(event.type)
+    if (event.type === 'envelope') return Promise.reject(Error('async envelope failure'))
+    if (event.type !== 'speech_end') throw Error('stage failure')
+  })
+  const worker = Object.create(WorkerProcess.prototype)
+  worker.send = async () => {}
+  sink['worker'] = worker
+  await sink['receive'](worker, { type: 'ready', fillers: true })
+  assert.ok(sink.filler('test'))
+  await sink['receive'](worker, { type: 'envelope', id: 'test', frames: [0.1], ts: 1, latencyMs: 0 })
+  await sink['receive'](worker, { type: 'played', id: 'test', index: 0, ts: 1, latencyMs: 0 })
+  const ended = sink.end('test')
+  await sink['receive'](worker, { type: 'ended', id: 'test', ts: 2 })
+  assert.ok(await ended)
+  assert.deepEqual(frames, ['FILLER_TRIGGER', 'envelope', 'playback_start', 'speech_end'])
+  assert.deepEqual(errors.mock.calls.map(call => call.arguments[0]),
+    ['device.FILLER_TRIGGER', 'device.envelope', 'device.playback_start'])
+})
+
+test('a failed end notification does not poison device IO or suppress the acknowledgement', async t => {
+  const errors = t.mock.method(console, 'error', () => {})
+  const emit = t.mock.fn(() => { throw Error('speech_end failed') })
+  const sink = new DeviceSink(makeDummyConfig(), new Metrics(), emit,
+    event => { if (event.type === 'ended') throw Error('ended observer failed') })
+  const worker = Object.create(WorkerProcess.prototype)
+  worker.send = async () => {}
+  sink['worker'] = worker
+  await sink['receive'](worker, { type: 'ready' })
+  const pending = sink.end('id')
+  await sink['receive'](worker, { type: 'ended', id: 'id', ts: 0 })
+  assert.ok(await pending)
+  await sink['receive'](worker, { type: 'ended', id: 'id', ts: 1 })
+  assert.equal(emit.mock.callCount(), 1)
+  const log = errors.mock.calls.flatMap(call => call.arguments).join(' ')
+  assert.match(log, /speech_end failed/)
+  assert.match(log, /ended observer failed/)
+  await assert.rejects(sink['receive'](worker, { type: 'ended', id: 'bad', ts: NaN }), /invalid device end frame/)
+})
+
+test('a replacement worker cannot acknowledge an old end or filler cutoff', async () => {
+  const sink = new DeviceSink(makeDummyConfig(), new Metrics(), () => {})
+  const worker = Object.create(WorkerProcess.prototype)
+  worker.send = async () => {}
+  sink['worker'] = worker
+  await sink['receive'](worker, { type: 'ready', fillers: true })
+  await sink['receive'](worker, { type: 'capacity', samples: 1 })
+  assert.ok(sink.filler('filler'))
+  await sink.submit({ samples: Float32Array.of(0.1), sampleRate: 48000 },
+    { id: 'reply', index: 0, text: '测试', emotion: 'neutral' }, AbortSignal.timeout(1000))
+  const ending = sink.end('reply')
+  sink['resetState']()
+  assert.equal(await ending, false)
+  const next = Object.create(WorkerProcess.prototype)
+  next.send = async ({ id }: { id: string }) => sink['receive'](next, { type: 'cutoff_done', id })
+  sink['worker'] = next
+  await sink['receive'](next, { type: 'ready' })
+  assert.equal(await sink.cutoff('reply'), false)
+  assert.equal(await sink.cutoff('filler'), false)
+  assert.equal(await sink.cutoff('new'), true)
 })
 
 test('concurrent cutoffs share one acknowledgement and revoke pending submits', async () => {

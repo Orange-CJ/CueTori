@@ -3,7 +3,7 @@ import { audioFormat, initial } from '../contracts/index'
 import type { AudioChunk, EmotionTag, Sentence } from '../contracts/index'
 import type { Config } from './config'
 import type { Metrics } from './Metrics'
-import type { Submit } from './types'
+import { notify, notifyTrace, type Submit } from './types'
 import { WorkerProcess } from './WorkerProcess'
 
 const nativeLittleEndian = endianness() === 'LE'
@@ -15,7 +15,7 @@ export class DeviceSink {
   private credit = 0
   private capacity = 0
   private waiters: (() => void)[] = []
-  private cutoffs = new Map<string, { promise: Promise<void>; resolve: () => void }>()
+  private cutoffs = new Map<string, { promise: Promise<boolean>; resolve: (ok: boolean) => void }>()
   private ends = new Map<string, { resolve: (ok: boolean) => void; progressAt: number }>()
   private turnWorkers = new Map<string, WorkerProcess>()
   private submitted = new Map<string, number>()
@@ -46,11 +46,13 @@ export class DeviceSink {
     // The worker grants its full capacity at startup and returns credits as samples leave the queue.
     return this.ready && this.capacity ? Math.round(1000 * (this.capacity - this.credit) / audioFormat.sampleRate) : null
   }
+  private readonly emit: Submit
+  private readonly observe: (event: Record<string, unknown>) => void
   constructor(
     private readonly config: Config,
     private readonly metrics: Metrics,
-    private readonly emit: Submit,
-    private readonly observe: (event: Record<string, unknown>) => void = () => {},
+    emit: Submit,
+    observe: (event: Record<string, unknown>) => void = () => {},
     private readonly renderTap: string | null = null,
     timeouts: {
       stallMs?: number
@@ -61,6 +63,9 @@ export class DeviceSink {
       onSameEmotionStart?: (id: string, index: number, ts: number) => void
     } = {}
   ) {
+    // A failed stage publication must not be mistaken for a worker protocol error.
+    this.emit = event => notify('device.' + event.type, () => emit(event))
+    this.observe = event => notify('device.observe', () => observe(event))
     this.stallMs = timeouts.stallMs ?? 8000
     this.readyMs = timeouts.readyMs ?? 30_000
     this.cutoffMs = timeouts.cutoffMs ?? 2500
@@ -114,7 +119,7 @@ export class DeviceSink {
       this.lastCreditAt = performance.now()
       this.fillerReady = e.fillers === true
       this.metrics.faults.delete('device_down')
-      this.onWorkerReady?.(this.pid, this.launchCount)
+      notify('device.ready', () => this.onWorkerReady?.(this.pid, this.launchCount))
     } else if (e.type === 'capacity') {
       if (typeof e.samples !== 'number' || !Number.isSafeInteger(e.samples) || e.samples < 0 || e.samples > 11520)
         throw new Error('invalid device credit')
@@ -190,12 +195,14 @@ export class DeviceSink {
       }
     } else if (e.type === 'cutoff_done') {
       this.queueProgress()
-      const id = String(e.id)
+      if (typeof e.id !== 'string') throw new Error('invalid device cutoff frame')
+      const id = e.id
       const cutoff = this.cutoffs.get(id)
       if (cutoff !== undefined) {
-        this.metrics.traces.note(id, 'cutoff_done')
         this.cutoffs.delete(id)
-        cutoff.resolve()
+        this.turnWorkers.delete(id)
+        cutoff.resolve(true)
+        notifyTrace(this.metrics.traces, id, 'cutoff_done')
       }
       const end = this.ends.get(id)
       if (end !== undefined) {
@@ -205,14 +212,15 @@ export class DeviceSink {
     } else if (e.type === 'ended') {
       if (typeof e.id !== 'string' || typeof e.ts !== 'number' || !Number.isFinite(e.ts))
         throw new Error('invalid device end frame')
-      this.submitted.delete(e.id)
-      this.clearTurnTracking(e.id)
-      const end = this.ends.get(e.id)
-      if (end !== undefined) {
-        this.ends.delete(e.id)
-        end.resolve(true)
-      }
-      if (!this.revoked.has(e.id)) this.emit({ type: 'speech_end', id: e.id, ts: e.ts })
+      const { id, ts } = e
+      const end = this.ends.get(id)
+      if (!end) return // A duplicate or late receipt no longer owns a playback.
+      this.submitted.delete(id)
+      this.clearTurnTracking(id)
+      this.ends.delete(id)
+      this.turnWorkers.delete(id)
+      end.resolve(true)
+      if (!this.revoked.has(id)) this.emit({ type: 'speech_end', id, ts })
     } else if (e.type === 'underrun' && e.active === true) this.metrics.count('audio.underrun')
     else if (e.type === 'error') {
       console.error(JSON.stringify(e))
@@ -238,7 +246,7 @@ export class DeviceSink {
     this.credit = 0
     this.capacity = 0
     this.waiters.splice(0).forEach(r => r())
-    this.cutoffs.forEach(cutoff => cutoff.resolve())
+    this.cutoffs.forEach(cutoff => cutoff.resolve(false))
     this.cutoffs.clear()
     this.ends.forEach(end => end.resolve(false))
     this.ends.clear()
@@ -293,9 +301,18 @@ export class DeviceSink {
       this.scheduleRestart()
     })
   }
+  // A replacement worker cannot play or acknowledge a previous worker's stream.
+  private claimTurn(id: string, worker: WorkerProcess): boolean {
+    const owner = this.turnWorkers.get(id)
+    if (owner) return owner === worker
+    this.turnWorkers.set(id, worker)
+    if (this.turnWorkers.size > 128) this.turnWorkers.delete(this.turnWorkers.keys().next().value!)
+    return true
+  }
   filler(id: string): boolean {
     if (!this.ready || !this.fillerReady || this.worker === null) return false
     const worker = this.worker
+    if (!this.claimTurn(id, worker)) return false
     void worker.send({ type: 'filler', id }).catch(error => this.stall(worker, String(error)))
     this.emit({ type: 'FILLER_TRIGGER', id, clip: 'preloaded' })
     return true
@@ -303,13 +320,8 @@ export class DeviceSink {
   async submit(chunk: AudioChunk, sentence: Sentence, signal: AbortSignal, onFirstWrite?: () => void): Promise<boolean> {
     if (!this.ready || signal.aborted || this.worker === null || this.revoked.has(sentence.id)) return false
     if (chunk.samples.length === 0) return true
-    const existingOwner = this.turnWorkers.get(sentence.id)
-    if (existingOwner !== undefined && existingOwner !== this.worker) return false
     const worker = this.worker
-    if (existingOwner === undefined) {
-      this.turnWorkers.set(sentence.id, worker)
-      if (this.turnWorkers.size > 128) this.turnWorkers.delete(this.turnWorkers.keys().next().value!)
-    }
+    if (!this.claimTurn(sentence.id, worker)) return false
     const wake = () => this.waiters.splice(0).forEach(r => r())
     signal.addEventListener('abort', wake, { once: true })
     let offset = 0
@@ -373,7 +385,7 @@ export class DeviceSink {
       signal.removeEventListener('abort', wake)
     }
   }
-  async cutoff(id: string): Promise<void> {
+  async cutoff(id: string): Promise<boolean> {
     const previous = this.cutoffs.get(id)
     if (previous) return previous.promise
     this.revoked.add(id)
@@ -381,10 +393,11 @@ export class DeviceSink {
     this.submitted.delete(id)
     this.clearTurnTracking(id)
     if (this.revoked.size > 128) this.revoked.delete(this.revoked.values().next().value!)
-    if (!this.ready || this.worker === null) return
+    const owner = this.turnWorkers.get(id)
+    if (!this.ready || this.worker === null || (owner && owner !== this.worker)) return false
     const worker = this.worker
-    let resolve!: () => void
-    const promise = new Promise<void>(done => { resolve = done })
+    let resolve!: (ok: boolean) => void
+    const promise = new Promise<boolean>(done => { resolve = done })
     const cutoff = { promise, resolve }
     this.cutoffs.set(id, cutoff)
     const timer = setTimeout(() => {
@@ -393,16 +406,16 @@ export class DeviceSink {
     timer.unref()
     try {
       await worker.send({ type: 'cutoff', id })
-      await cutoff.promise
+      return await cutoff.promise
     } catch (error) {
       this.stall(worker, String(error))
+      return false
     } finally {
       clearTimeout(timer)
     }
   }
   async end(id: string): Promise<boolean> {
     const owner = this.turnWorkers.get(id)
-    this.turnWorkers.delete(id)
     if (!this.ready || this.worker === null || this.revoked.has(id)) return false
     if (owner !== undefined && owner !== this.worker) return false
     const worker = this.worker
