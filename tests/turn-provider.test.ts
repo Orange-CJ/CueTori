@@ -639,6 +639,7 @@ test('auto reply rechecks viewer cooldown after SSE tail at ' + delay + ' ms: ' 
   }
   assert.equal(prompts.length, 1)
   assert.equal(turn.metrics.counters.get('drop.recent_viewer'), 1)
+  assert.equal(turn.metrics.counters.get('queue.discarded_inputs'), 1)
   tick(initial.viewerCooldownMs - remaining)
   assert.ok((await turn.start(makeEvent({ id: 'third', text: '冷却结束了' }))).ok)
   assert.equal(prompts.length, 2)

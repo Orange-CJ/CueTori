@@ -8,7 +8,7 @@ import {
   type ChatReply, type Decision, type PaidReply, type PendingReply, type Selection,
 } from './ReplyCandidates'
 
-type DiscardReason = 'pending_replaced' | 'pending_lower_priority' | 'pending_expired' | 'operator' | 'llm_auth' | 'recent_viewer'
+type DiscardReason = 'pending_replaced' | 'pending_lower_priority' | 'pending_expired' | 'operator' | 'llm_auth' | 'recent_viewer' | 'shutdown'
 type WindowMode = 'start' | 'wait' | 'shutdown' | 'llm_auth'
 
 const lastArrival = (item: PendingReply) => isChat(item) ? item.received : item.lastArrived
@@ -103,21 +103,21 @@ export class ReplyQueue {
   }
 
   private countDiscard(reason: DiscardReason, questions: number): void {
-    this.metrics.count('drop.' + reason)
+    if (reason !== 'shutdown') this.metrics.count('drop.' + reason)
     this.metrics.count('queue.discarded_inputs', questions)
   }
 
   private recordDiscard(item: PendingReply, reason: DiscardReason): void {
+    const outcome = reason === 'operator' || reason === 'shutdown' ? 'cancelled' : reason
     if (isChat(item)) {
       this.countDiscard(reason, item.candidates.groups().length)
-      for (const event of item.candidates.events)
-        this.metrics.traces.finish(event, reason === 'operator' ? 'cancelled' : reason)
+      for (const event of item.candidates.events) this.metrics.traces.finish(event, outcome)
       return
     }
     this.countDiscard(reason, 1 + item.peers.length)
-    this.metrics.traces.note(item.selected, reason)
-    this.settle(item.selected, reason === 'pending_expired' ? 'expired' : reason === 'operator' ? 'cancelled'
-      : reason === 'llm_auth' ? 'failed' : 'overflow')
+    if (reason !== 'shutdown') this.metrics.traces.note(item.selected, reason)
+    this.settle(item.selected, outcome === 'pending_expired' ? 'expired' : outcome === 'cancelled' ? outcome
+      : outcome === 'llm_auth' ? 'failed' : 'overflow')
   }
 
   clear(reason: 'operator' | 'llm_auth'): void {
@@ -165,9 +165,13 @@ export class ReplyQueue {
   private prune(item: PendingReply, now: number, revoked: (id: string) => boolean): boolean {
     if (!isChat(item)) {
       this.refreshPeers(item, revoked)
-      if (revoked(item.selected.id)) this.settle(item.selected, 'revoked')
-      else if (expires(item) <= now) this.recordDiscard(item, 'pending_expired')
-      else return true
+      const withdrawn = revoked(item.selected.id)
+      if (!withdrawn && expires(item) > now) return true
+      // A rejected primary cannot own a peer trace. Only the withdrawn inputs are revoked.
+      for (const group of item.peers) for (const event of group)
+        this.metrics.traces.finish(event, withdrawn ? 'cancelled' : 'pending_expired')
+      if (withdrawn) this.settle(item.selected, 'revoked')
+      else this.recordDiscard(item, 'pending_expired')
       return false
     }
     const { candidates } = item
@@ -395,9 +399,9 @@ export class ReplyQueue {
   private admitWindow(batch: PendingReply[], selection: Selection): PendingReply[] {
     const live: PendingReply[] = []
     for (const item of batch) {
+      if (!this.prune(item, selection.now, this.revoked)) continue
       if (!isChat(item)) this.finishPeers(item.peers, item.selected)
-      if (this.prune(item, selection.now, this.revoked))
-        live.push(isChat(item) ? this.pick(item, selection.rank)! : item)
+      live.push(isChat(item) ? this.pick(item, selection.rank)! : item)
     }
     return live
   }
@@ -407,22 +411,13 @@ export class ReplyQueue {
   receive(batch: PendingReply[], mode: WindowMode, selection: Selection) {
     const live = this.admitWindow(batch, selection)
     if (mode === 'llm_auth' || mode === 'shutdown') {
-      if (mode === 'llm_auth' && live.length) this.metrics.count('drop.llm_auth')
-      for (const item of live) {
-        if (mode === 'llm_auth') this.metrics.traces.note(item.selected, 'llm_auth')
-        if (isChat(item)) this.finishPeers(item.candidates.groups(), item.selected)
-        this.settle(item.selected, mode === 'llm_auth' ? 'failed' : 'cancelled')
-      }
+      for (const item of live) this.recordDiscard(item, mode)
       return { ready: null, admitted: false }
     }
 
     const direct = mode === 'start' ? live.shift() : undefined
     const ready = direct ? this.automatic(direct, selection) : null
-    if (direct && !ready) {
-      this.metrics.count('drop.recent_viewer')
-      if (isChat(direct)) this.finishPeers(direct.candidates.groups(), direct.selected)
-      this.metrics.traces.finish(direct.selected, 'recent_viewer')
-    }
+    if (direct && !ready) this.recordDiscard(direct, 'recent_viewer')
     if (ready && ready.selected !== direct?.selected) this.metrics.traces.note(ready.selected, 'selected')
     let admitted = false
     for (const item of live) if (this.enqueue(item, selection)) admitted = true

@@ -449,6 +449,19 @@ test('memory writes only acknowledge included committed turns, once, after a fai
   }
 })
 
+test('paid admission prunes revoked peers before assigning the remaining traces', async t => {
+  const { window, metrics, context, coordinator } = await setupTurn(t, () => assert.fail('paused'))
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  window.accept(makeEvent({ id: 'sc', uid: 's', tags: ['sc'] }))
+  window.accept(makeEvent({ id: 'gone', uid: 'a', text: 'A' }))
+  window.accept(makeEvent({ id: 'kept', uid: 'b', text: 'B' }))
+  context.revoke(new Set(['gone']))
+  window.flush()
+  const revoked = metrics.traces.list('recent').find(row => row.outcome === 'revoked')!
+  assert.deepEqual(read(metrics, revoked.traceId).steps.map(s => s.code), ['received', 'revoked'])
+  assert.equal(metrics.traces.list('recent').filter(row => row.outcome === 'peer').length, 1)
+})
+
 test('llm auth drop records auth failure on selected and paid peers without tainting chat peers', async t => {
   const { coordinator, window, metrics, start } = await setupTurn(t, (req, res) => {
     req.resume()
@@ -476,4 +489,11 @@ test('llm auth drop records auth failure on selected and paid peers without tain
   const peerTrace = read(metrics, peerSummary.traceId)
   assert.equal(peerTrace.issue, false)
   assert.deepEqual(peerTrace.steps.map(s => s.code), ['received', 'peer'])
+
+  // A chat-only window has no paid owner. The whole group was rejected by the same gate.
+  const before = metrics.counters.get('queue.discarded_inputs') ?? 0
+  for (const uid of ['x', 'y', 'z']) window.accept(makeEvent({ uid, text: uid === 'x' ? 'A' : 'B' }))
+  window.flush()
+  assert.equal(metrics.traces.list('recent').filter(row => row.outcome === 'llm_auth').length, 3)
+  assert.equal(metrics.counters.get('queue.discarded_inputs'), before + 2)
 })
