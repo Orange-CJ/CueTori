@@ -49,7 +49,7 @@ export class ReplyModel {
       modelAbort,
       metrics: this.deps.metrics,
       backpressureMs: now => sentences.backpressureMs(now),
-      onSlow: decision.proactive ? undefined : () => window.tryFiller(decision.id),
+      onSlow: decision.kind === 'idle' ? undefined : () => window.tryFiller(decision.id),
       onTimeout: (reason, elapsedMs) => {
         this.llmFailure = 'timeout'
         recap.alert('timeout', session)
@@ -87,14 +87,14 @@ export class ReplyModel {
   async stream(request: ReplyRequest, tail: (reason: string) => void): Promise<void> {
     const { turn, context, output, watchdog } = request
     const { decision } = turn
-    const { session, settings: snapshot, inDiscussion } = context
+    const { session, settings: snapshot } = context
     const { traces, recap } = this.deps.metrics
     const { modelAbort, text } = output
     try {
       const key = this.host.requestKey()
       const { replyProvider } = this.deps
       if (!key && !replyProvider) return traces.note(decision.id, 'no_key')
-      const plugins = decision.proactive ? null : this.deps.plugins
+      const plugins = decision.kind === 'idle' ? null : this.deps.plugins
       if (plugins) traces.note(decision.id, 'references')
       const references = plugins ? await plugins.references(decision.selected, modelAbort.signal) : undefined
       if (modelAbort.signal.aborted) return
@@ -102,10 +102,10 @@ export class ReplyModel {
       const tools = !replyProvider && plugins && llmToolsEnabled(this.llmEndpoint, snapshot.thinking) ? plugins.modelTools() : []
       const prompt = this.deps.context.assemble(
         decision.selected,
-        inDiscussion ? this.host.refreshPeers(decision) : [],
+        this.host.refreshPeers(decision),
         snapshot,
         {
-          proactiveTopic: decision.proactive ? decision.idleTopic ?? decision.selected.text : undefined,
+          proactiveTopic: decision.kind === 'idle' ? decision.selected.text : undefined,
           references, hasTools: tools.length > 0,
           trackSources: sources => { turn.promptSources = sources },
         }
@@ -113,7 +113,7 @@ export class ReplyModel {
       const trace = this.traceFor(request, tools.length > 0)
       const worker = key ? new LLMStreamWorker(key, snapshot, modelAbort.signal, this.llmEndpoint, trace, tools) : null
       this.requestPhase = 'requesting'
-      const selectedText = replyProvider && !decision.proactive && ['chat', 'sc'].includes(viewerKind(decision.selected))
+      const selectedText = replyProvider && decision.kind !== 'idle' && ['chat', 'sc'].includes(viewerKind(decision.selected))
         ? decision.selected.text : undefined
       traces.note(decision.id, replyProvider ? 'astra' : 'http')
       const stream = replyProvider ? replyProvider.stream(prompt, selectedText, modelAbort.signal, trace, {

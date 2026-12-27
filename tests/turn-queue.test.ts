@@ -20,12 +20,15 @@ test('B3 cooldown preserves pending priority and delays run without empty UI eve
   } as any)
   const internal = c as any
   const runs: string[] = []
-  internal.run = async (d: any) => { runs.push(d.id) }
+  internal.run = async (d: any) => { runs.push(d.selected.id) }
   internal.mutedUntil = performance.now() + 80
-  const decision = (id: string, priority: number) => ({ id, priority, selected: makeEvent(), others: [], arrived: performance.now() })
+  const window = new Window(internal.deps.metrics, c.schedule, () => false)
+  c.attach({ publish() {}, updateSettings() {}, updateStageState() {} }, window)
   try {
-    c.schedule(decision('gift', 3))
-    c.schedule(decision('chat', 0))
+    for (const id of ['gift', 'chat'] as const) {
+      window.accept(makeEvent({ id, uid: id, tags: [id] }))
+      window.flush()
+    }
     assert.deepEqual(runs, [])
     await delay(120)
     assert.deepEqual(runs, ['gift'])
@@ -641,13 +644,14 @@ test('TurnCoordinator bounded priority queue preserves SC/guard/gift order and m
   const guard = makeEvent({ id: 'm1', uid: '3', tags: ['guard'], text: '开通舰长' })
   const sc = makeEvent({ id: 's1', uid: '4', tags: ['sc'], text: '醒目留言(¥50)：辛苦了' })
 
-  turn.coordinator.schedule({ id: 't1', arrived: performance.now(), selected: chat, others: [], priority: 0 })
+  turn.window.accept(chat)
+  turn.window.flush()
   await new Promise(resolve => setTimeout(resolve, 20))
 
-  turn.coordinator.schedule({ id: 't2', arrived: performance.now(), selected: gift1, others: [], priority: 3 })
-  turn.coordinator.schedule({ id: 't3', arrived: performance.now(), selected: guard, others: [], priority: 4 })
-  turn.coordinator.schedule({ id: 't4', arrived: performance.now(), selected: sc, others: [], priority: 5 })
-  turn.coordinator.schedule({ id: 't5', arrived: performance.now(), selected: gift2, others: [], priority: 3 })
+  for (const event of [gift1, guard, sc, gift2]) {
+    turn.window.accept(event)
+    turn.window.flush()
+  }
 
   releaseFirst()
   while (seenPrompts.length < 4) {
@@ -696,4 +700,250 @@ test('P1-2: Window preserves identical-text SCs and multiple paid events in the 
     '开通舰长',
     '送出 小心心 ×2',
   ])
+})
+
+test('failed active reply restores the rank of a non-head viewer before dequeue', async t => {
+  const started = deferred(), release = deferred()
+  let first = true
+  const { coordinator, window, context, start } = await setupTurn(t, async (req, res) => {
+    req.resume()
+    if (first) {
+      first = false
+      started.resolve()
+      await release.promise
+      res.writeHead(400).end()
+      return
+    }
+    writeDelta(res, firstSentence); finishStream(res)
+  })
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  window.markReplied(chat('before', 'B', 'before'))
+  now += 30_000
+  const active = start(chat('active', 'A', 'active'))
+  await started.promise
+  for (const uid of 'AB') {
+    window.accept(chat(uid, uid, uid))
+    now += 400
+    window.flush()
+  }
+  const [b, a] = coordinator.operatorStatus.waiting
+  assert.deepEqual([b.nickname, a.nickname], ['B', 'A'])
+  release.resolve()
+  await active
+  for (let i = 0; i < 2 && coordinator.operatorStatus.busy; i++) await coordinator.waitForActiveTurn()
+  assert.deepEqual(context.getMemorySnapshot().pairs.map(p => p.id), [a.id, b.id])
+})
+
+for (const gap of [-1, 0]) test('freshness is reevaluated across the queue at dedup boundary ' + gap, async t => {
+  const { coordinator, window } = await setupTurn(t, () => assert.fail('paused'))
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  window.markReplied(chat('first', 'A', 'first'))
+  now += 60_000
+  window.markReplied(chat('second', 'B', 'second'))
+  now += initial.dedupMs - 61_000
+  window.accept(chat('A', 'A', 'A')); window.flush()
+  const id = coordinator.operatorStatus.waiting[0].id
+  now += 1000 + gap
+  window.accept(chat('B', 'B', 'B')); window.flush()
+  const rows = coordinator.operatorStatus.waiting
+  assert.deepEqual(rows.map(row => row.nickname), gap < 0 ? ['B', 'A'] : ['A'])
+  assert.equal(rows.at(-1)?.id, id)
+})
+
+for (const loss of ['expired', 'sc', 'unpin', 'skip'] as const) test('pinned question keeps its same-text reserve on ' + loss, async t => {
+  const { coordinator, window, metrics } = await setupTurn(t, () => assert.fail('paused'))
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  window.accept(chat('B', 'B', 'Q')); window.flush()
+  const id = coordinator.operatorStatus.waiting[0].id
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pin', id, requestId: 'pin' })
+  now += 500
+  window.accept(chat('C', 'C', 'new'))
+  window.accept(chat('D', 'D', 'Q'))
+  window.flush()
+  assert.deepEqual(coordinator.operatorStatus.waiting.map(row => row.nickname), ['B', 'C'])
+  if (loss === 'expired') {
+    now += replyLimits.chatMs - 500
+    coordinator.providerChanged()
+  } else if (loss === 'sc') {
+    window.accept({ ...chat('S', 'B', 'paid'), tags: ['sc'] }); window.flush()
+  } else await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: loss, id, requestId: loss })
+  const question = coordinator.operatorStatus.waiting.find(row => row.text === 'Q')
+  if (loss === 'skip') {
+    assert.equal(question, undefined)
+    assert.equal(metrics.counters.get('queue.discarded_inputs'), 1)
+  } else if (loss === 'unpin') assert.equal(question?.id, id)
+  else {
+    assert.equal(question?.nickname, 'D')
+    assert.notEqual(question?.id, id)
+    assert.equal(question?.pinned, false)
+  }
+})
+
+for (const queued of [false, true]) test('expired questions count once per text, queued=' + queued, async t => {
+  const { coordinator, window, metrics } = await setupTurn(t, () => assert.fail('paused'))
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  for (const uid of 'ABC') window.accept(chat(uid, uid, uid === 'A' ? 'Q' : 'R'))
+  if (queued) window.flush()
+  now += replyLimits.chatMs
+  window.flush()
+  coordinator.providerChanged()
+  assert.equal(coordinator.pendingCount, 0)
+  assert.equal(metrics.counters.get('drop.pending_expired'), 2)
+  assert.equal(metrics.counters.get('queue.discarded_inputs'), 2)
+  assert.deepEqual(metrics.traces.list('recent').map(t => t.outcome), Array(3).fill('pending_expired'))
+})
+
+test('all blocked questions retain their original discard count and reason', async t => {
+  const { coordinator, window, metrics } = await setupTurn(t, () => assert.fail('paused'))
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  for (const uid of 'ABC') {
+    window.accept({ ...chat('old-' + uid, uid, 'old-' + uid), tags: ['mention'] })
+    window.flush()
+  }
+  for (const uid of 'ABC') window.accept(chat(uid, uid, uid))
+  window.flush()
+  assert.equal(metrics.counters.get('queue.discarded_inputs'), 3)
+  assert.equal(metrics.traces.list('recent').filter(t => t.outcome === 'pending_lower_priority').length, 3)
+})
+
+for (const age of [59_999, 60_000]) test('SC revocation wins expiry exactly once at ' + age, async t => {
+  const audit: unknown[] = []
+  const { coordinator, window, metrics } = await setupTurn(t, () => assert.fail('paused'), {
+    observe: (source, event) => { if (source === 'danmaku') audit.push(event) },
+  })
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  window.accept({ ...chat('paid', 'B', 'private'), tags: ['sc'] })
+  window.flush()
+  now += age
+  coordinator.revokeEvents(['paid'])
+  coordinator.revokeEvents(['paid'])
+  assert.deepEqual(coordinator.operatorStatus.recentPaid.map(p => [p.outcome, p.text, p.nickname]), [['revoked', '', '']])
+  assert.equal(metrics.counters.get('sc.deleted'), 1)
+  assert.deepEqual(audit, [{ type: 'revoked', ids: ['paid'], removed: 1 }])
+  assert.equal(metrics.counters.has('drop.pending_expired'), false)
+})
+
+test('automatic ranking considers a newer reserve behind a cooling non-head speaker', async t => {
+  const { coordinator, window, context } = await setupTurn(t, (req, res) => {
+    req.resume(); writeDelta(res, firstSentence); finishStream(res)
+  })
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  for (const uid of 'ABC') window.markReplied(chat(uid, uid, uid))
+  now += 9000
+  window.accept(chat('A', 'A', 'Q')); window.flush()
+  now += 500
+  window.accept(chat('C', 'C', 'C')); window.flush()
+  now += 500
+  window.accept(chat('X', 'X', 'Q'))
+  window.accept(chat('B', 'B', 'B')); window.flush()
+  coordinator.revokeEvents(['X'])
+  window.markReplied(chat('spoken', 'A', 'spoken'))
+  assert.deepEqual(coordinator.operatorStatus.waiting.map(row => row.nickname), ['C', 'A'])
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'resume', requestId: 'r' })
+  for (let i = 0; i < 2 && coordinator.operatorStatus.busy; i++) await coordinator.waitForActiveTurn()
+  assert.deepEqual(context.getMemorySnapshot().pairs.map(pair => pair.eventId), ['B', 'C'])
+})
+
+test('SC revoked after the expiry timer redacts and audits the existing receipt once', async t => {
+  const audit: unknown[] = []
+  const { coordinator, window, metrics } = await setupTurn(t, () => assert.fail('paused'), {
+    observe: (source, event) => { if (source === 'danmaku') audit.push(event) },
+  })
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  window.accept({ ...chat('sc', 'B', 'private'), tags: ['sc'] })
+  window.flush()
+  now += replyLimits.paidMs
+  t.mock.timers.tick(replyLimits.paidMs)
+  const [expired] = coordinator.operatorStatus.recentPaid
+  assert.equal(expired.outcome, 'expired')
+  coordinator.revokeEvents(['sc'])
+  coordinator.revokeEvents(['sc'])
+  assert.deepEqual(coordinator.operatorStatus.recentPaid.map(p => [p.id, p.outcome, p.text, p.nickname]),
+    [[expired.id, 'revoked', '', '']])
+  assert.equal(metrics.counters.get('sc.deleted'), 1)
+  assert.deepEqual(audit, [{ type: 'revoked', ids: ['sc'], removed: 1 }])
+})
+
+test('a known SC revocation beats late expiry and authentication failure', async t => {
+  const { coordinator, window, context } = await setupTurn(t, (req, res) => { req.resume(); res.writeHead(401).end() })
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  for (const id of ['expired', 'auth']) {
+    window.accept({ ...chat(id, 'B', 'private'), tags: ['sc'] })
+    context.revoke(new Set([id]))
+    if (id === 'expired') now += replyLimits.paidMs
+    window.flush()
+    if (id === 'expired') {
+      window.accept(chat('login', 'A', 'login')); window.flush()
+      await coordinator.waitForActiveTurn()
+      assert.equal(coordinator.llmState, 'auth_failed')
+    }
+  }
+  assert.deepEqual(coordinator.operatorStatus.recentPaid.map(p => [p.outcome, p.nickname, p.text]),
+    [['revoked', '', ''], ['revoked', '', '']])
+})
+
+for (const op of ['pin', 'reply', 'unpin'] as const) test('live manual target survives soft reranking on ' + op, async t => {
+  const { coordinator, window, context, events } = await setupTurn(t, (req, res) => {
+    req.resume(); writeDelta(res, firstSentence); finishStream(res)
+  })
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'pause' })
+  window.accept(chat('A', 'A', 'Q'))
+  window.accept(chat('B', 'B', 'R'))
+  window.flush()
+  const id = coordinator.operatorStatus.waiting[0].id
+  if (op === 'unpin') await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pin', requestId: 'p', id })
+  window.markReplied(chat('spoken', 'A', 'spoken'))
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op, requestId: 'manual', id })
+  assert.ok(events.some(event => event.type === 'ack' && event.requestId === 'manual' && event.ok))
+  if (op === 'reply') {
+    await coordinator.waitForActiveTurn()
+    assert.deepEqual(context.getMemorySnapshot().pairs.map(pair => pair.eventId), ['A'])
+  } else {
+    const [row] = coordinator.operatorStatus.waiting
+    assert.deepEqual([row.id, row.nickname, row.pinned], [id, 'A', op === 'pin'])
+    await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'resume', requestId: 'resume' })
+    await coordinator.waitForActiveTurn()
+    assert.deepEqual(context.getMemorySnapshot().pairs.map(pair => pair.eventId), [op === 'pin' ? 'A' : 'B'])
+  }
+})
+
+for (const direction of ['waiting', 'incoming']) test('transferred rank competes before capacity eviction: ' + direction, async t => {
+  const { coordinator, window } = await setupTurn(t, () => assert.fail('paused'))
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  const send = (uid: string, text: string, tag: 'chat' | 'keyword' | 'mention') =>
+    window.accept({ ...chat(uid, uid, text), tags: [tag] })
+  const close = () => { window.flush(); now += 500 }
+  if (direction === 'waiting') {
+    send('B', 'Q', 'chat'); close()
+    for (const uid of 'ZY') { send(uid, uid, 'keyword'); close() }
+    send('X', 'X', 'mention')
+    send('D', 'Q', 'mention'); close()
+  } else {
+    send('O', 'M', 'mention')
+    send('S', 'Q', 'keyword'); close()
+    send('X', 'X', 'chat')
+    send('R', 'Q', 'chat'); close()
+  }
+  const waiting = () => coordinator.operatorStatus.waiting.map(row => row.nickname)
+  const expected = direction === 'waiting' ? ['D', 'X', 'Y'] : ['O', 'S']
+  assert.deepEqual(waiting(), expected)
+  coordinator.providerChanged()
+  assert.deepEqual(waiting(), expected)
 })

@@ -3,6 +3,7 @@ import { EventEmitter, once } from 'node:events'
 import type { RequestListener } from 'node:http'
 import { audioFormat, type AudioChunk, type Payload, type Sentence, type ServerPayloads } from '../../contracts/index'
 import { Window } from '../../server/Window'
+import { ReplyQueue } from '../../server/ReplyQueue'
 import { ContextManager } from '../../server/ContextManager'
 import { Metrics } from '../../server/Metrics'
 import { TurnCoordinator, type CoordinatorDeps } from '../../server/TurnCoordinator'
@@ -18,6 +19,14 @@ export function deferred() {
   let resolve!: () => void
   const promise = new Promise<void>(done => { resolve = done })
   return { promise, resolve }
+}
+
+export function waitingWindow(metrics = new Metrics(), beforeEvent?: ConstructorParameters<typeof Window>[4]) {
+  const window = new Window(metrics, (first, rest) => {
+    queue.receive([first, ...rest], 'wait', queue.refresh(first.decidedAt))
+  }, () => false, undefined, beforeEvent)
+  const queue = new ReplyQueue(metrics, window.inputs, window.viewers, () => false)
+  return { window, queue }
 }
 
 export async function setupTurn(

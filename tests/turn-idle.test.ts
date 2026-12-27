@@ -358,3 +358,37 @@ test('R2-P2-3: Active idle talk emits BARGE_IN immediately on viewer arrival wit
   assert.equal(done.ok, true)
   assert.equal(turn.spokenSentences.some(s => s.text === '马上回复你！'), true)
 })
+
+test('promoting an old speaker preserves new peers without claiming a new topic answer', async t => {
+  const prompts: { otherViewers: { nickname: string }[] }[] = []
+  const { coordinator, window, context } = await setupCoordinator(t, async (req, res) => {
+    let body = ''
+    for await (const part of req) body += part
+    prompts.push(JSON.parse(JSON.parse(body).messages.at(-1).content))
+    writeDelta(res, prompts.length === 1 ? '这是新话题。' : '这是旧回复。'); finishStream(res)
+  }, { settingsOverrides: { streamTopic: '老街' } })
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  const send = (id: string, uid: string, text: string) => window.accept(makeEvent({ id, uid, nickname: uid, text }))
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  send('B', 'B', '几点？')
+  window.flush()
+  now += 500
+  await coordinator.handleCommand({ type: 'SETTINGS_SET', requestId: 'new', revision: 0, patch: { streamTopic: '太空' } })
+  now += 100
+  send('A', 'A', '几点？')
+  send('C', 'C', '月亮？')
+  window.flush()
+  now += 500
+  send('A2', 'A', '太空')
+  window.flush()
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'resume', requestId: 'r' })
+  for (let i = 0; i < 2 && coordinator.operatorStatus.busy; i++) await coordinator.waitForActiveTurn()
+  assert.deepEqual(context.getMemorySnapshot().pairs.map(pair => pair.eventId), ['A2', 'B'])
+  assert.deepEqual(prompts.map(p => p.otherViewers.map(peer => peer.nickname)), [[], ['C']])
+  const idle = () => JSON.parse(context.assemble(makeEvent(), [], coordinator.currentSettings, { proactiveTopic: '暖场' }).at(-1)!.content)
+  assert.deepEqual(idle().unselectedQuestions, [{ text: '月亮？', occurrences: 1 }])
+  assert.equal(idle().lastHostReply, '这是新话题。')
+  coordinator.revokeEvents(['C'])
+  assert.equal(idle().unselectedQuestions, undefined)
+})

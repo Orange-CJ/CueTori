@@ -7,7 +7,7 @@ import type { OperatorDeps } from '../OperatorCommands'
 import type { PlaybackDevice, PlaybackSession } from '../PlaybackSession'
 import type { PluginHost } from '../PluginHost'
 import type { Prompt, SentenceEngine, StreamEngine, Submit } from '../types'
-import type { Decision } from '../Window'
+import type { Decision } from '../ReplyCandidates'
 
 type TtsWorker = SentenceEngine & { ready: boolean; voice: string }
 
@@ -77,5 +77,5 @@ export type ReplyDeps = Pick<CoordinatorDeps, 'config' | 'tts' | 'context' | 'pl
 export interface ReplyContext {
   session: string | undefined
   settings: Settings
-  inDiscussion: boolean
+  selectedInDiscussion: boolean
 }

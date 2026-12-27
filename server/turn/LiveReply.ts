@@ -36,21 +36,21 @@ export class LiveReply {
 
   private prepareContext({ decision }: ActiveTurn): ReplyContext {
     const { traces, recap } = this.deps.metrics
-    const session = decision.proactive ? recap.idle() : traces.start(decision.selected, decision.id)
+    const session = decision.kind === 'idle' ? recap.idle() : traces.start(decision.selected, decision.id)
     const settings = structuredClone(this.commands.settings)
     // Answer the selected message even if the queue outlived its discussion.
-    const inDiscussion = decision.arrived >= this.commands.discussionStartedAt
+    const selectedInDiscussion = decision.arrived >= this.commands.discussionStartedAt
     if (settings.longQuestionLow && settings.thinking === 'disabled' &&
         Array.from(decision.selected.text).length >= 80 && /为什么|推导|算一下/u.test(decision.selected.text)) {
       settings.thinking = 'low'
     }
-    return { settings, inDiscussion, session }
+    return { settings, selectedInDiscussion, session }
   }
 
   private commit(request: ReplyRequest, settlement: ReplySettlement, said: string, window: Pick<Window, 'markReplied'>): void {
     const { turn, context, output: { text } } = request
     const { decision } = turn
-    const { settings, inDiscussion } = context
+    const { settings, selectedInDiscussion } = context
     const { ok, ending, delivery, skip } = settlement
     const { traces } = this.deps.metrics
     // A backup failure must not retire an unrelated Astra warmup.
@@ -62,20 +62,20 @@ export class LiveReply {
         {
           id: decision.id,
           eventId: decision.selected.id,
-          kind: decision.proactive ? 'idle' : viewerKind(decision.selected),
-          ask: decision.proactive ? '（直播间安静暖场）' : decision.selected.text,
-          nickname: decision.proactive ? '暖场' : decision.selected.nickname,
+          kind: decision.kind === 'idle' ? 'idle' : viewerKind(decision.selected),
+          ask: decision.kind === 'idle' ? '（直播间安静暖场）' : decision.selected.text,
+          nickname: decision.kind === 'idle' ? '暖场' : decision.selected.nickname,
           said,
           delivery,
           captionChars: Array.from(text.caption).length,
           ending,
         },
-        !decision.proactive && ok && decision.selected.tags.includes('chat') ? decision.selected.uid : null,
-        inDiscussion ? { settings, others: decision.others } : undefined
+        decision.kind !== 'idle' && ok && decision.selected.tags.includes('chat') ? decision.selected.uid : null,
+        { settings, selectedInDiscussion, others: decision.peers.flat() }
       )
       traces.note(decision.id, 'committed', { memory: delivery })
     }
-    if (decision.proactive || turn.revoked) return
+    if (decision.kind === 'idle' || turn.revoked) return
     if (settlement.markReplied) window.markReplied(decision.selected)
     if (ok) {
       this.lastReplyAt = Date.now()
@@ -108,8 +108,8 @@ export class LiveReply {
         total: elapsed(decision.arrived, playback.firstPlayout),
       },
     }
-    if (!decision.proactive) this.deps.metrics.recordTurn(timing)
-    this.deps.metrics.recap.turn(session, !!decision.proactive, timing, decision.arrived, delivery)
+    if (decision.kind !== 'idle') this.deps.metrics.recordTurn(timing)
+    this.deps.metrics.recap.turn(session, decision.kind === 'idle', timing, decision.arrived, delivery)
     this.host.emit(
       {
         type: 'metrics',

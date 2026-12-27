@@ -13,13 +13,11 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { traceStepLimit, type EventTrace } from '../contracts/trace'
 import { MemoryWriter } from '../server/MemoryWriter'
 import { Metrics } from '../server/Metrics'
-import { ReplyQueue } from '../server/ReplyQueue'
-import { Window } from '../server/Window'
 import { TraceTimeline } from '../web/src/panels/TracePanel'
 import { isTracePage, traceJsonl } from '../web/src/state/trace'
 import { makeEvent } from './fixtures'
 import { fixtureDir } from './fixtures/workspace'
-import { firstSentence, setupTurn } from './fixtures/turn'
+import { firstSentence, setupTurn, waitingWindow } from './fixtures/turn'
 import { writeDelta, finishStream } from './fixtures/sse'
 
 async function openRecap(t: TestContext, { recap }: Metrics) {
@@ -114,7 +112,7 @@ test('a recent SC can be withdrawn from a closed recap without affecting the nex
 test('revoking an SC settled after recording stopped cannot debit an uncounted receipt', async t => {
   const metrics = new Metrics()
   const directory = await openRecap(t, metrics)
-  const queue = new ReplyQueue(metrics, null)
+  const { queue } = waitingWindow(metrics)
   const { recap, traces } = metrics
   const sc = makeEvent({ tags: ['sc'] })
   traces.receive(sc, true)
@@ -122,7 +120,7 @@ test('revoking an SC settled after recording stopped cannot debit an uncounted r
   assert.ok(await recap.command({ action: 'end', id }))
   queue.settle(sc, 'replied')
   assert.ok(await recap.command({ action: 'start', id }))
-  queue.revoke(new Set([sc.id]))
+  queue.revoke(new Set([sc.id]), performance.now())
   assert.equal(queue.snapshot(null, false).recentPaid[0].outcome, 'revoked')
   assert.ok(isRecapPage(recap.page()))
   await recap.close()
@@ -313,8 +311,7 @@ for (const age of [14_999, 15_000]) test('same-text promotion preserves the old 
 test('window and queue gift merges preserve the first trace through plugin clones and expiry', async t => {
   const metrics = new Metrics()
   await openRecap(t, metrics)
-  const queue = new ReplyQueue(metrics, event => window.releasePaid(event))
-  const window = new Window(metrics, d => queue.enqueue(d), () => false, undefined, async e => ({ ...e }))
+  const { queue, window } = waitingWindow(metrics, async e => ({ ...e }))
   const gift = () => makeEvent({ tags: ['gift'], text: '送出 测试 ×1' })
   window.accept(gift())
   const first = metrics.traces.list('paid')[0].traceId
@@ -324,7 +321,7 @@ test('window and queue gift merges preserve the first trace through plugin clone
   window.accept(gift())
   await Promise.resolve()
   window.flush()
-  queue.expire(Infinity)
+  queue.refresh(Infinity)
   const row = queue.snapshot(null, false).recentPaid[0]
   assert.equal(row.outcome, 'expired')
   const trace = read(metrics, row.id)
@@ -361,8 +358,7 @@ test('clear finishes every peer transferred between unlaunched windows', async t
 test('dense chat candidates and pending filters preserve waiting SC trace and recap', async t => {
   const metrics = new Metrics()
   await openRecap(t, metrics)
-  const queue = new ReplyQueue(metrics, event => window.releasePaid(event))
-  const window = new Window(metrics, d => queue.enqueue(d), () => false, undefined,
+  const { queue, window } = waitingWindow(metrics,
     event => event.id === 'held' ? new Promise(() => {}) : undefined)
   t.after(() => { window.close(); queue.clear('operator') })
   window.accept(makeEvent({ id: 'sc', tags: ['sc'] }))

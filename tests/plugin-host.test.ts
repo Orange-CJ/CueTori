@@ -18,7 +18,8 @@ import { loadPluginConfig, PluginHost } from '../server/PluginHost'
 import { StandaloneWSServer } from '../server/StandaloneWSServer'
 import { WorkerProcess } from '../server/WorkerProcess'
 import { baseSettings, makeDummyConfig, makeEvent } from './fixtures'
-import { Window, type Decision } from '../server/Window'
+import { Window } from '../server/Window'
+import { isChat, type PendingReply } from '../server/ReplyCandidates'
 import { PluginRPC } from '../server/PluginRPC'
 
 const ready = { type: 'ready', apiVersion: 1 }
@@ -1143,7 +1144,7 @@ test('concurrent filters preserve arrival order and do not undo revocation, dedu
   const checks = new Map<string, (event: ReturnType<typeof makeEvent> | null) => void>()
   const aborted: string[] = []
   let filtersEmpty = 0
-  const decisions: Decision[] = []
+  const decisions: PendingReply[] = []
   const metrics = new Metrics()
   const window = new Window(metrics, d => decisions.push(d), () => false, () => false,
     (event, signal) => new Promise(resolve => {
@@ -1164,7 +1165,8 @@ test('concurrent filters preserve arrival order and do not undo revocation, dedu
   await Promise.resolve()
   window.flush()
   assert.equal(decisions[0].selected, a)
-  assert.deepEqual(decisions[0].others, [b])
+  assert.ok(isChat(decisions[0]))
+  assert.deepEqual(decisions[0].candidates.groups(), [[a], [b]])
   assert.equal(metrics.counters.get('drop.duplicate_id'), 1)
   const sc = makeEvent({ id: 'c', tags: ['sc'] })
   window.accept(sc)

@@ -9,7 +9,6 @@ import type {
   WorldEvent,
 } from '../contracts/index'
 import type { ChatPair, Prompt } from './types'
-import type { WindowCandidate } from './Window'
 import { clip, isRecord, normalizeEventId, SummaryAuthError, SummaryUnavailable, viewerKind } from './types'
 import { formatSummary, layeredLimit, legacySummaryLimit, parseSummary, summarySections, validSummary } from '../contracts/summary'
 import { SummaryFormatError } from './Summary'
@@ -393,7 +392,7 @@ export class ContextManager {
   }
 
   commit(pair: ChatPair, viewerUid: string | null = null,
-    live?: { settings: Readonly<Settings>; others: readonly WindowCandidate[] }): void {
+    live?: { settings: Readonly<Settings>; others: readonly WorldEvent[]; selectedInDiscussion?: boolean }): void {
     if (!pair.said.trim() && pair.delivery !== 'caption_only' && pair.delivery !== 'unconfirmed') return
     const eventId = pair.eventId ? normalizeEventId(pair.eventId) : null
     const saved = {
@@ -407,7 +406,8 @@ export class ContextManager {
       if (pair.kind === 'idle') this.resetDiscussion(live.settings.revision)
       else this.liveTurns.set(saved, {
         at: Date.now(), topic: live.settings.streamTopic, activity: live.settings.streamActivity,
-        questions: live.others.flatMap(e => e.group ?? [e])
+        includesReply: live.selectedInDiscussion ?? true,
+        questions: live.others
           .filter(e => viewerKind(e) === 'chat' && /[?？吗呢]\s*$/u.test(e.text) && !this.isEventRevoked(e.id))
           .map(e => ({ id: normalizeEventId(e.id), text: e.text })),
       })

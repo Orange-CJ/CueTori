@@ -16,13 +16,17 @@ import { setupCoordinator } from './fixtures/coordinator'
 
 test('a dropped keyword does not interrupt the active reply', async t => {
   const turn = await setupCoordinator(t, (_req, res) => { writeDelta(res, '好的。'); finishStream(res) })
-  const decision = (id: string, priority: number, rank = priority) => ({
-    id, arrived: performance.now(), selected: makeEvent({ id }), others: [], priority, rank,
-  })
+  const send = (id: string, tag: 'chat' | 'keyword') => {
+    turn.window.accept(makeEvent({ id, uid: id === 'active' ? 'A' : 'B', tags: [tag], text: id }))
+    turn.window.flush()
+  }
   const done = once(turn.notices, 'speak_done', { signal: AbortSignal.timeout(2500) })
-  turn.coordinator.schedule(decision('active', 0))
-  turn.coordinator.schedule(decision('waiting', 0, 2))
-  turn.coordinator.schedule(decision('keyword', 1))
+  send('active', 'chat')
+  send('waiting', 'chat')
+  await turn.coordinator.handleCommand({
+    type: 'QUEUE_CONTROL', op: 'pin', id: turn.coordinator.operatorStatus.waiting[0].id, requestId: 'pin',
+  })
+  send('keyword', 'keyword')
   assert.equal(turn.metrics.counters.get('drop.pending_lower_priority'), 1)
   assert.equal(turn.events.some(e => e.type === 'BARGE_IN'), false)
   turn.coordinator.revokeEvents(['waiting'])
@@ -68,10 +72,11 @@ test('a paid turn waiting for first device credit can still be preempted and rep
 
 test('a gift with a partially written PCM chunk finishes before the waiting SC', async t => {
   const writes = new EventEmitter()
+  let giftId: string | undefined
   const turn = await setupCoordinator(t, (_req, res) => { writeDelta(res, '谢谢你的支持！'); finishStream(res) }, {
     device: { ready: true, pid: 0, filler: () => false, async cutoff() {}, async end() { return true },
       async submit(_chunk, sentence, _signal, onFirstWrite) {
-        if (sentence.id === 'gift') {
+        if (sentence.id === giftId) {
           onFirstWrite!()
           writes.emit('partial')
           await once(writes, 'finish', { signal: AbortSignal.timeout(2500) })
@@ -80,13 +85,16 @@ test('a gift with a partially written PCM chunk finishes before the waiting SC',
       } },
   })
   const partial = once(writes, 'partial', { signal: AbortSignal.timeout(2500) })
-  turn.coordinator.schedule({ id: 'gift', arrived: performance.now(), selected: makeEvent({ tags: ['gift'] }), others: [], priority: 3 })
+  turn.window.accept(makeEvent({ tags: ['gift'] }))
+  turn.window.flush()
+  giftId = turn.coordinator.operatorStatus.current!.id
   await partial
-  turn.coordinator.schedule({ id: 'sc', arrived: performance.now(), selected: makeEvent({ tags: ['sc'] }), others: [], priority: 5 })
+  turn.window.accept(makeEvent({ tags: ['sc'] }))
+  turn.window.flush()
   const completed = once(turn.notices, 'speak_done', { signal: AbortSignal.timeout(2500) })
   writes.emit('finish')
   const [gift] = await completed
-  assert.equal(gift.id, 'gift')
+  assert.equal(gift.id, giftId)
   assert.equal(gift.ok, true)
   assert.equal(typeof gift.firstAudioMs, 'number')
   assert.equal(turn.events.some(e => e.type === 'BARGE_IN'), false)
@@ -424,4 +432,29 @@ for (const revoke of [false, true]) test(revoke
 
   await new Promise(resolve => setTimeout(resolve, 460))
   assert.equal(published.some(e => e.type === 'STATE_THINKING'), false)
+})
+
+for (const first of ['expired', 'revoked', 'absent']) test('first valid SC preempts once after ' + first, async t => {
+  const { window, coordinator, events, deviceCalls } = await setupCoordinator(t, (req, res) => {
+    req.resume(); writeDelta(res, '谢谢。'); finishStream(res)
+  })
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  window.accept(makeEvent({ id: 'gift', tags: ['gift'], uid: 'G' }))
+  window.flush()
+  now += 500
+  if (first !== 'absent') window.accept(makeEvent({ id: 'sc1', tags: ['sc'], uid: 'A' }))
+  now += 200
+  window.accept(makeEvent({ id: 'sc2', tags: ['sc'], uid: 'B', text: 'valid' }))
+  if (first === 'revoked') coordinator.revokeEvents(['sc1'])
+  now += 59_200
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'resume', requestId: 'r' })
+  assert.equal(coordinator.operatorStatus.current?.kind, 'gift')
+  now += 600
+  window.flush()
+  assert.equal(coordinator.operatorStatus.waiting[0].text, 'valid')
+  assert.equal(events.filter(event => event.type === 'BARGE_IN').length, 1)
+  assert.equal(deviceCalls.filter(call => call === 'cutoff').length, 1)
+  await coordinator.handleCommand({ type: 'BARGE_IN', scope: 'all', requestId: 'stop' })
 })

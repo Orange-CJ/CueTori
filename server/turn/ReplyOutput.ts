@@ -81,7 +81,7 @@ export class ReplyOutput {
       mood_baseline: this.context.settings.mood_baseline,
       // Keep reading through reasoning, emotion tags and held text. Face the
       // audience as soon as the first visible reply reaches the stage.
-      gaze_target: decision.proactive || /\S/u.test(text.caption) ? ('camera' as const) : ('danmaku_box' as const),
+      gaze_target: decision.kind === 'idle' || /\S/u.test(text.caption) ? ('camera' as const) : ('danmaku_box' as const),
       half_life_ms: initial.halfLifeMs,
     }
   }

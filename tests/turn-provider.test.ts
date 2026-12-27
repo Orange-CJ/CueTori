@@ -709,10 +709,16 @@ for (const tail of ['done', '401', '429', 'idle']) test('priority waits for the 
   const ended = once(turn.notices, 'end', { signal: AbortSignal.timeout(1500) })
   const settled = once(turn.notices, 'speak_done', { signal: AbortSignal.timeout(3000) })
   const proactive = tail === 'idle'
-  turn.coordinator.schedule({
-    id: 'first', selected: makeEvent({ uid: '1001' }), others: [],
-    arrived: performance.now(), priority: proactive ? -1 : 0, proactive,
-  })
+  if (proactive) {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    turn.coordinator.currentSettings.idleTalkEnabled = true
+    turn.coordinator.currentSettings.idleTalkIntervalSec = 30
+    turn.coordinator.resetIdleTimer()
+    t.mock.timers.tick(30_000)
+  } else {
+    turn.window.accept(makeEvent({ uid: '1001' }))
+    turn.window.flush()
+  }
   await ended
   await new Promise<void>(resolve => setImmediate(resolve))
   turn.window.accept(makeEvent({ id: 'next', tags: proactive ? ['chat'] : ['sc'], uid: '2002' }))

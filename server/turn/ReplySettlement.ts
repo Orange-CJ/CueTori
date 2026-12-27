@@ -41,6 +41,6 @@ export function decideReply(turn: ActiveTurn, text: TurnTextStream, result: Repl
   const delivery: MemoryChatPair['delivery'] = skip ? undefined :
     said ? (playback.ended && !result.hasSentenceFailure ? 'spoken' : 'partial') :
     captionOnly ? 'caption_only' : 'unconfirmed'
-  const markReplied = !decision.proactive && !turn.revoked && !requeue && ((ok && !!said) || blocked)
+  const markReplied = decision.kind !== 'idle' && !turn.revoked && !requeue && ((ok && !!said) || blocked)
   return { ok, ending, paidOutcome, captionOnly, cancelled, retryRequested, skip, delivery, markReplied } as const
 }

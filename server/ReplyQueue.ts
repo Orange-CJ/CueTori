@@ -1,63 +1,61 @@
 import { randomUUID } from 'node:crypto'
-import { initial, replyLimits, type PaidOutcome, type ReplyItem, type ReplyStatus, type WorldEvent } from '../contracts/index'
+import { replyLimits, type PaidOutcome, type ReplyItem, type ReplyStatus, type WorldEvent } from '../contracts/index'
+import type { InputRegistry } from './InputRegistry'
 import type { Metrics } from './Metrics'
 import { normalizeEventId, viewerKind } from './types'
 import {
-  chooseChat, expiryAt, filterPeers, finishPeers, packGift, sealGift, priority, prunePeers, recentViewerRank, sameQuestion, sameViewer,
-  selectionRank, strongerMessage, type Choices, type Decision,
-} from './Window'
+  type ViewerHistory, expiryAt, isChat, priority, rankedGroups, recentViewerRank, sameQuestion, sameViewer, strongerMessage,
+  type ChatReply, type Decision, type PaidReply, type PendingReply, type Selection,
+} from './ReplyCandidates'
 
 type DiscardReason = 'pending_replaced' | 'pending_lower_priority' | 'pending_expired' | 'operator' | 'llm_auth' | 'recent_viewer'
+type WindowMode = 'start' | 'wait' | 'shutdown' | 'llm_auth'
 
-const rank = (d: Decision) => selectionRank(d.selected, d.rank ?? d.priority)
-const firstArrival = (d: Decision) => d.firstArrived ?? d.arrived
-const lastArrival = (d: Decision) => d.lastArrived ?? d.choices?.get(d.selected)?.received ?? d.arrived
-const expires = (d: Decision) => expiryAt(lastArrival(d), d.priority)
+const lastArrival = (item: PendingReply) => isChat(item) ? item.received : item.lastArrived
+const expires = (item: PendingReply) => expiryAt(lastArrival(item), item.priority)
+const comparePaid = (a: PaidReply, b: PaidReply) => a.firstArrived - b.firstArrived || a.firstOrder - b.firstOrder
 function describe(event: WorldEvent, id: string): ReplyItem {
   return { id, kind: viewerKind(event), nickname: event.nickname, text: event.text }
 }
 
-/** Only the operator sees these snapshots. Never expose the platform ID or viewer UID. */
+/** Owns waiting identities, candidate transfers, ranking and the transition to a playable reply. */
 export class ReplyQueue {
-  private items: Decision[] = []
-  private pinned: Decision | null = null
-  private nextPaidOrder = 0
+  private items: PendingReply[] = []
+  private pinned: PendingReply | null = null
   private recent: { eventId: string; row: ReplyStatus['recentPaid'][number] }[] = []
   paused = false
 
   constructor(
     private readonly metrics: Metrics,
-    private readonly releasePaid: ((event: WorldEvent) => void) | null,
-    private readonly viewerRank: (event: WorldEvent) => number = selectionRank,
+    private readonly inputs: Pick<InputRegistry, 'seal' | 'release' | 'pack'>,
+    private readonly viewers: Pick<ViewerHistory, 'at'>,
+    private readonly revoked: (id: string) => boolean,
   ) {}
 
-  get head(): Decision | null { return this.items[0] ?? null }
+  get head(): PendingReply | null { return this.items[0] ?? null }
   get count(): number { return this.items.length }
   get nextExpiry(): number {
-    let next = Infinity
-    for (const item of this.items) {
-      next = Math.min(next, expires(item))
-      for (const choice of item.choices?.values() ?? []) next = Math.min(next, expiryAt(choice.received, 0))
-    }
-    return next
+    return Math.min(...this.items.map(item => isChat(item) ? item.candidates.nextExpiry : expires(item)))
   }
 
   snapshot(active: Decision | null, busy: boolean): ReplyStatus {
     const now = performance.now()
     return {
       paused: this.paused, busy,
-      current: active && !active.proactive ? describe(active.selected, active.id) : null,
+      current: active && active.kind !== 'idle' ? describe(active.selected, active.id) : null,
       waiting: this.items.map(d => ({
-        ...describe(d.selected, d.id), pinned: this.isPinned(d), remainingMs: Math.max(0, Math.ceil(expires(d) - now)),
+        ...describe(d.selected, d.id), pinned: d === this.pinned, remainingMs: Math.max(0, Math.ceil(expires(d) - now)),
       })),
       recentPaid: this.recent.map(entry => entry.row),
     }
   }
 
-  settle(event: WorldEvent, outcome: PaidOutcome): void {
-    sealGift(event, this.metrics)
-    if (priority(event) >= 3) this.releasePaid?.(event)
-    this.recordOutcome(event, outcome)
+  settle(event: WorldEvent, outcome: PaidOutcome, alreadyRevoked = false): void {
+    if (priority(event) >= 3) {
+      this.inputs.seal(event)
+      this.inputs.release(event)
+    }
+    if (!alreadyRevoked) this.recordOutcome(event, outcome)
   }
 
   // A live revocation is visible immediately, even while the device is still stopping.
@@ -71,19 +69,13 @@ export class ReplyQueue {
     if (this.recent.length > replyLimits.history) this.recent.pop()
   }
 
-  private comparePaid(a: Decision, b: Decision): number {
-    return firstArrival(a) - firstArrival(b) || a.firstOrder! - b.firstOrder!
-  }
+  private compare = (a: PendingReply, b: PendingReply): number =>
+    Number(isChat(a)) - Number(isChat(b)) || Number(b === this.pinned) - Number(a === this.pinned) ||
+    b.rank - a.rank || (!isChat(a) && !isChat(b) ? comparePaid(a, b) : lastArrival(b) - lastArrival(a))
 
-  private sort(): void {
-    // Paid events always take precedence. Within a group, keep paid FIFO and prefer fresh chat.
-    this.items.sort((a, b) => Number(b.priority >= 3) - Number(a.priority >= 3) ||
-      Number(b === this.pinned) - Number(a === this.pinned) || rank(b) - rank(a) ||
-      (a.priority >= 3 ? this.comparePaid(a, b) : lastArrival(b) - lastArrival(a)))
-  }
+  private sort(): void { this.items.sort(this.compare) }
 
-  find(id: string): Decision | undefined { return this.items.find(item => item.id === id) }
-  isPinned(item: Decision): boolean { return this.pinned === item }
+  find(id: string): PendingReply | undefined { return this.items.find(item => item.id === id) }
 
   setPaused(paused: boolean): void {
     if (paused !== this.paused)
@@ -91,33 +83,39 @@ export class ReplyQueue {
     this.paused = paused
   }
 
-  pin(item: Decision, enabled: boolean): void {
+  pin(item: PendingReply, enabled: boolean): void {
     this.metrics.traces.note(item.selected, enabled ? 'pin' : 'unpin')
     if (enabled) this.pinned = item
     else if (this.pinned === item) this.pinned = null
     this.sort()
   }
 
-  take(item: Decision): void {
+  take(item: PendingReply): void {
     const index = this.items.indexOf(item)
     if (index < 0) throw new Error('decision no longer pending')
     this.items.splice(index, 1)
     if (this.pinned === item) this.pinned = null
   }
 
-  discard(item: Decision, reason: DiscardReason): void {
+  discard(item: PendingReply, reason: DiscardReason): void {
     this.take(item)
     this.recordDiscard(item, reason)
   }
 
-  private recordDiscard(item: Decision, reason: DiscardReason, promoted = false): void {
-    if (item.priority < 3) {
-      if (!promoted) finishPeers(item, this.metrics)
-      this.metrics.traces.finish(item.selected, reason === 'operator' ? 'cancelled' : reason)
-    } else this.metrics.traces.note(item.selected, reason)
+  private countDiscard(reason: DiscardReason, questions: number): void {
     this.metrics.count('drop.' + reason)
-    this.metrics.count('queue.discarded_inputs', promoted ? 1 : 1 + item.others.length)
-    if (item.priority < 3) return
+    this.metrics.count('queue.discarded_inputs', questions)
+  }
+
+  private recordDiscard(item: PendingReply, reason: DiscardReason): void {
+    if (isChat(item)) {
+      this.countDiscard(reason, item.candidates.groups().length)
+      for (const event of item.candidates.events)
+        this.metrics.traces.finish(event, reason === 'operator' ? 'cancelled' : reason)
+      return
+    }
+    this.countDiscard(reason, 1 + item.peers.length)
+    this.metrics.traces.note(item.selected, reason)
     this.settle(item.selected, reason === 'pending_expired' ? 'expired' : reason === 'operator' ? 'cancelled'
       : reason === 'llm_auth' ? 'failed' : 'overflow')
   }
@@ -129,257 +127,310 @@ export class ReplyQueue {
     }
   }
 
-  expire(now: number): void {
-    this.removeCandidates('pending_expired', (event, item) =>
-      expiryAt(item.choices?.get(event)?.received ?? lastArrival(item), item.priority) <= now)
+  private finishPeers(groups: WorldEvent[][], selected: WorldEvent): void {
+    for (const [first, ...rest] of groups) {
+      const same = sameQuestion(first, selected)
+      if (!same) this.metrics.traces.finish(first, 'peer', selected)
+      for (const event of same ? [first, ...rest] : rest)
+        if (event !== selected) this.metrics.traces.finish(event, 'compressed', same ? selected : first)
+    }
   }
 
-  private conflicts(event: WorldEvent, item: Decision): boolean {
-    return item.priority < 3 && (sameViewer(item.selected, event) || sameQuestion(item.selected, event))
+  refreshPeers(item: Decision, revoked = this.revoked): WorldEvent[] {
+    item.peers = item.peers.map(group => group.filter(event => {
+      if (!revoked(event.id)) return true
+      this.metrics.traces.finish(event, 'revoked')
+      return false
+    })).filter(group => group.length)
+    return item.peers.map(([event]) => event)
   }
 
-  // Selection is a projection of the original input order, never of the previous ranking.
-  private select(item: Decision, choices: Choices, rankEvent: (event: WorldEvent) => number | null): Decision | null {
-    const next = chooseChat(choices, rankEvent)
-    if (!next) return null
-    if (next.selected !== item.selected) this.metrics.traces.note(next.selected, 'selected')
-    return { ...item, ...next }
+  // The speaker and each peer keep their own discussion boundary. A paid
+  // window has one peer clock, including after a merge or an unplayed retry.
+  launch(item: PendingReply, selection: Selection, since: number): Decision {
+    if (!isChat(item)) {
+      this.inputs.seal(item.selected)
+      if (item.arrived < since) item.peers = []
+      return item
+    }
+    const { candidates, received, ...reply } = item
+    this.finishPeers(rankedGroups(candidates.groups(), selection.rank), item.selected)
+    const peers = rankedGroups(candidates.groups(since), selection.rank)
+      .filter(([event]) => !sameQuestion(event, item.selected))
+    return { ...reply, peers }
   }
 
-  private available(event: WorldEvent, item: Decision, incoming?: Decision) {
-    return !this.items.some(d => d !== item && this.conflicts(event, d)) &&
-      !(incoming && (sameViewer(event, incoming.selected) || sameQuestion(event, incoming.selected)))
+  // Apply permanent exclusions before ranking, equally for a late window and
+  // a waiting group. Count a question only when its last valid source expires.
+  private prune(item: PendingReply, now: number, revoked: (id: string) => boolean): boolean {
+    if (!isChat(item)) {
+      this.refreshPeers(item, revoked)
+      if (revoked(item.selected.id)) this.settle(item.selected, 'revoked')
+      else if (expires(item) <= now) this.recordDiscard(item, 'pending_expired')
+      else return true
+      return false
+    }
+    const { candidates } = item
+    for (const group of candidates.groups()) {
+      let expired = false
+      for (const event of group) {
+        const withdrawn = revoked(event.id)
+        if (!withdrawn && !candidates.expired(event, now)) continue
+        candidates.remove(event)
+        this.metrics.traces.finish(event, withdrawn ? 'revoked' : 'pending_expired')
+        if (!withdrawn) expired = true
+      }
+      if (expired && !group.some(event => candidates.has(event))) this.countDiscard('pending_expired', 1)
+    }
+    return candidates.events.length > 0
   }
 
-  autoSelection(item: Decision, rankEvent: (event: WorldEvent) => number | null): Decision | null {
-    if (item.priority >= 3 || this.isPinned(item)) return item
-    if (!item.choices) return rankEvent(item.selected) === null ? null : item
-    return this.select(item, item.choices, event => this.available(event, item) ? rankEvent(event) : null)
+  private pick(item: ChatReply, score: Selection['automatic']): ChatReply | null {
+    const next = item.candidates.pick(item.id, score)
+    if (next && next.selected !== item.selected) this.metrics.traces.note(next.selected, 'selected')
+    return next
   }
 
-  replace(item: Decision, next: Decision): void {
+  // Rank-only changes keep the waiting identity and its trace. A replacement
+  // cannot inherit an operator pin or an id already visible to the operator.
+  private update(item: ChatReply, next: ChatReply): ChatReply {
     if (next.selected === item.selected) {
       item.rank = next.rank
-      this.sort()
-      return
+      return item
     }
     this.take(item)
-    this.insert({ ...next, id: randomUUID() })
+    const replacement = { ...next, id: randomUUID() }
+    this.insert(replacement)
+    return replacement
   }
 
-  revoke(ids: Set<string>, known?: (id: string) => boolean): number {
+  refresh(now: number, activeUid?: string | null, operatorId?: string): Selection {
+    return this.reconcile(now, activeUid, this.revoked, operatorId)
+  }
+
+  private reconcile(now: number, activeUid: string | null | undefined, revoked: (id: string) => boolean, operatorId?: string) {
+    const selection = this.viewers.at(now, activeUid)
+    for (const item of this.items.slice()) {
+      if (!this.prune(item, now, revoked)) this.take(item)
+      else if (isChat(item)) this.rerank(item, selection, operatorId)
+    }
+    this.sort()
+    return selection
+  }
+
+  private rerank(item: ChatReply, selection: Selection, operatorId?: string): void {
+    // An operator targets the displayed speaker. Only permanent removal
+    // invalidates that target, even if a newly acquired reserve scores higher.
+    if ((item === this.pinned || item.id === operatorId) && item.candidates.has(item.selected)) {
+      item.rank = selection.rank(item.selected)
+      return
+    }
+    const next = this.pick(item, selection.rank)
+    if (next) this.update(item, next)
+    else this.take(item)
+  }
+
+  revoke(ids: Set<string>, now: number, activeUid?: string | null) {
+    const matches = (id: string) => ids.has(normalizeEventId(id))
+    const removed = new Set(this.items.filter(item => matches(item.selected.id)).map(item => normalizeEventId(item.selected.id)))
     for (const { eventId, row } of this.recent) {
-      if (!ids.has(eventId)) continue
+      if (!ids.has(eventId) || row.outcome === 'revoked') continue
+      // An expiry callback may have won the race with the deletion frame.
+      removed.add(eventId)
       this.metrics.traces.finish(row.id, 'revoked')
       row.outcome = 'revoked'
       row.text = row.nickname = ''
     }
-    return this.removeRevoked(id => ids.has(normalizeEventId(id)) || known?.(id) === true)
+    const selection = this.reconcile(now, activeUid, id => matches(id) || this.revoked(id))
+    return { removed: removed.size, selection }
   }
 
-  removeRevoked(matches: (id: string) => boolean): number {
-    for (const item of this.items) if (!item.choices) prunePeers(item, matches, this.metrics)
-    return this.removeCandidates('revoked', event => matches(event.id))
+  private automatic(item: PendingReply, selection: Selection): PendingReply | null {
+    return !isChat(item) || this.pinned === item ? item : item.candidates.pick(item.id, selection.automatic)
   }
 
-  // Remove all lost representatives before electing against surviving queue entries.
-  // An unaffected representative (including a pin) keeps its waiting ID.
-  private removeCandidates(
-    reason: 'pending_expired' | 'revoked' | 'pending_replaced',
-    remove: (event: WorldEvent, item: Decision) => boolean, incoming?: Decision,
-  ): number {
-    const displaced: Decision[] = []
-    for (const item of this.items.slice()) {
-      const lost = remove(item.selected, item)
-      const choices = item.choices
-      if (choices) {
-        const size = choices.size
-        for (const event of choices.keys()) {
-          if (event === item.selected || !remove(event, item)) continue
-          if (!this.carry(item, event, incoming)) this.metrics.traces.finish(event, reason)
-          choices.delete(event)
-        }
-        if (choices.size !== size) filterPeers(item, event => choices.has(event))
+  // Project before sorting: a non-head group can supply a newer eligible
+  // speaker. Unchosen projections never acquire an ID, a pin or a trace.
+  next(selection: Selection): PendingReply | null {
+    const ranked = this.items.map(item => ({ item, ready: this.automatic(item, selection) }))
+      .sort((a, b) => this.compare(a.ready ?? a.item, b.ready ?? b.item))
+    for (const { item, ready } of ranked) {
+      if (!ready) {
+        this.discard(item, 'recent_viewer')
+        continue
       }
-      if (lost) {
-        this.take(item)
-        displaced.push(item)
+      let next = item
+      if (isChat(item) && isChat(ready) && ready.selected !== item.selected) {
+        this.metrics.traces.note(ready.selected, 'selected')
+        next = this.update(item, ready)
       }
-    }
-    for (const item of displaced) {
-      const next = this.retire(item, reason, incoming)
-      if (next) this.insert({ ...next, id: randomUUID() })
-    }
-    return displaced.length
-  }
-
-  // One pending owner per viewer and per question, including unselected peers.
-  // A carried member takes the question's slot but retains its own clocks.
-  private carry(item: Decision, event: WorldEvent, incoming?: Decision): boolean {
-    const target = incoming?.choices
-    const origin = item.choices?.get(event)
-    if (!target || !origin) return false
-    const group = [...target.keys()].filter(peer => sameQuestion(event, peer))
-    if (!group.length || group.length >= initial.windowSize || [...target.keys()].some(peer => sameViewer(peer, event)))
-      return false
-    target.set(event, { ...origin, slot: target.get(group[0])!.slot })
-    return true
-  }
-
-  private retire(item: Decision, reason: 'revoked' | 'pending_replaced' | 'pending_expired', incoming?: Decision): Decision | null {
-    const carried = this.carry(item, item.selected, incoming)
-    item.choices?.delete(item.selected)
-    const next = item.choices ? this.select(item, item.choices, event =>
-      this.available(event, item, incoming) ? this.viewerRank(event) : null) : null
-    if (reason === 'revoked') this.settle(item.selected, reason)
-    else if (!carried) {
-      this.recordDiscard(item, reason, !!next)
+      this.metrics.traces.note(next.selected, 'dequeued')
+      this.take(next)
       return next
     }
-    if (!next && item.priority < 3) finishPeers(item, this.metrics)
-    return next
+    return null
   }
 
-  // Apply the same permanent exclusions before both direct launch and enqueue.
-  admitWindow(item: Decision, now: number, revoked: (id: string) => boolean): Decision | null {
-    if (!item.choices) {
-      prunePeers(item, revoked, this.metrics)
-      if (this.dropExpired(item, now)) return null
-      return revoked(item.selected.id) ? this.retire(item, 'revoked') : item
-    }
-    const choices = item.choices
-    for (const [event, origin] of choices) {
-      const expired = expiryAt(origin.received, 0) <= now
-      if (!expired && !revoked(event.id)) continue
-      choices.delete(event)
-      this.metrics.traces.finish(event, expired ? 'pending_expired' : 'revoked')
-      if (expired) this.metrics.count('drop.pending_expired')
-    }
-    return this.select(item, choices, this.viewerRank)
-  }
-
-  // A late window and a retry must both expire before they can displace a fresh reply.
-  private dropExpired(decision: Decision, now: number): boolean {
-    if (expires(decision) > now) return false
-    this.recordDiscard(decision, 'pending_expired')
-    return true
-  }
-
-  requeue(decision: Decision, now: number): void {
-    this.expire(now)
-    if (!this.dropExpired(decision, now)) this.enqueue(decision)
-  }
-
-  private insert(decision: Decision): void {
-    const { selected } = decision
-    this.metrics.traces.link(selected, decision.id)
-    this.metrics.traces.note(selected, 'queued')
-    if (this.paused) this.metrics.traces.note(selected, 'paused')
-    this.items.push(decision)
+  private insert(item: PendingReply): void {
+    this.metrics.traces.link(item.selected, item.id)
+    this.metrics.traces.note(item.selected, 'queued')
+    if (this.paused) this.metrics.traces.note(item.selected, 'paused')
+    this.items.push(item)
     this.sort()
   }
 
-  private mergePaid(decision: Decision): Decision | null {
-    decision.firstOrder ??= this.nextPaidOrder++
+  private mergePaid(decision: PaidReply): PaidReply | null {
     // Iterate in FIFO order even if the operator has pinned a later group.
-    const gifts = this.items.filter(item => item.selected.tags.includes('gift')).sort((a, b) => this.comparePaid(a, b))
+    const gifts = this.items.filter((item): item is PaidReply => !isChat(item) && item.selected.tags.includes('gift')).sort(comparePaid)
     for (const item of gifts) {
-      const queued = item.selected
-      const age = lastArrival(decision) - lastArrival(item)
-      const earlier = this.comparePaid(decision, item) < 0
+      const earlier = comparePaid(decision, item) < 0
+      const age = decision.lastArrived - item.lastArrived
       const older = age < 0 || (age === 0 && earlier)
-      const packed = packGift(queued, decision.selected, older, this.metrics)
+      const packed = this.inputs.pack(item.selected, decision.selected, older)
       if (!packed) continue
       if (earlier) item.firstOrder = decision.firstOrder
       item.selected = packed.merged
-      item.firstArrived = Math.min(firstArrival(item), firstArrival(decision))
+      item.firstArrived = Math.min(item.firstArrived, decision.firstArrived)
       if (!older) {
         item.arrived = decision.arrived
-        item.lastArrived = packed.lastMerged ?? lastArrival(decision)
+        item.lastArrived = packed.lastMerged ?? decision.lastArrived
         item.decidedAt = decision.decidedAt
-        item.others = decision.others
+        item.peers = decision.peers
       }
       this.metrics.count('queue.gift_merged')
       this.sort()
       if (!packed.remainder) return null
       decision = {
-        ...decision, selected: packed.remainder, others: [],
+        ...decision, selected: packed.remainder, peers: [],
         firstArrived: packed.firstRemaining.received, firstOrder: packed.firstRemaining.order,
       }
     }
-    sealGift(decision.selected, this.metrics)
+    this.inputs.seal(decision.selected)
     return decision
   }
 
-  private mergeChat(decision: Decision): Decision | null {
-    const chats = this.items.filter(item => item.priority < 3)
-    if (!chats.length) return decision
-    const waiting = chats.flatMap(item => [...(item.choices?.keys() ?? [item.selected])])
-    const fresh = chats.some(item => rank(item) >= 0)
-    const blocked = (event: WorldEvent, score: number) =>
-      chats.some(item => this.conflicts(event, item) && (item === this.pinned || rank(item) > score)) ||
-      waiting.some(previous => strongerMessage(previous, event))
-
-    const choices = decision.choices
-    if (choices) {
-      // A protected question is unavailable, but a recent viewer may still be
-      // a peer. Only apply that fairness penalty when electing the speaker.
-      for (const event of choices.keys()) {
-        if (!blocked(event, this.viewerRank(event))) continue
-        choices.delete(event)
-        this.metrics.traces.finish(event, 'pending_lower_priority')
-      }
-      const selected = this.select(decision, choices, event => {
-        const score = this.viewerRank(event)
-        return fresh && score === recentViewerRank ? null : score
-      })
-      if (!selected) return null
-      decision = selected
-    } else if (blocked(decision.selected, rank(decision)) || (fresh && rank(decision) === recentViewerRank)) return null
-
-    const incoming = [...(choices?.keys() ?? [decision.selected])]
+  // A viewer may update their message and a question may move to a new
+  // window. Resolve ownership for the whole batch before replacing speakers.
+  private transfer(incoming: WorldEvent[], target: ChatReply | null, selection: Selection, winner?: WorldEvent): void {
     const updated = (event: WorldEvent) => incoming.some(next => sameViewer(event, next))
-    // Keep an independent queued question if the new window only mentions it
-    // as a peer. Otherwise the newer window owns the shared question.
-    const owners = new Map(chats.filter(item => !updated(item.selected) && !sameQuestion(item.selected, decision.selected))
-      .map(item => [item.selected.text, item]))
-    this.removeCandidates('pending_replaced', (event, item) => item.priority < 3 &&
-      (updated(event) || (!owners.has(event.text) && incoming.some(next => sameQuestion(event, next)))), decision)
-    for (const event of incoming) {
-      const owner = owners.get(event.text)
-      if (!owner || !choices) continue
-      if (!this.carry(decision, event, owner)) this.metrics.traces.finish(event, 'compressed', owner.selected)
-      choices.delete(event)
+    const chats = this.items.filter(isChat)
+    const owners = new Map(chats.filter(item => !updated(item.selected) &&
+      !(winner && sameQuestion(item.selected, winner))).map(item => [item.selected.text, item]))
+    for (const item of chats) {
+      const { candidates } = item
+      for (const event of candidates.events) {
+        if (!updated(event)) {
+          if (!target || owners.has(event.text) || !incoming.some(next => sameQuestion(event, next))) continue
+          if (candidates.transfer(event, target.candidates)) continue
+        }
+        candidates.remove(event)
+        this.metrics.traces.finish(event, 'pending_replaced')
+        if (event === item.selected) this.countDiscard('pending_replaced', 1)
+      }
     }
-    return decision
+    if (target) for (const event of incoming) {
+      const owner = owners.get(event.text)
+      if (!owner || target.candidates.transfer(event, owner.candidates)) continue
+      target.candidates.remove(event)
+      this.metrics.traces.finish(event, 'compressed', owner.selected)
+    }
+    // A transferred reserve can outrank a surviving speaker in either
+    // direction. Re-elect before competing for capacity or preemption.
+    for (const item of chats) this.rerank(item, selection)
   }
 
-  enqueue(decision: Decision): boolean {
-    const incoming = decision.selected
-    const paid = decision.priority >= 3
-    let partlyMerged = false
-    if (paid) {
-      this.removeCandidates('pending_replaced', (event, item) =>
-        item.priority < 3 && sameViewer(event, incoming), decision)
-      const remaining = this.mergePaid(decision)
-      if (!remaining) return true
-      partlyMerged = remaining !== decision
-      decision = remaining
+  private mergeChat(item: ChatReply, selection: Selection): ChatReply | null {
+    const chats = this.items.filter(isChat)
+    if (!chats.length) return item
+    const { candidates } = item
+    const waiting = chats.flatMap(chat => chat.candidates.events)
+    const protectedBy = (owner: ChatReply, event: WorldEvent) =>
+      owner === this.pinned || owner.rank > selection.rank(event)
+    const protectedQuestion = (event: WorldEvent) =>
+      chats.some(chat => sameQuestion(chat.selected, event) && protectedBy(chat, event))
+    const fresh = chats.some(chat => chat.rank >= 0)
+    const size = candidates.groups().length
+    // A protected viewer cannot be replaced. A different viewer asking the
+    // protected question is still a reserve, even with no other speaker.
+    for (const event of candidates.events) {
+      if (!waiting.some(previous => strongerMessage(previous, event)) &&
+          !chats.some(chat => sameViewer(chat.selected, event) && protectedBy(chat, event))) continue
+      candidates.remove(event)
+      this.metrics.traces.finish(event, 'pending_lower_priority')
+    }
+    const winner = candidates.pick(item.id, event => {
+      const score = selection.rank(event)
+      return protectedQuestion(event) || (fresh && score === recentViewerRank) ? null : score
+    })
+    if (winner) {
+      this.transfer(candidates.events, item, selection, winner.selected)
+      return this.pick(item, selection.rank)
+    }
+
+    const reserves = candidates.events.filter(protectedQuestion)
+    if (reserves.length) this.transfer(reserves, item, selection)
+    for (const event of candidates.events) this.metrics.traces.finish(event, 'pending_lower_priority')
+    const discarded = size - new Set(reserves.map(event => event.text)).size
+    if (discarded) this.countDiscard('pending_lower_priority', discarded)
+    return null
+  }
+
+  private enqueue(item: PendingReply, selection: Selection): boolean {
+    let admitted: PendingReply | null
+    if (isChat(item)) {
+      admitted = this.mergeChat(item, selection)
+      if (!admitted) return false
     } else {
-      const admitted = this.mergeChat(decision)
-      if (!admitted) {
-        this.recordDiscard(decision, 'pending_lower_priority')
-        return false
+      this.transfer([item.selected], null, selection)
+      admitted = this.mergePaid(item)
+      if (!admitted) return true
+    }
+    this.insert(admitted)
+    if (this.items.length <= replyLimits.pending && this.items.filter(isChat).length <= replyLimits.chats) return true
+    const last = this.items[this.items.length - 1]
+    this.discard(last, isChat(item) && last !== admitted ? 'pending_replaced' : 'pending_lower_priority')
+    return last !== admitted || (!isChat(item) && item !== admitted)
+  }
+
+  private admitWindow(batch: PendingReply[], selection: Selection): PendingReply[] {
+    const live: PendingReply[] = []
+    for (const item of batch) {
+      if (!isChat(item)) this.finishPeers(item.peers, item.selected)
+      if (this.prune(item, selection.now, this.revoked))
+        live.push(isChat(item) ? this.pick(item, selection.rank)! : item)
+    }
+    return live
+  }
+
+  // Preempt once for the whole admitted batch. An invalid primary cannot
+  // mask an accepted sibling, including a partial gift merge at capacity.
+  receive(batch: PendingReply[], mode: WindowMode, selection: Selection) {
+    const live = this.admitWindow(batch, selection)
+    if (mode === 'llm_auth' || mode === 'shutdown') {
+      if (mode === 'llm_auth' && live.length) this.metrics.count('drop.llm_auth')
+      for (const item of live) {
+        if (mode === 'llm_auth') this.metrics.traces.note(item.selected, 'llm_auth')
+        if (isChat(item)) this.finishPeers(item.candidates.groups(), item.selected)
+        this.settle(item.selected, mode === 'llm_auth' ? 'failed' : 'cancelled')
       }
-      decision = admitted
+      return { ready: null, admitted: false }
     }
-    this.insert(decision)
-    if (this.items.length > replyLimits.pending ||
-        this.items.filter(item => item.priority < 3).length > replyLimits.chats) {
-      const last = this.items[this.items.length - 1]
-      this.discard(last, !paid && last !== decision ? 'pending_replaced' : 'pending_lower_priority')
-      return partlyMerged || last !== decision
+
+    const direct = mode === 'start' ? live.shift() : undefined
+    const ready = direct ? this.automatic(direct, selection) : null
+    if (direct && !ready) {
+      this.metrics.count('drop.recent_viewer')
+      if (isChat(direct)) this.finishPeers(direct.candidates.groups(), direct.selected)
+      this.metrics.traces.finish(direct.selected, 'recent_viewer')
     }
-    return true
+    if (ready && ready.selected !== direct?.selected) this.metrics.traces.note(ready.selected, 'selected')
+    let admitted = false
+    for (const item of live) if (this.enqueue(item, selection)) admitted = true
+    return { ready, admitted }
+  }
+
+  requeue(decision: Decision, selection: Selection): void {
+    if (decision.kind !== 'paid') throw new Error('Only unplayed paid replies can retry')
+    if (this.prune(decision, selection.now, this.revoked)) this.enqueue({ ...decision, id: randomUUID() }, selection)
   }
 }

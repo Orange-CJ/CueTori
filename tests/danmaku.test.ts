@@ -6,8 +6,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { OperatorStatus, WorldEvent } from '../contracts/index'
 import { budgetMs, initial, replyLimits } from '../contracts/index'
-import { Window, priority, type WindowCandidate } from '../server/Window'
+import { Window, priority } from '../server/Window'
 import { ReplyQueue } from '../server/ReplyQueue'
+import { isChat } from '../server/ReplyCandidates'
+import { waitingWindow } from './fixtures/turn'
 import { TurnCoordinator } from '../server/TurnCoordinator'
 import { PlaybackSession } from '../server/PlaybackSession'
 import { Metrics } from '../server/Metrics'
@@ -48,8 +50,12 @@ test('Window deduplicates IDs, enforces priority ordering, and compresses duplic
 
 test('a viewer changing their message or sending SC does not erase another viewer asking the same question', () => {
   for (const uid of ['a', 'b']) for (const paid of [false, true]) {
-    const result: WindowCandidate[] = []
-    const win = new Window(new Metrics(), d => result.push(d.selected, ...d.others), () => false)
+    const result: WorldEvent[] = []
+    const win = new Window(new Metrics(), d => {
+      const groups = isChat(d) ? d.candidates.groups().filter(group => !group.includes(d.selected)) : d.peers
+      assert.ok(groups.every(group => group.length === 1))
+      result.push(d.selected, ...groups.flat())
+    }, () => false)
     win.accept(makeEvent({ uid: 'host', id: 'mention', tags: ['mention'], text: '@主播 你好' }))
     for (const viewer of ['a', 'b'])
       win.accept(makeEvent({ uid: viewer, id: viewer, text: '小店几点打烊？' }))
@@ -57,7 +63,6 @@ test('a viewer changing their message or sending SC does not erase another viewe
     win.flush()
     assert.equal(result[0].id, paid ? 'next' : 'mention')
     assert.deepEqual(result.map(row => row.id).sort(), [uid === 'a' ? 'b' : 'a', 'mention', 'next'])
-    assert.ok(result.every(row => !row.group?.length))
     win.close()
   }
 })
@@ -66,12 +71,14 @@ test('repeated questions retain one source per known viewer and discard counts e
   const removed: string[] = []
   const win = new Window(new Metrics(), d => {
     assert.equal(d.selected.id, 'mention')
-    assert.deepEqual(d.others.map(e => [e.id, e.group?.map(peer => peer.id)]), [['preferred', ['preferred', 'peer']]])
-    const queue = new ReplyQueue(new Metrics(), event => win.releasePaid(event))
-    queue.enqueue(d)
-    queue.revoke(new Set(['preferred']))
-    assert.equal(queue.head?.selected.id, 'mention')
-    assert.deepEqual(queue.head?.others.map(peer => peer.id), ['peer'])
+    assert.ok(isChat(d))
+    assert.deepEqual(d.candidates.groups().map(group => group.map(peer => peer.id)), [['mention'], ['preferred', 'peer']])
+    const queue = new ReplyQueue(new Metrics(), win.inputs, win.viewers, () => false)
+    queue.receive([d], 'wait', queue.refresh(d.decidedAt))
+    queue.revoke(new Set(['preferred']), performance.now())
+    assert.ok(queue.head && isChat(queue.head))
+    assert.equal(queue.head.selected.id, 'mention')
+    assert.deepEqual(queue.head.candidates.events.map(peer => peer.id), ['mention', 'peer'])
   }, () => false)
   win.onActivity(() => false, undefined, (e, reason) => {
     assert.equal(reason, 'cancelled')
@@ -296,7 +303,7 @@ test('only positive gold gifts receive paid priority and settlement on either in
   const bridgeGift = (coins: object) => normalizeWorld({
     kind: 'gift', id: 'g', open_id: 'viewer', nickname: '观众', giftName: '小心心', count: 1, ...coins,
   }, 1, 'blivechat-open', '123', makeDummyConfig())!
-  const queue = new ReplyQueue(new Metrics(), null)
+  const { queue } = waitingWindow()
   for (const gift of [
     webGift('silver', '1', { coin_type: 'silver', total_coin: 100 }),
     webGift('unknown', '1', { total_coin: 100 }),
@@ -321,9 +328,7 @@ test('only positive gold gifts receive paid priority and settlement on either in
 })
 
 test('free gift bursts cannot displace questions within a window or across queued windows', () => {
-  const metrics = new Metrics()
-  const queue = new ReplyQueue(metrics, event => win.releasePaid(event))
-  const win = new Window(metrics, d => queue.enqueue(d), () => false)
+  const { queue, window: win } = waitingWindow()
   const free = (i: number, uid = String(i + 100)) =>
     webGift('free-' + i, uid, { coin_type: 'silver', total_coin: 100 }, '小心心' + i)
   const question = makeEvent({ uid: '42', text: '明天几点开播？' })
@@ -346,17 +351,22 @@ test('free gift bursts cannot displace questions within a window or across queue
   win.close()
 })
 
-test('free gifts expire as chat and never count towards a paid combo from the same viewer', () => {
-  const queue = new ReplyQueue(new Metrics(), null)
+test('free gifts expire as chat and never count towards a paid combo from the same viewer', t => {
+  t.mock.method(performance, 'now', () => 10)
+  const { queue, window } = waitingWindow()
   const free = webGift('free', '42', { coin_type: 'silver', total_coin: 100 })
   const paid = webGift('paid', '42', { coin_type: 'gold', total_coin: 100 })
-  const enqueue = (selected: WorldEvent) =>
-    queue.enqueue({ id: selected.id, selected, priority: priority(selected), arrived: 10, others: [] })
-  assert.ok(enqueue(free))
+  const enqueue = (selected: WorldEvent) => {
+    window.accept(selected)
+    window.flush()
+  }
+  enqueue(free)
+  assert.equal(queue.head?.selected, free)
   assert.equal(queue.nextExpiry, 10 + replyLimits.chatMs)
-  assert.ok(enqueue(paid))
+  enqueue(paid)
+  assert.equal(queue.head?.selected, paid)
   enqueue(webGift('next', '42', { coin_type: 'silver', total_coin: 100 }))
-  queue.expire(10 + replyLimits.chatMs)
+  queue.refresh(10 + replyLimits.chatMs)
   assert.equal(queue.count, 1)
   assert.equal(queue.head?.selected.text, '送出 辣条 ×1')
   assert.equal(queue.nextExpiry, 10 + replyLimits.paidMs)
@@ -364,45 +374,50 @@ test('free gifts expire as chat and never count towards a paid combo from the sa
   assert.deepEqual(queue.snapshot(null, false).recentPaid.map(item => item.outcome), ['cancelled'])
 })
 
-test('gift combos retain their FIFO position and take the latest peer window and expiry', () => {
-  const queue = new ReplyQueue(new Metrics(), null)
-  const gift = (id: string, uid: string, arrived: number) => ({
-    id, arrived, decidedAt: arrived + 1, priority: 3,
-    selected: makeEvent({ id, uid, ts: arrived, tags: ['gift'], text: '送出 玫瑰 ×1' }),
-    others: [makeEvent({ id: 'peer-' + id })],
-  })
-  queue.enqueue(gift('first', 'a', 100))
-  queue.enqueue(gift('second', 'b', 200))
-  queue.enqueue(gift('combo', 'a', 300))
-  assert.deepEqual(queue.snapshot(null, false).waiting.map(row => row.id), ['first', 'second'])
+test('gift combos retain their FIFO position and take the latest peer window and expiry', t => {
+  let now = 0
+  t.mock.method(performance, 'now', () => now)
+  const { queue, window } = waitingWindow()
+  const gift = (id: string, uid: string, arrived: number) => {
+    now = arrived
+    window.accept(makeEvent({ id, uid, ts: arrived, tags: ['gift'], text: '送出 玫瑰 ×1' }))
+    window.accept(makeEvent({ id: 'peer-' + id }))
+    now++
+    window.flush()
+    return queue.snapshot(null, false).waiting.at(-1)!.id
+  }
+  const first = gift('first', 'a', 100)
+  const second = gift('second', 'b', 200)
+  gift('combo', 'a', 300)
+  assert.deepEqual(queue.snapshot(null, false).waiting.map(row => row.id), [first, second])
+  assert.ok(queue.head && !isChat(queue.head))
   assert.equal(queue.head?.selected.text, '送出 玫瑰 ×2')
   assert.equal(queue.head?.arrived, 300)
   assert.equal(queue.head?.decidedAt, 301)
-  assert.equal(queue.head?.others[0].id, 'peer-combo')
-  queue.expire(200 + replyLimits.paidMs)
+  assert.equal(queue.head.peers[0][0].id, 'peer-combo')
+  queue.refresh(200 + replyLimits.paidMs)
   assert.equal(queue.count, 1)
-  assert.equal(queue.head?.id, 'first')
-  queue.expire(300 + replyLimits.paidMs)
+  assert.equal(queue.head?.id, first)
+  queue.refresh(300 + replyLimits.paidMs)
   assert.equal(queue.count, 0)
 
   // Retrying a taken gift can merge it into a later combo after a same-window peer.
-  const original = gift('old', 'a', 400)
-  const peer = gift('peer', 'b', 400)
-  queue.enqueue(original)
-  queue.enqueue(peer)
+  const original = queue.find(gift('old', 'a', 400))!
+  const peer = queue.find(gift('peer', 'b', 400))!
+  assert.ok(!isChat(original))
   queue.take(original)
-  queue.enqueue(gift('new', 'a', 500))
-  queue.enqueue({ ...original, id: 'retry' })
+  const newer = gift('new', 'a', 500)
+  queue.requeue(original, queue.refresh(now))
   assert.equal(queue.head?.selected.id, 'new')
   assert.equal(queue.head?.selected.text, '送出 玫瑰 ×2')
   queue.pin(peer, true)
-  assert.equal(queue.head?.id, 'peer')
+  assert.equal(queue.head?.id, peer.id)
   queue.pin(peer, false)
-  assert.equal(queue.head?.id, 'new')
-  queue.expire(400 + replyLimits.paidMs)
+  assert.equal(queue.head?.id, newer)
+  queue.refresh(400 + replyLimits.paidMs)
   assert.equal(queue.count, 1)
-  assert.equal(queue.head?.others[0].id, 'peer-new')
-  queue.expire(500 + replyLimits.paidMs)
+  assert.equal(queue.head.peers[0][0].id, 'peer-new')
+  queue.refresh(500 + replyLimits.paidMs)
   assert.equal(queue.count, 0)
 })
 
@@ -430,7 +445,7 @@ test('TurnCoordinator rate limits preemption without changing gift and guard rep
   t.after(() => { coordinator.close(); window.close() })
   const internal = coordinator as any
   const runs: string[] = []
-  internal.run = async (decision: { id: string }) => { runs.push(decision.id) }
+  internal.run = async (decision: { selected: WorldEvent }) => { runs.push(decision.selected.id) }
 
   const active = (id: string) => {
     internal.active = { decision: { id, priority: 0, selected: makeEvent({ id }) }, started: now,
@@ -438,14 +453,15 @@ test('TurnCoordinator rate limits preemption without changing gift and guard rep
   }
   const schedule = (id: string, uid: string, tag: WorldEvent['tags'][number]) => {
     const event = makeEvent({ id, uid, tags: [tag], text: id })
-    coordinator.schedule({ id, arrived: now, selected: event, others: [], priority: priority(event) })
+    window.accept(event)
+    window.flush()
   }
 
   active('first')
   schedule('mention', '1001', 'mention')
   schedule('guard-upgrade', '1001', 'guard')
   assert.deepEqual(cutoffs, ['first'])
-  assert.equal(internal.pending.id, 'guard-upgrade')
+  assert.equal(internal.pending.selected.id, 'guard-upgrade')
 
   internal.queue.clear('operator')
   now += 1000
@@ -453,7 +469,7 @@ test('TurnCoordinator rate limits preemption without changing gift and guard rep
   schedule('keyword', '1003', 'keyword')
   schedule('gift', '1002', 'gift')
   assert.deepEqual(cutoffs, ['first'])
-  assert.equal(internal.pending.id, 'gift')
+  assert.equal(internal.pending.selected.id, 'gift')
   internal.active = null
   internal.scheduleNextPending()
   assert.deepEqual(runs, ['gift'])
@@ -462,7 +478,7 @@ test('TurnCoordinator rate limits preemption without changing gift and guard rep
   active('third')
   schedule('guard', '1001', 'guard')
   assert.deepEqual(cutoffs, ['first'])
-  assert.equal(internal.pending.id, 'guard')
+  assert.equal(internal.pending.selected.id, 'guard')
   internal.active = null
   internal.scheduleNextPending()
   assert.deepEqual(runs, ['gift', 'guard'])
@@ -472,7 +488,7 @@ test('TurnCoordinator rate limits preemption without changing gift and guard rep
   assert.deepEqual(cutoffs, ['first', 'fourth'])
   assert.equal(metrics.counters.get('priority.interrupt_rate_limited'), 3)
   internal.active = null
-  assert.deepEqual(coordinator.operatorStatus.waiting.map(item => item.id), ['fresh-mention', 'keyword'])
+  assert.deepEqual(coordinator.operatorStatus.waiting.map(item => item.text), ['fresh-mention', 'keyword'])
   now += 15_000
   internal.scheduleNextPending()
   assert.deepEqual(runs, ['gift', 'guard'])
@@ -483,21 +499,22 @@ test('TurnCoordinator rate limits preemption without changing gift and guard rep
   active('fifth')
   schedule('old-sc', '1002', 'sc')
   schedule('new-gift', '1004', 'gift')
-  assert.equal(internal.pending.id, 'old-sc')
+  assert.equal(internal.pending.selected.id, 'old-sc')
   assert.deepEqual(cutoffs, ['first', 'fourth'])
   assert.equal(internal.viewerPriorityInterrupts.has('1004'), false)
 
   internal.queue.clear('operator')
   internal.mutedUntil = now + 30000
   schedule('during-backoff', '1005', 'sc')
-  assert.equal(internal.pending.id, 'during-backoff')
+  assert.equal(internal.pending.selected.id, 'during-backoff')
   assert.deepEqual(cutoffs, ['first', 'fourth'])
   assert.equal(internal.viewerPriorityInterrupts.has('1005'), false)
   assert.equal(statuses.at(-1)?.current?.id, 'fifth')
   await coordinator.handleCommand({ type: 'BARGE_IN', requestId: 'cut', scope: 'current' })
   assert.equal(statuses.at(-1)?.current, null)
   assert.equal(statuses.at(-1)?.busy, true)
-  assert.equal(statuses.at(-1)?.waiting[0].id, 'during-backoff')
+  assert.equal(statuses.at(-1)?.waiting[0].id, internal.pending.id)
+  assert.equal(statuses.at(-1)?.waiting[0].text, 'during-backoff')
 })
 
 test('Web SC creation and deletion share one business key and retain the token and digest fallbacks', () => {

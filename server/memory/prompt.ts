@@ -12,6 +12,7 @@ const questionKey = (text: string, kind?: ChatPair['kind']) => {
 
 export interface LiveTurn {
   at: number
+  includesReply: boolean
   topic?: string
   activity?: string
   questions: { id: string; text: string }[]
@@ -62,8 +63,10 @@ function recentDiscussion(
     if (!live) continue
     if (live.at < cutoff || (live.topic ?? '') !== (settings.streamTopic ?? '') ||
         (live.activity ?? '') !== (settings.streamActivity ?? '')) break
-    if (pair.kind === 'chat' || pair.kind === 'sc') answered.add(questionKey(pair.ask, pair.kind))
-    if (idle && pair.kind === 'chat') lastHostReply ??= pair.said
+    if (live.includesReply) {
+      if (pair.kind === 'chat' || pair.kind === 'sc') answered.add(questionKey(pair.ask, pair.kind))
+      if (idle && pair.kind === 'chat') lastHostReply ??= pair.said
+    }
     for (const q of live.questions) {
       const key = questionKey(q.text)
       if (!key || answered.has(key)) continue

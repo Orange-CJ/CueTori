@@ -21,7 +21,8 @@ import { LiveReply } from './turn/LiveReply'
 import { LocalSpeech } from './turn/LocalSpeech'
 import type { ActiveTurn, CoordinatorDeps, PlaybackHost } from './turn/types'
 import { PlaybackSession } from './PlaybackSession'
-import { finishPeers, priority, prunePeers, sealGift, type Decision, type Window } from './Window'
+import type { Window } from './Window'
+import { priority, type Decision, type PaidReply, type PendingReply, type Selection } from './ReplyCandidates'
 import { ReplyQueue } from './ReplyQueue'
 import type { StandaloneWSServer } from './StandaloneWSServer'
 import { normalizeEventId } from './types'
@@ -37,7 +38,7 @@ export class TurnCoordinator {
   private readonly commands: OperatorCommands
   private hub!: Pick<StandaloneWSServer, 'publish' | 'updateSettings' | 'updateStageState'>
   private window!: Window
-  private readonly queue: ReplyQueue
+  private queue!: ReplyQueue
   private lastPriorityInterrupt = -Infinity
   private viewerPriorityInterrupts = new Map<string, number>()
   private active: ActiveTurn | null = null
@@ -59,11 +60,6 @@ export class TurnCoordinator {
   private readonly getLlmKey: () => string | undefined
 
   constructor(private readonly deps: CoordinatorDeps) {
-    this.queue = new ReplyQueue(
-      deps.metrics,
-      event => this.window.releasePaid(event),
-      event => this.window.effectivePriority(event, performance.now(), this.active?.decision.selected.uid),
-    )
     this.mood = { ...deps.initialSettings.mood_baseline }
     this.getLlmKey = deps.getLlmKey ?? (() => llmApiKey(deps.config))
     this.commands = new OperatorCommands(deps, {
@@ -116,10 +112,11 @@ export class TurnCoordinator {
         if (!key && !this.deps.replyProvider) this.deps.metrics.faults.add('llm_http')
         return key
       },
-      refreshPeers: decision => this.refreshPeers(decision),
+      refreshPeers: decision => this.queue.refreshPeers(decision),
       authFailed: turn => {
         this.httpAuthBlocked = true
         if (this.llmAuthBlocked) {
+          this.refreshPending(performance.now())
           this.queue.clear('llm_auth')
           if (this.pendingTimer !== null) {
             clearTimeout(this.pendingTimer)
@@ -137,11 +134,12 @@ export class TurnCoordinator {
     })
   }
 
-  private get pending(): Decision | null { return this.queue.head }
+  private get pending(): PendingReply | null { return this.queue.head }
 
   attach(hub: Pick<StandaloneWSServer, 'publish' | 'updateSettings' | 'updateStageState'>, window: Window): void {
     this.hub = hub
     this.window = window
+    this.queue = new ReplyQueue(this.deps.metrics, window.inputs, window.viewers, this.deps.context.isEventRevoked)
     this.window.onActivity?.(this.noteViewerActivity, () => this.resetIdleTimer(), (event, reason) => {
       if (reason === 'cancelled') this.deps.metrics.count('drop.window_cancelled')
       this.queue.recordOutcome(event, reason)
@@ -158,7 +156,7 @@ export class TurnCoordinator {
 
   private preemptIdle(now: number): void {
     const turn = this.preemptibleTurn
-    if (!turn?.decision.proactive || this.shuttingDown || this.llmAuthBlocked || this.queue.paused || now < this.resumeAt) return
+    if (turn?.decision.kind !== 'idle' || this.shuttingDown || this.llmAuthBlocked || this.queue.paused || now < this.resumeAt) return
     this.deps.metrics.count('idle.preempted')
     this.interrupt('priority')
   }
@@ -352,9 +350,8 @@ export class TurnCoordinator {
     return 'start'
   }
 
-  private refreshPending(now: number): void {
-    this.queue.expire(now)
-    if (this.pending) this.queue.removeRevoked(this.deps.context.isEventRevoked)
+  private refreshPending(now: number, operatorId?: string) {
+    return this.queue.refresh(now, this.active?.decision.selected.uid, operatorId)
   }
 
   private controlQueue(action: QueueAction): string | null {
@@ -371,7 +368,7 @@ export class TurnCoordinator {
       return null
     }
     const now = performance.now()
-    this.refreshPending(now)
+    const selection = this.refreshPending(now, action.id)
     const item = this.queue.find(action.id)
     if (!item) return '该条已处理或已过期'
     if (action.op === 'reply') {
@@ -380,14 +377,14 @@ export class TurnCoordinator {
       if (gate !== 'start') return '模型暂不可用'
       this.deps.metrics.traces.note(item.selected, 'reply')
       this.queue.take(item)
-      this.startRun(item)
+      this.startReply(item, selection)
     } else if (action.op === 'skip') {
       this.deps.metrics.traces.note(item.selected, 'skip')
       this.queue.discard(item, 'operator')
     } else {
       this.queue.pin(item, action.op === 'pin')
     }
-    this.scheduleNextPending()
+    this.scheduleNextPending(selection)
     return null
   }
 
@@ -446,11 +443,11 @@ export class TurnCoordinator {
     const idleDecision: Decision = {
       id,
       arrived: now,
+      decidedAt: now,
       priority: -1,
       rank: -1,
-      proactive: true,
-      idleTopic: topic,
-      others: [],
+      kind: 'idle',
+      peers: [],
       selected: {
         source: 'system:idle',
         id: `idle:${id}`,
@@ -478,106 +475,51 @@ export class TurnCoordinator {
     return true
   }
 
-  // Persist removals on the decision so an evicted revocation cannot resurface on retry or in idle questions.
-  private refreshPeers(decision: Decision) {
-    if (decision.others.length)
-      prunePeers(decision, this.deps.context.isEventRevoked, this.deps.metrics)
-    return decision.others
-  }
-
-  schedule = (decision: Decision): void => {
-    const now = performance.now()
-    this.refreshPending(now)
+  schedule = (first: PendingReply, rest: PaidReply[]): void => {
+    const now = first.decidedAt
+    const selection = this.refreshPending(now)
     const gate = this.admission('window', now)
-    if (!decision.proactive) {
-      this.lastActivityAt = now
-      this.clearIdleTimer()
-    }
-    if (gate === 'shutdown' || gate === 'llm_auth') {
-      this.stopFiller(decision.id, 'operator')
-      if (gate === 'llm_auth') this.deps.metrics.count('drop.llm_auth')
-      if (decision.priority < 3) finishPeers(decision, this.deps.metrics)
-      for (const event of [decision.selected, ...decision.others.filter(other => priority(other) >= 3)]) {
-        if (gate === 'llm_auth') this.deps.metrics.traces.note(event, 'llm_auth')
-        this.queue.settle(event, gate === 'llm_auth' ? 'failed' : 'cancelled')
-      }
-      if (gate !== 'shutdown' && decision.priority >= 3) this.publishOperatorStatus()
+    this.lastActivityAt = now
+    this.clearIdleTimer()
+    const mode = gate === 'start' || gate === 'llm_auth' || gate === 'shutdown' ? gate : 'wait'
+    // A stopped filler ID cannot be reused by the device or the stage.
+    if (mode !== 'start' && this.stopFiller(first.id, mode === 'wait' ? 'priority' : 'operator'))
+      first = { ...first, id: randomUUID() }
+    const { ready, admitted } = this.queue.receive([first, ...rest], mode, selection)
+    if (mode === 'shutdown') return
+    if (mode === 'start' && ready?.id !== first.id) this.stopFiller(first.id, 'priority')
+    if (ready) {
+      this.startReply(ready, selection)
+      this.publishOperatorStatus()
       return
     }
-    const paidOthers = decision.others.filter(event => priority(event) >= 3)
-    if (paidOthers.length) decision = { ...decision, others: decision.others.filter(event => priority(event) < 3) }
-    const enqueuePaidOthers = () => {
-      for (const paidEvent of paidOthers) {
-        const prio = priority(paidEvent)
-        const peer: Decision = {
-          id: randomUUID(), selected: paidEvent, others: [],
-          arrived: decision.arrived, ...this.window.paidTiming(paidEvent), decidedAt: decision.decidedAt,
-          priority: prio, rank: prio,
-        }
-        if (this.queue.admitWindow(peer, now, this.deps.context.isEventRevoked)) this.queue.enqueue(peer)
-      }
-    }
-    const candidate = this.queue.admitWindow(decision, now, this.deps.context.isEventRevoked)
-    if (!candidate) {
-      this.stopFiller(decision.id, 'priority')
-      enqueuePaidOthers()
-      this.scheduleNextPending()
-      return
-    }
-    decision = candidate
-    if (gate !== 'start') {
-      // The device and stage reject stopped playback IDs. Keep the original event for revocation.
-      if (this.stopFiller(decision.id, 'priority')) decision = { ...decision, id: randomUUID() }
-      const admitted = this.queue.enqueue(decision)
-      enqueuePaidOthers()
-      const head = this.pending
-      const turn = this.preemptibleTurn
-      if (!this.queue.paused && admitted && head !== null && now >= this.resumeAt && turn !== null) {
-        if (turn.decision.proactive && head.priority >= 0) {
-          this.preemptIdle(now)
-        } else if (
-          head.priority > turn.decision.priority &&
-          now - turn.started < 4000 &&
-          !(turn.decision.priority >= 3 && turn.playback.firstAccepted !== null)
-        ) {
-          if (this.allowPriorityInterrupt(head.selected.uid, now)) {
-            this.deps.metrics.traces.preempt(turn.decision.selected, head.selected)
-            turn.retryUnplayedPaid = true
-            this.interrupt('priority')
-          } else {
-            this.deps.metrics.count('priority.interrupt_rate_limited')
-          }
-        }
-      }
-      this.scheduleNextPending()
-      return
-    }
-    enqueuePaidOthers()
-    const ready = this.autoSelection(decision, now)
-    if (!ready) {
-      this.stopFiller(decision.id, 'priority')
-      finishPeers(decision, this.deps.metrics)
-      this.deps.metrics.traces.finish(decision.selected, 'recent_viewer')
-      this.deps.metrics.count('drop.recent_viewer')
-      this.scheduleNextPending()
-      return
-    }
-    this.startRun(ready)
-    this.publishOperatorStatus()
+    if (admitted) this.preemptForPending(now)
+    this.scheduleNextPending(selection)
   }
 
-  // The previous reply can settle while this decision is still in the window or queue.
-  private autoSelection(decision: Decision, now: number): Decision | null {
-    return this.queue.autoSelection(decision, event =>
-      priority(event) === 0 && this.window.isCoolingDown(event.uid, now) ? null : this.window.effectivePriority(event, now))
+  private preemptForPending(now: number): void {
+    const head = this.pending
+    const turn = this.preemptibleTurn
+    if (!head || !turn || this.queue.paused || now < this.resumeAt) return
+    if (turn.decision.kind === 'idle') return this.preemptIdle(now)
+    if (head.priority <= turn.decision.priority || now - turn.started >= 4000 ||
+        (turn.decision.priority >= 3 && turn.playback.firstAccepted !== null)) return
+    if (!this.allowPriorityInterrupt(head.selected.uid, now)) {
+      this.deps.metrics.count('priority.interrupt_rate_limited')
+      return
+    }
+    this.deps.metrics.traces.preempt(turn.decision.selected, head.selected)
+    turn.retryUnplayedPaid = true
+    this.interrupt('priority')
+  }
+
+  private startReply(item: PendingReply, selection: Selection): void {
+    this.lastActivityAt = selection.now
+    this.clearIdleTimer()
+    this.startRun(this.queue.launch(item, selection, this.commands.discussionStartedAt))
   }
 
   private startRun(decision: Decision): void {
-    sealGift(decision.selected, this.deps.metrics)
-    if (decision.priority < 3) {
-      const now = performance.now()
-      finishPeers(decision, this.deps.metrics, event => this.window.effectivePriority(event, now), this.commands.discussionStartedAt)
-    }
     const run = this.run(decision).catch(error => {
       // The queue owns the terminal trace. A failed attempt may already be queued for retry.
       this.deps.metrics.count('turn.error')
@@ -612,9 +554,8 @@ export class TurnCoordinator {
     const matchesId = (id: string) => idSet.has(normalizeEventId(id))
     const windowRemoved = this.window?.revoke?.(rawIds, id => this.stopFiller(id, 'operator')) ?? 0
     const now = performance.now()
-    this.queue.expire(now)
-    const queueRemoved = this.queue.revoke(idSet, this.deps.context.isEventRevoked)
-    if (this.active) prunePeers(this.active.decision, matchesId, this.deps.metrics)
+    const { removed: queueRemoved, selection } = this.queue.revoke(idSet, now, this.active?.decision.selected.uid)
+    if (this.active) this.queue.refreshPeers(this.active.decision, matchesId)
     const historyRemoved = this.deps.context.revoke(idSet)
     this.deps.replyProvider?.invalidate()
     let activeRemoved = 0
@@ -637,7 +578,7 @@ export class TurnCoordinator {
     const counted = removed > 0 ? removed : historyRemoved > 0 ? 1 : 0
     for (let i = 0; i < counted; i++) this.deps.metrics.count('sc.deleted')
     if (counted > 0) this.deps.observe('danmaku', { type: 'revoked', ids: rawIds, removed: counted })
-    this.scheduleNextPending()
+    this.scheduleNextPending(selection)
   }
 
   private armPendingTimer(at: number): void {
@@ -646,35 +587,21 @@ export class TurnCoordinator {
     this.pendingTimer.unref()
   }
 
-  private scheduleNextPending(): void {
+  private scheduleNextPending(prepared?: Selection): void {
     if (this.pendingTimer !== null) { clearTimeout(this.pendingTimer); this.pendingTimer = null }
     if (this.shuttingDown) return
-    const now = performance.now()
-    this.refreshPending(now)
+    const selection = prepared ?? this.refreshPending(performance.now())
+    const { now } = selection
     if (this.llmAuthBlocked) this.queue.clear('llm_auth')
-    while (this.pending !== null) {
+    if (this.pending) {
       const gate = this.admission('pending', now)
-      if (gate !== 'start') {
+      if (gate === 'start') {
+        const ready = this.queue.next(selection)
+        if (ready) this.startReply(ready, selection)
+      } else {
         const retryAt = gate === 'backoff' ? this.deps.replyProvider?.recover(this.currentSettings.persona) ?? Infinity : Infinity
         this.armPendingTimer(Math.min(gate === 'backoff' ? this.resumeAt : Infinity, retryAt, this.queue.nextExpiry))
-        break
       }
-      const next = this.pending
-      const ready = this.autoSelection(next, now)
-      if (!ready) {
-        this.queue.discard(next, 'recent_viewer')
-        continue
-      }
-      if (ready.selected !== next.selected || ready.rank !== next.rank) {
-        this.queue.replace(next, ready)
-        continue // Promotion can change the queue order.
-      }
-      this.deps.metrics.traces.note(next.selected, 'dequeued')
-      this.queue.take(next)
-      this.lastActivityAt = now
-      this.clearIdleTimer()
-      this.startRun(ready)
-      break
     }
     this.resetIdleTimer()
     this.publishOperatorStatus()
@@ -710,13 +637,12 @@ export class TurnCoordinator {
     if (this.lastFillerId === decision.id) this.lastFillerId = null
     this.active = null
     this.lastActivityAt = performance.now()
+    const selection = this.refreshPending(this.lastActivityAt)
     if (requeue) {
       this.deps.metrics.traces.note(decision.id, 'retry')
-      this.refreshPeers(decision)
-      this.queue.requeue({ ...decision, id: randomUUID() }, this.lastActivityAt)
-    } else if (turn.revoked) this.window.releasePaid(decision.selected)
-    else this.queue.settle(decision.selected, paidOutcome)
-    this.scheduleNextPending()
+      this.queue.requeue(decision, selection)
+    } else this.queue.settle(decision.selected, paidOutcome, turn.revoked)
+    this.scheduleNextPending(selection)
   }
 
   handleCommand = async (frame: ClientFrame, admittedByHub = false) => {
