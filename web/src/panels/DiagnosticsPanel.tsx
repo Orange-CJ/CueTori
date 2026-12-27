@@ -18,7 +18,8 @@ const dropNames: Record<string, string> = {
   'drop.pending_expired': '排队过期', 'drop.pending_lower_priority': '优先级较低',
   'input.blivechat_backpressure': '桥接背压断连次数', 'drop.plugin_filter': '插件过滤',
   'drop.pending_replaced': '候选被替换（轮）', 'drop.operator': '导播取消（轮）',
-  'drop.window_cancelled': '取消聚合（条）', 'queue.discarded_inputs': '队列淘汰涉及输入（含同窗消息）',
+  'drop.window_cancelled': '取消聚合（条）', 'drop.window_overflow': '聚合窗口已满（条）',
+  'queue.discarded_inputs': '队列丢弃（同题去重，付费另计）',
   'drop.llm_auth': '模型鉴权失败', 'bili.dropped': '直连队列丢弃', 'input.delivery_failed': '输入投递失败',
 }
 const messages = {
