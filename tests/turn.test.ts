@@ -12,7 +12,7 @@ import { firstSentence, secondSentence, longSentence, samples, deferred, setupTu
 
 for (const preempt of [false, true]) test('failed initial control releases the paid turn, preempt=' + preempt, async t => {
   const ack = deferred()
-  let fail = true
+  const faults: unknown[] = []
   const turn = await setupTurn(t, (req, res) => {
     req.resume()
     writeDelta(res, firstSentence)
@@ -20,12 +20,12 @@ for (const preempt of [false, true]) test('failed initial control releases the p
   }, {
     cutoffAcknowledged: ack.promise,
     observe(source, event) {
-      if (fail && source === 'hub' && event.type === 'control') {
-        fail = false
-        throw new Error('synthetic initial control failure')
-      }
+      if (source === 'turn' && event.type === 'error') faults.push(event.message)
     },
   })
+  // Fail the actual stage publication. A diagnostic observer is optional.
+  turn.notices.once('control', () => { throw Error('synthetic initial control failure') })
+  turn.notices.once('speak_done', () => { throw Error('synthetic completion failure') })
   const { window, coordinator, metrics } = turn
   window.accept(makeEvent({ tags: ['gift'] }))
   window.flush()
@@ -44,6 +44,7 @@ for (const preempt of [false, true]) test('failed initial control releases the p
   const { busy, recentPaid } = coordinator.operatorStatus
   assert.equal(busy, false)
   assert.equal(metrics.counters.get('turn.error'), 1)
+  assert.deepEqual(faults, ['Error: synthetic initial control failure'])
   assert.deepEqual(recentPaid.map(row => [row.kind, row.outcome, metrics.traces.read(row.id)?.outcome]),
     preempt ? [['gift', 'replied', 'replied'], ['sc', 'replied', 'replied']] : [['gift', 'failed', 'failed']])
   assert.deepEqual(turn.events.flatMap(e => e.type === 'speak_done' ? [e.ok] : []), preempt ? [false, true, true] : [false])

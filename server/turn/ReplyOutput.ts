@@ -4,6 +4,7 @@ import { SentenceStream } from '../SentenceStream'
 import { TurnTextStream } from '../TurnTextStream'
 import type { TurnWatchdog } from '../TurnWatchdog'
 import { TTSPipeline } from '../TTSPipeline'
+import { notify, notifyTrace } from '../types'
 import type { ActiveTurn, ReplyContext, ReplyDeps, ReplyHost } from './types'
 
 /** Captions and synthesis share the safety gate, but audio failure alone must not stop captions. */
@@ -48,7 +49,7 @@ export class ReplyOutput {
       blockedReply: this.deps.config.blockedReply,
       emitText: visible => this.host.emit({ type: 'control', ...this.control(), text_chunk: visible }),
       onBlocked: () => {
-        this.deps.metrics.traces.note(decision.id, 'blocked')
+        notifyTrace(this.deps.metrics.traces, decision.id, 'blocked')
         this.deps.metrics.count('safety.blocked')
         this.deps.observe('safety', { type: 'blocked', id: decision.id })
       },
@@ -123,15 +124,16 @@ export class ReplyOutput {
     const failAudio = (error: unknown) => {
       if (failure) return
       failure = { cause: error }
-      traces.note(decision.id, 'audio_error')
-      recap.alert('audioError', session)
-      console.error('audio.pipeline', String(error))
-      if (playback.firstPcm !== null || this.host.hasFiller(decision.id)) void turn.playback.cutoff()
+      if (playback.firstPcm !== null || this.host.hasFiller(decision.id)) void playback.cutoff()
       sentences.cancel()
+      console.error('audio.pipeline', String(error))
+      notifyTrace(traces, decision.id, 'audio_error')
+      notify('turn.audioError', () => recap.alert('audioError', session))
     }
     pipeline.failure.addEventListener('abort', () => failAudio(pipeline.failure.reason), { once: true })
     const audio = playback.pump(pipeline, sentences, this.host.pendingCutoff, at => {
-      if (watchdog.firstToken !== null) this.deps.metrics.sample('firstTokenToPcm', at - watchdog.firstToken)
+      const { firstToken } = watchdog
+      if (firstToken !== null) notify('turn.firstTokenToPcm', () => this.deps.metrics.sample('firstTokenToPcm', at - firstToken))
     }).then(submitted => {
       if (!submitted) failAudio(new Error('device lost during audio submission'))
     }).catch(failAudio)
@@ -151,7 +153,7 @@ export class ReplyOutput {
       if (playback.firstPcm === null && this.host.hasFiller(decision.id)) await playback.cutoff()
       const finished = await playback.finish(pipeline)
       if (!playback.ended && !playback.stopped && playback.firstPcm !== null &&
-          !pipeline.playbackSignal.aborted && !failure) recap.alert('audioError', session)
+          !pipeline.playbackSignal.aborted && !failure) notify('turn.audioError', () => recap.alert('audioError', session))
       return finished && !failure
     }
 

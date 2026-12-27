@@ -13,6 +13,34 @@ import { baseSettings, makeDummyConfig, makeEvent } from './fixtures'
 import { writeDelta, finishStream, useTestKey } from './fixtures/sse'
 import { firstSentence, samples, deferred, setupTurn } from './fixtures/turn'
 
+for (const demo of [false, true]) for (const setupFails of [false, true]) {
+  test(`local completion publication preserves playback and setup errors, demo=${demo}, setupFails=${setupFails}`, async t => {
+    const errors = t.mock.method(console, 'error', () => {})
+    const reported: unknown[] = []
+    const { notices, coordinator, metrics, events } = await setupTurn(t, () => assert.fail('unexpected model request'), {
+      observe(source, event) {
+        if (source === 'demo' && event.type === 'error') reported.push(event.message)
+      },
+    })
+    if (setupFails) notices.once('control', () => { throw Error('setup failure') })
+    notices.once('speak_done', () => { throw Error('completion failure') })
+    if (demo) {
+      await coordinator.handleDemo({ type: 'speak', text: firstSentence, emotion: 'neutral' })
+      await coordinator.waitForActiveTurn()
+      assert.deepEqual(reported, setupFails ? ['Error: setup failure'] : [])
+      assert.equal(metrics.faults.has('tts_sentence'), setupFails)
+    } else {
+      await coordinator.handleCommand({ type: 'PREVIEW', voice: 'bench', requestId: 'preview' })
+      const ack = events.find(event => event.type === 'ack')!
+      assert.equal(ack.ok, !setupFails)
+      if (setupFails) assert.match(ack.message, /setup failure/)
+    }
+    assert.deepEqual(events.flatMap(event => event.type === 'speak_done' ? [event.ok] : []), [!setupFails])
+    assert.match(errors.mock.calls.flatMap(call => call.arguments).join(' '), /completion failure/)
+    assert.ok(!coordinator.operatorStatus.busy)
+  })
+}
+
 test('TurnCoordinator PREVIEW with zero PCM output emits speak_done ok=false and ack ok=false', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'vtuber-preview-zero-'))
   try {
@@ -160,7 +188,9 @@ for (const demo of [false, true]) for (const phase of ['control', 'speak_done'] 
       window.flush()
       throw new Error('local notification failed')
     })
-    await assert.rejects(coordinator.playLocal('local', firstSentence, 'bench', 'neutral', demo), /local notification failed/)
+    const playback = coordinator.playLocal('local', firstSentence, 'bench', 'neutral', demo)
+    if (phase === 'control') await assert.rejects(playback, /local notification failed/)
+    else assert.equal(await playback, true)
     await new Promise<void>(resolve => setImmediate(resolve))
     assert.ok(released)
     await coordinator.waitForActiveTurn()

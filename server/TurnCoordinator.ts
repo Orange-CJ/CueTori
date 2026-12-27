@@ -25,7 +25,7 @@ import type { PrepareWindow, Window, WindowBatch } from './Window'
 import { priority, type Decision, type PendingReply, type Selection } from './ReplyCandidates'
 import { ReplyQueue, type QueueChange } from './ReplyQueue'
 import type { StandaloneWSServer } from './StandaloneWSServer'
-import { normalizeEventId } from './types'
+import { normalizeEventId, notify, notifyTrace } from './types'
 
 export { parseRetryAfterMs } from './retryAfter'
 export type { CoordinatorDeps } from './turn/types'
@@ -59,7 +59,14 @@ export class TurnCoordinator {
   private readonly live: LiveReply
   private readonly getLlmKey: () => string | undefined
 
-  constructor(private readonly deps: CoordinatorDeps) {
+  private readonly deps: CoordinatorDeps
+
+  constructor(input: CoordinatorDeps) {
+    const deps: CoordinatorDeps = {
+      ...input,
+      observe: (source, event) => notify('turn.observe.' + source, () => input.observe(source, event)),
+    }
+    this.deps = deps
     this.mood = { ...deps.initialSettings.mood_baseline }
     this.getLlmKey = deps.getLlmKey ?? (() => llmApiKey(deps.config))
     this.commands = new OperatorCommands(deps, {
@@ -231,7 +238,7 @@ export class TurnCoordinator {
 
   private emitSpeakDone(result: ServerPayloads['speak_done']): void {
     if (result.ok) this.deps.metrics.faults.delete('tts_sentence')
-    this.emit({ type: 'speak_done', ...result })
+    notify('turn.speak_done', () => this.emit({ type: 'speak_done', ...result }))
   }
 
   notePlayback(id: string, ts: number, index?: number): void {
@@ -241,9 +248,10 @@ export class TurnCoordinator {
 
   emit = (event: Payload<ServerPayloads>, audience: 'stage' | 'operator' | 'all' = 'all'): void => {
     if (event.type === 'playback_start') this.notePlayback(event.id, event.ts, event.index)
-    this.hub.publish(event, audience)
+    const published = this.hub.publish(event, audience)
     this.deps.observe('hub', { ...event })
     if (event.type === 'playback_start') this.local.onPlaybackStart(event.id)
+    return published
   }
 
   canTriggerFiller = (id: string): boolean => {
@@ -280,7 +288,7 @@ export class TurnCoordinator {
         return
       }
       if (reason === 'operator' && !this.active.revoked)
-        this.deps.metrics.traces.note(this.active.decision.selected, reason)
+        notifyTrace(this.deps.metrics.traces, this.active.decision.selected, reason)
       if (this.lastFillerId === this.active.decision.id) this.lastFillerId = null
       this.active.abort.abort()
       void this.active.playback.cutoff()
@@ -513,12 +521,7 @@ export class TurnCoordinator {
       // The queue owns the terminal trace. A failed attempt may already be queued for retry.
       this.deps.metrics.count('turn.error')
       console.error(JSON.stringify({ type: 'turn.error', id: decision.id, message: String(error) }))
-      try {
-        this.deps.observe('turn', { type: 'error', id: decision.id, message: String(error) })
-      } catch (reportError) {
-        // The observer itself may have failed during setup. Keep the tracked run awaitable.
-        console.error('turn.observe', decision.id, String(reportError))
-      }
+      this.deps.observe('turn', { type: 'error', id: decision.id, message: String(error) })
     }).finally(() => {
       // run() can start the next turn before this promise settles.
       if (this.activeRun === run) this.activeRun = null
@@ -666,7 +669,7 @@ export class TurnCoordinator {
     this.window?.changed?.()
     this.lastActivityAt = performance.now()
     if (requeue) {
-      this.deps.metrics.traces.note(decision.id, 'retry')
+      notifyTrace(this.deps.metrics.traces, decision.id, 'retry')
       this.scheduleNextPending({ op: 'retry', decision }, this.lastActivityAt)
     } else {
       this.queue.settle(decision, paidOutcome, turn.revoked)

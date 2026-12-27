@@ -1,6 +1,26 @@
 import type { AudioChunk, EmotionTag, MemoryChatPair, Message, Payload, ReplyItem, Sentence, ServerPayloads, StreamEvent, WorldEvent } from '../contracts/index'
+import type { TraceRecorder } from './TraceRecorder'
+
 export type Submit = (event: Payload<ServerPayloads>, audience?: 'stage' | 'operator' | 'all') => void
 export type Prompt = readonly Message[]
+
+// Optional observers can throw or return a rejected promise even when typed as void.
+// Run synchronous callbacks in order, without making acknowledgements wait for them.
+export function notify(label: string, send: () => unknown): void {
+  const report = (error: unknown) => console.error(label, String(error))
+  try {
+    const result = send()
+    if (result instanceof Promise) void result.catch(report)
+  } catch (error) {
+    report(error)
+  }
+}
+
+// Only for diagnostics. Callers that need a result (e.g. creation of a recap ticket) stay synchronous.
+export function notifyTrace(traces: TraceRecorder | undefined, ...[key, code, fields]: Parameters<TraceRecorder['note']>): void {
+  if (traces) notify('trace.' + code, () => traces.note(key, code, fields))
+}
+
 export class SummaryAuthError extends Error {}
 export class SummaryUnavailable extends Error {
   constructor(message: string, readonly retryAfterMs: number) {

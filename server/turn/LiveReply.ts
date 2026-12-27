@@ -4,7 +4,7 @@ import { ContentSafetyFilter } from '../ContentSafety'
 import type { OperatorCommands } from '../OperatorCommands'
 import type { TTSPipeline } from '../TTSPipeline'
 import type { Window } from '../Window'
-import { viewerKind } from '../types'
+import { notify, notifyTrace, viewerKind } from '../types'
 import { ReplyModel, type ReplyRequest } from './ReplyModel'
 import { ReplyOutput } from './ReplyOutput'
 import { decideReply, shouldRetryPaid, type ReplySettlement } from './ReplySettlement'
@@ -56,7 +56,7 @@ export class LiveReply {
     // A backup failure must not retire an unrelated Astra warmup.
     if (!request.usedFallback && (!ok || text.blocked || turn.revoked || text.clamped)) this.deps.replyProvider?.invalidate()
     if (skip) {
-      traces.note(decision.id, 'skipped', { memory: skip })
+      notifyTrace(traces, decision.id, 'skipped', { memory: skip })
     } else {
       this.deps.context.commit(
         {
@@ -73,7 +73,7 @@ export class LiveReply {
         decision.kind !== 'idle' && ok && decision.selected.tags.includes('chat') ? decision.selected.uid : null,
         { settings, selectedInDiscussion, others: decision.peers.flat() }
       )
-      traces.note(decision.id, 'committed', { memory: delivery })
+      notifyTrace(traces, decision.id, 'committed', { memory: delivery })
     }
     if (decision.kind === 'idle' || turn.revoked) return
     if (settlement.markReplied) window.markReplied(decision.selected)
@@ -110,20 +110,17 @@ export class LiveReply {
     }
     if (decision.kind !== 'idle') this.deps.metrics.recordTurn(timing)
     this.deps.metrics.recap.turn(session, decision.kind === 'idle', timing, decision.arrived, delivery)
-    this.host.emit(
-      {
-        type: 'metrics',
-        id: decision.id,
-        firstTokenMs: firstToken === null ? null : firstToken - turn.started,
-        firstTextMs: firstText === null ? null : firstText - turn.started,
-        usage,
-        cacheHitRate: promptCacheRate(usage),
-        p95Ms: Object.fromEntries(
-          Object.keys(budgetMs).map(key => [key, this.deps.metrics.p95(key)])
-        ) as TurnMetrics['p95Ms'],
-      },
-      'operator'
-    )
+    const metrics: TurnMetrics = {
+      id: decision.id,
+      firstTokenMs: firstToken === null ? null : firstToken - turn.started,
+      firstTextMs: firstText === null ? null : firstText - turn.started,
+      usage,
+      cacheHitRate: promptCacheRate(usage),
+      p95Ms: Object.fromEntries(
+        Object.keys(budgetMs).map(key => [key, this.deps.metrics.p95(key)])
+      ) as TurnMetrics['p95Ms'],
+    }
+    notify('turn.metrics', () => this.host.emit({ type: 'metrics', ...metrics }, 'operator'))
   }
 
   async run(turn: ActiveTurn, window: Pick<Window, 'markReplied' | 'tryFiller'>): Promise<void> {
@@ -143,7 +140,7 @@ export class LiveReply {
         // A provider can still fail after playback. Settle only after both paths have finished.
         const audioOk = await audio.finish()
         const { text } = output
-        if (text.clamped) this.deps.metrics.traces.note(decision.id, 'clamped')
+        if (text.clamped) notifyTrace(this.deps.metrics.traces, decision.id, 'clamped')
         if (playback.stopped) await playback.cutoff()
         const said = playback.confirmedText(audio.pipeline)
         settlement = decideReply(turn, text, {
