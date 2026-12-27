@@ -45,7 +45,7 @@ export class LocalSpeech {
     this.host.emit({ type: 'BARGE_IN', id: turn.id, reason })
   }
 
-  onPlaybackStart(id: string): void {
+  publishDemoCaption(id: string): void {
     const turn = this.current
     if (!turn || turn.id !== id || turn.abort.signal.aborted || turn.demoText === null || turn.captionSent) return
     turn.captionSent = true

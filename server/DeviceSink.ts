@@ -36,7 +36,7 @@ export class DeviceSink {
   private readonly cutoffMs: number
   private readonly workerArgs: readonly string[] | null
   private readonly onWorkerReady?: (pid: number, launchCount: number) => void
-  private readonly onSameEmotionStart?: (id: string, index: number, ts: number) => void
+  private readonly onPlayed?: (id: string, ts: number, index?: number) => void
   ready = false
   fillerReady = false
   get pid(): number {
@@ -60,7 +60,7 @@ export class DeviceSink {
       cutoffMs?: number
       workerArgs?: readonly string[]
       onWorkerReady?: (pid: number, launchCount: number) => void
-      onSameEmotionStart?: (id: string, index: number, ts: number) => void
+      onPlayed?: (id: string, ts: number, index?: number) => void
     } = {}
   ) {
     // A failed stage publication must not be mistaken for a worker protocol error.
@@ -71,7 +71,7 @@ export class DeviceSink {
     this.cutoffMs = timeouts.cutoffMs ?? 2500
     this.workerArgs = timeouts.workerArgs ?? null
     this.onWorkerReady = timeouts.onWorkerReady
-    this.onSameEmotionStart = timeouts.onSameEmotionStart
+    this.onPlayed = timeouts.onPlayed
   }
   start(): void {
     this.metrics.faults.add('device_down')
@@ -165,15 +165,19 @@ export class DeviceSink {
       const end = this.ends.get(e.id)
       if (end !== undefined) end.progressAt = performance.now()
       const index = typeof e.index === 'number' ? e.index : undefined
+      // Every segment advances the owning session before any optional stage projection.
+      if (this.revoked.has(e.id)) return
+      this.onPlayed?.(e.id, e.ts, index)
       const emotion = this.sentenceEmotions.get(`${e.id}#${index ?? 0}`)
       const firstForTurn = !this.startedTurns.has(e.id)
       const submitted = this.submitted.get(e.id)
       this.submitted.delete(e.id)
-      if (!this.revoked.has(e.id) && firstForTurn && submitted !== undefined) {
-        this.metrics.sample('pcmToAudible', performance.now() - submitted + e.latencyMs)
+      if (firstForTurn && submitted !== undefined) {
+        const latency = performance.now() - submitted + e.latencyMs
+        notify('device.pcmToAudible', () => this.metrics.sample('pcmToAudible', latency))
       }
       const emotionChanged = emotion !== undefined && emotion !== this.turnLastEmotion.get(e.id)
-      if (!this.revoked.has(e.id) && (firstForTurn || emotionChanged)) {
+      if (firstForTurn || emotionChanged) {
         this.startedTurns.add(e.id)
         if (this.startedTurns.size > 128) this.startedTurns.delete(this.startedTurns.values().next().value!)
         if (emotion !== undefined) {
@@ -189,9 +193,6 @@ export class DeviceSink {
           ...(index !== undefined ? { index } : {}),
           ...(emotion !== undefined ? { emotion } : {}),
         })
-      } else if (!this.revoked.has(e.id) && index !== undefined && emotion !== undefined) {
-        // A repeated emotion has no new stage transition, but still advances speech history.
-        this.onSameEmotionStart?.(e.id, index, e.ts)
       }
     } else if (e.type === 'cutoff_done') {
       this.queueProgress()

@@ -458,7 +458,7 @@ test('R2-PcmToAudible-Once-Per-Turn: DeviceSink records pcmToAudible once on fir
   const metrics = new Metrics()
   const events: Payload<ServerPayloads>[] = []
   const playedEvents = new EventEmitter()
-  const repeated: [string, number][] = []
+  const played: [string, number | undefined][] = []
   const device = new DeviceSink(
     makeDummyConfig({ python: process.execPath }),
     metrics,
@@ -469,7 +469,7 @@ test('R2-PcmToAudible-Once-Per-Turn: DeviceSink records pcmToAudible once on fir
     () => {},
     null,
     { workerArgs: ['-e', mockWorker], onWorkerReady: () => readyResolve(),
-      onSameEmotionStart: (id, index) => repeated.push([id, index]) }
+      onPlayed: (id, _ts, index) => played.push([id, index]) }
   )
   device.start()
   t.after(() => device.close())
@@ -492,7 +492,7 @@ test('R2-PcmToAudible-Once-Per-Turn: DeviceSink records pcmToAudible once on fir
   assert.equal(await device.submit({ samples: samplePcm, sampleRate: audioFormat.sampleRate },
     { id: 'turn-a', index: 2, text: '第三句', emotion: 'sad' }, signal), true)
   assert.equal(await device.end('turn-a'), true)
-  assert.deepEqual(repeated, [['turn-a', 2]])
+  assert.deepEqual(played, [['turn-a', 0], ['turn-a', 1], ['turn-a', 2]])
 
   assert.equal(events.filter(e => e.type === 'playback_start' && e.id === 'turn-a').length, 2)
   assert.equal(metrics.snapshot().samples.pcmToAudible?.n, 1)

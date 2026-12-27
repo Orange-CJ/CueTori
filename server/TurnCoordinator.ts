@@ -242,15 +242,14 @@ export class TurnCoordinator {
   }
 
   notePlayback(id: string, ts: number, index?: number): void {
-    if (this.active?.decision.id === id && !this.active.abort.signal.aborted)
-      this.active.playback.played(ts, index)
+    const playback = this.active?.playback ?? this.local.playback
+    if (playback?.id === id) playback.played(ts, index)
   }
 
   emit = (event: Payload<ServerPayloads>, audience: 'stage' | 'operator' | 'all' = 'all'): void => {
-    if (event.type === 'playback_start') this.notePlayback(event.id, event.ts, event.index)
     const published = this.hub.publish(event, audience)
     this.deps.observe('hub', { ...event })
-    if (event.type === 'playback_start') this.local.onPlaybackStart(event.id)
+    if (event.type === 'playback_start') this.local.publishDemoCaption(event.id)
     return published
   }
 

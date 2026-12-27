@@ -164,7 +164,7 @@ const device = new DeviceSink(
   audit.renderTapPath,
   {
     onWorkerReady: (pid, count) => audit.onDeviceWorkerReady(pid, count),
-    onSameEmotionStart: (id, index, ts) => coordinator.notePlayback(id, ts, index),
+    onPlayed: (id, ts, index) => coordinator.notePlayback(id, ts, index),
   }
 )
 

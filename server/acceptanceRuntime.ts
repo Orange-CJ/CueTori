@@ -371,7 +371,7 @@ export async function openBench(run: HardwareRun, name: string, capture: boolean
         launches = count
         audit.onDeviceWorkerReady(pid, count)
       },
-      onSameEmotionStart: (id, index, ts) => coordinator.notePlayback(id, ts, index),
+      onPlayed: (id, ts, index) => coordinator.notePlayback(id, ts, index),
     })
   const memory = new MemoryWriter(data => saveMemory(data, state), metrics)
   const summarize = run.requestBudget ? null : run.llm === 'local-sse'

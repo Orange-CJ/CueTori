@@ -39,11 +39,8 @@ test('tracing includes same-emotion playout and only acknowledges a real cutoff 
   metrics.traces.start(event, id)
   let transitions = 0
   const sink = new DeviceSink(makeDummyConfig(), metrics, frame => {
-    if (frame.type === 'playback_start') {
-      transitions++
-      playback.played(frame.ts, frame.index)
-    }
-  }, undefined, null, { onSameEmotionStart: (_id, index, ts) => playback.played(ts, index) })
+    if (frame.type === 'playback_start') transitions++
+  }, undefined, null, { onPlayed: (_id, ts, index) => playback.played(ts, index) })
   const playback = new PlaybackSession(id, sink, null, undefined, metrics.traces)
   const worker = Object.create(WorkerProcess.prototype)
   worker.send = async () => {}

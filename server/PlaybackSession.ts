@@ -32,7 +32,7 @@ export class PlaybackSession {
   ended = false
 
   constructor(
-    private readonly id: string,
+    readonly id: string,
     private readonly device: PlaybackDevice,
     private readonly previousStop: Promise<boolean> | null = null,
     private readonly onStopped?: () => void,
@@ -61,13 +61,14 @@ export class PlaybackSession {
   }
 
   played(ts: number, index?: number): void {
+    if (this.stopped || this.ended || (index !== undefined && this.starts.has(index))) return
     const now = performance.now()
-    this.accepted(now)
     // Device timestamps include the DAC delay and the frame's offset in the output buffer.
     const at = now + (ts - Date.now())
     this.firstPlayout ??= at
-    this.traces?.note(this.id, 'playout', { segmentIndex: index, delayMs: Math.max(0, at - now) })
-    if (index !== undefined && !this.starts.has(index)) this.starts.set(index, at)
+    if (index !== undefined) this.starts.set(index, at)
+    this.accepted(now)
+    notifyTrace(this.traces, this.id, 'playout', { segmentIndex: index, delayMs: Math.max(0, at - now) })
   }
 
   confirmedText(pipeline: TTSPipeline): string {
