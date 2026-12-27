@@ -147,6 +147,8 @@ export class ReplyOutput {
         if (playback.stopped || failed) sentences.cancel()
         else await sentences.end()
       } catch (error) {
+        // A prior device failure already triggered cutoff, but a separate drain error is still actionable.
+        if (failed && error !== pipeline.failure.reason) console.error('audio.drain', String(error))
         pipeline.fail(error)
         throw error
       }
@@ -157,17 +159,16 @@ export class ReplyOutput {
       return finished
     }
 
+    // A single SSE chunk can contain both finish_reason and [DONE], skipping tail().
+    const finish = (complete: boolean) => finishing ??= drain(complete).catch(error => {
+      failAudio(error)
+      return false
+    })
     return {
       pipeline,
       get failed() { return failed },
-      // Start draining as soon as content ends, concurrently with the bounded SSE tail.
-      tail: (reason: string) => {
-        finishing ??= drain(reason === 'stop').catch(error => {
-          failAudio(error)
-          return false
-        })
-      },
-      finish: (complete: boolean) => finishing ??= drain(complete),
+      tail: (reason: string) => { void finish(reason === 'stop') },
+      finish,
     }
   }
 }

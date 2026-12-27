@@ -5,6 +5,7 @@ import { type ServerResponse } from 'node:http'
 import { audioFormat } from '../contracts/index'
 import { Metrics } from '../server/Metrics'
 import { DeviceSink } from '../server/DeviceSink'
+import { TurnTextStream } from '../server/TurnTextStream'
 import { baseSettings, makeDummyConfig, makeEvent } from './fixtures'
 import { writeDelta, finishStream } from './fixtures/sse'
 import { firstSentence, secondSentence, longSentence, samples, deferred, setupTurn } from './fixtures/turn'
@@ -48,6 +49,61 @@ for (const preempt of [false, true]) test('failed initial control releases the p
   assert.deepEqual(turn.events.flatMap(e => e.type === 'speak_done' ? [e.ok] : []), preempt ? [false, true, true] : [false])
   if (!preempt) assert.equal((await turn.start(makeEvent({ uid: '2002' }))).ok, true)
 })
+
+for (const split of [false, true]) for (const future of [false, true]) {
+  test('drain failure settles the SC once, split=' + split + ', future=' + future, async t => {
+    const second = deferred()
+    const cutoff = deferred()
+    const ack = deferred()
+    t.after(ack.resolve)
+    const finish = t.mock.method(TurnTextStream.prototype, 'finish', () => {
+      throw new Error('synthetic drain failure')
+    }, { times: 1 })
+    let requests = 0
+    let stops = 0
+    const turn = await setupTurn(t, async (req, res) => {
+      req.resume()
+      if (++requests > 1) {
+        writeDelta(res, firstSentence)
+        return finishStream(res)
+      }
+      writeDelta(res, '[emotion:happy]' + firstSentence + '[emotion:sad]' + secondSentence + '[emotion:happy]尾段')
+      await second.promise
+      if (!split) return finishStream(res)
+      res.write('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n')
+      await cutoff.promise
+      res.end('data: [DONE]\n\n')
+    }, {
+      device: {
+        ready: true, pid: 0, filler: () => false, async end() {},
+        async cutoff() { stops++; cutoff.resolve(); await ack.promise },
+        async submit(_, { id, index }) {
+          const ts = Date.now() + (index === 1 && future ? 10000 : -10)
+          turn.coordinator.emit({ type: 'playback_start', id, index, ts, latencyMs: 0 })
+          if (index === 1) second.resolve()
+        },
+      },
+    })
+    const done = turn.start(makeEvent({ tags: ['sc'] }))
+    await Promise.race([cutoff.promise, done])
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.ok(!turn.events.some(e => e.type === 'speak_done'))
+    ack.resolve()
+    assert.equal((await done).ok, false)
+    await turn.coordinator.waitForActiveTurn()
+    assert.equal(finish.mock.callCount(), 1)
+    assert.equal(stops, 1)
+    assert.deepEqual(turn.context.getMemorySnapshot().pairs.map(p => [p.ending, p.delivery, p.said]),
+      [['truncated', future ? 'unconfirmed' : 'partial', future ? '' : firstSentence]])
+    assert.deepEqual(turn.events.filter(e => e.type === 'metrics' || e.type === 'speak_done').map(e => e.type),
+      ['metrics', 'speak_done'])
+    assert.deepEqual(turn.metrics.timings().turns.map(row => row.outcome), ['incomplete'])
+    assert.deepEqual(turn.coordinator.operatorStatus.recentPaid.map(row => row.outcome), ['failed'])
+    assert.equal(turn.coordinator.pendingCount, 0)
+    assert.equal(requests, 1)
+    assert.ok((await turn.start(makeEvent({ uid: '2002' }))).ok)
+  })
+}
 
 test('a failed final caption cancels synthesis before late PCM can reach the device', async t => {
   const started = deferred()
