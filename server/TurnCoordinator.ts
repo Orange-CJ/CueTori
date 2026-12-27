@@ -562,9 +562,12 @@ export class TurnCoordinator {
     const context = this.active?.promptSources
     const stale = context && (context.unattributedSummary || [...idSet].some(id => context.events.has(id)))
     if (this.active !== null && matchesId(this.active.decision.selected.id)) {
-      if (!this.active.revoked) this.queue.recordOutcome(this.active.decision.selected, 'revoked')
-      this.active.revoked = true
-      if (!this.active.abort.signal.aborted) activeRemoved = 1
+      // Stopping playback does not acknowledge a deletion. Count the first withdrawal, even during cutoff.
+      if (!this.active.revoked) {
+        this.queue.recordOutcome(this.active.decision.selected, 'revoked')
+        this.active.revoked = true
+        activeRemoved = 1
+      }
       this.interrupt('operator')
     } else if (this.active !== null && stale) {
       // Even an already interrupted reply can still commit its confirmed, partial audio.

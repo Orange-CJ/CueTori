@@ -11,7 +11,32 @@ import { baseSettings, makeDummyConfig, makeEvent } from './fixtures'
 import { saveMemory } from '../server/config'
 import { writeDelta, finishStream } from './fixtures/sse'
 import { setupCoordinator } from './fixtures/coordinator'
-import { firstSentence, setupTurn } from './fixtures/turn'
+import { deferred, firstSentence, setupTurn } from './fixtures/turn'
+
+test('first SC deletion while an operator stop is pending is audited exactly once', async t => {
+  const started = deferred()
+  const stop = deferred()
+  const audit: unknown[] = []
+  const turn = await setupTurn(t, (req, res) => {
+    req.resume(); res.writeHead(200); res.flushHeaders(); started.resolve()
+  }, {
+    cutoffAcknowledged: stop.promise,
+    observe(source, event) { if (source === 'danmaku' && event.type === 'revoked') audit.push(event) },
+  })
+  const { coordinator, metrics } = turn
+  const done = turn.start(makeEvent({ id: 'removed', tags: ['sc'] }))
+  await Promise.race([started.promise, done])
+  await coordinator.handleCommand({ type: 'BARGE_IN', scope: 'current', requestId: 'stop' })
+  coordinator.revokeEvents(['removed'])
+  coordinator.revokeEvents(['removed'])
+  stop.resolve()
+  await done
+  coordinator.revokeEvents(['removed'])
+  assert.equal(metrics.counters.get('sc.deleted'), 1)
+  assert.equal(audit.length, 1)
+  assert.deepEqual(coordinator.operatorStatus.recentPaid.map(p => [p.outcome, p.nickname, p.text]), [['revoked', '', '']])
+  assert.deepEqual(turn.deviceCalls, ['cutoff', 'speak_done'])
+})
 
 for (const phase of ['queued', 'references', 'references with eviction', 'retry', 'unchanged',
   'memory only', 'memory only with plugins']) {
