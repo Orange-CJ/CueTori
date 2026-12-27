@@ -5,7 +5,7 @@ import childProcess, { ChildProcess, type SpawnOptions } from 'node:child_proces
 import { mkdir, readFile, rmdir, stat, writeFile } from 'node:fs/promises'
 import { delimiter, join } from 'node:path'
 import { type ServerResponse } from 'node:http'
-import { timing } from '../contracts/index'
+import { budgetMs, initial, timing } from '../contracts/index'
 import { parseRetryAfterMs } from '../server/TurnCoordinator'
 import { Astra, astraOptions, astraProcess, gameRoute } from '../server/Astra'
 import { loadAstraControl } from '../server/AstraControl'
@@ -571,6 +571,45 @@ for (const status of [401, 429]) test('SSE error after finish still applies turn
   assert.deepEqual(turn.context.exportState().profiles, {})
   assert.deepEqual(turn.deviceCalls, ['submit', 'end', 'speak_done'])
   assert.equal(turn.sentences.map(s => s.text).join(''), '已经说完。')
+})
+
+for (const delay of [80, 520]) test('auto reply rechecks viewer cooldown after SSE tail at ' + delay + ' ms', async t => {
+  let response!: ServerResponse
+  let requests = 0
+  const turn = await setupTurn(t, (req, res) => {
+    req.resume()
+    if (++requests === 1) {
+      response = res
+      res.write('data: {"choices":[{"delta":{"content":"已播完。"},"finish_reason":"stop"}]}\n\n')
+    } else {
+      writeDelta(res, secondSentence)
+      finishStream(res)
+    }
+  })
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const tick = (ms: number) => { now += ms; t.mock.timers.tick(ms) }
+  const ended = once(turn.notices, 'end', { signal: AbortSignal.timeout(1500) })
+  const first = turn.start(makeEvent({ id: 'first' }))
+  await ended
+  await new Promise<void>(resolve => setImmediate(resolve))
+  turn.window.accept(makeEvent({ id: 'second', text: '还有一个问题' }))
+  tick(delay)
+  const remaining = Math.max(0, budgetMs.arrivalToDecision - delay)
+  assert.equal(turn.window.hasCandidates, remaining > 0)
+  assert.equal(turn.coordinator.pendingCount, remaining > 0 ? 0 : 1)
+  response.end('data: [DONE]\n\n')
+  assert.ok((await first).ok)
+  if (remaining) tick(remaining)
+  await turn.coordinator.waitForActiveTurn()
+  assert.equal(requests, 1)
+  assert.equal(turn.metrics.counters.get('drop.recent_viewer'), 1)
+  assert.equal(turn.coordinator.pendingCount, 0)
+  assert.equal(turn.coordinator.operatorStatus.busy, false)
+  tick(initial.viewerCooldownMs - remaining)
+  assert.ok((await turn.start(makeEvent({ id: 'third', text: '冷却结束了' }))).ok)
+  assert.equal(requests, 2)
 })
 
 for (const tail of ['done', '401', '429', 'idle']) test('priority waits for the SSE tail after playback ends: ' + tail, async t => {

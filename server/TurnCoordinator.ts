@@ -527,8 +527,20 @@ export class TurnCoordinator {
     }
     if (decision.priority >= 3) this.queue.rememberPaidOrder(decision.selected)
     enqueuePaidOthers()
+    if (this.viewerOnCooldown(decision, now)) {
+      this.stopFiller(decision.id, 'priority')
+      this.deps.metrics.traces.finish(decision.selected, 'recent_viewer')
+      this.deps.metrics.count('drop.recent_viewer')
+      this.scheduleNextPending()
+      return
+    }
     this.startRun(decision)
     this.publishOperatorStatus()
+  }
+
+  // The previous reply can settle while this decision is still in the window or queue.
+  private viewerOnCooldown(decision: Decision, now: number): boolean {
+    return decision.priority === 0 && !this.queue.isPinned(decision) && this.window.isCoolingDown(decision.selected.uid, now)
   }
 
   private startRun(decision: Decision): void {
@@ -612,7 +624,7 @@ export class TurnCoordinator {
         break
       }
       const next = this.pending
-      if (next.priority === 0 && !this.queue.isPinned(next) && this.window.isCoolingDown(next.selected.uid, now)) {
+      if (this.viewerOnCooldown(next, now)) {
         this.queue.discard(next, 'recent_viewer')
         continue
       }
