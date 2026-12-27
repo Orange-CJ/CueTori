@@ -8,7 +8,8 @@ import type { OperatorStatus, WorldEvent } from '../contracts/index'
 import { budgetMs, initial, replyLimits } from '../contracts/index'
 import { Window, priority } from '../server/Window'
 import { ReplyQueue } from '../server/ReplyQueue'
-import { isChat } from '../server/ReplyCandidates'
+import { isChat, ViewerHistory } from '../server/ReplyCandidates'
+import { allocateChat } from '../server/ChatAllocation'
 import { waitingWindow } from './fixtures/turn'
 import { TurnCoordinator } from '../server/TurnCoordinator'
 import { PlaybackSession } from '../server/PlaybackSession'
@@ -349,6 +350,34 @@ test('free gift bursts cannot displace questions within a window or across queue
   queue.clear('operator')
   assert.deepEqual(queue.snapshot(null, false).recentPaid, [])
   win.close()
+})
+
+test('only incumbent updates branch when a full question excludes a draft', () => {
+  for (let n = 3; n <= 8; n++) for (let d = 1; d <= 3; d++) {
+    const order = new Map<WorldEvent, number>()
+    const ask = (uid: string, text: string) => {
+      const event = makeEvent({ uid, text })
+      order.set(event, order.size)
+      return event
+    }
+    const people = [...'ABCDEFGH'.slice(0, n)]
+    const old = people.map(uid => ask(uid, 'Q'))
+    const prior = ask('V', 'P')
+    const drafts = people.flatMap(uid => [...'abc'.slice(0, d)].map(text => ask(uid, text)))
+    const excluded = ask('V', 'Q')
+    const full = [...'12345678'].map(uid => ask(uid, 'Q'))
+    for (const extra of [[], [excluded]]) {
+      const result = allocateChat({
+        slots: [{ selected: old.at(-1)!, events: old }, { selected: prior, events: [prior] }],
+        selection: new ViewerHistory().at(0), capacity: replyLimits.chats, order: e => order.get(e)!,
+        incoming: [...drafts, ...extra, ...full],
+      })
+      const newest = drafts.filter((_, i) => i % d === d - 1).reverse()
+      assert.deepEqual(result.seats.map(s => s.groups), [[newest, full.toReversed()], [[prior]]])
+      // Only the last Q speaker has a live update. No exchange is possible.
+      assert.ok(result.projections <= 4)
+    }
+  }
 })
 
 test('free gifts expire as chat and never count towards a paid combo from the same viewer', t => {

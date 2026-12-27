@@ -73,6 +73,22 @@ export type Decision = PaidReply | (Reply & { kind: 'chat' | 'idle'; peers: Worl
 
 type Origin = { slot: number; received: number; windowAt: number; decidedAt: number }
 
+// A newer person wins a tie within one question. Between questions the
+// first source to reach the winning rank sets the order.
+export function chatRanking(rank: (event: WorldEvent) => number, order: (event: WorldEvent) => number) {
+  const bySpeaker = (a: WorldEvent, b: WorldEvent) => rank(b) - rank(a) || order(b) - order(a)
+  const firstAt = (events: WorldEvent[], level: number) => {
+    let first = Infinity
+    for (const event of events) if (rank(event) === level) first = Math.min(first, order(event))
+    return first
+  }
+  const compareGroups = (a: WorldEvent[], b: WorldEvent[]) => {
+    const level = Math.max(...a.map(rank))
+    return Math.max(...b.map(rank)) - level || firstAt(a, level) - firstAt(b, level)
+  }
+  return { bySpeaker, firstAt, compareGroups }
+}
+
 export function rankedGroups(groups: readonly WorldEvent[][], rank: Score) {
   const compare = (a: WorldEvent, b: WorldEvent) => (rank(b) ?? Number.MIN_SAFE_INTEGER) - (rank(a) ?? Number.MIN_SAFE_INTEGER)
   return groups.map(group => group.toSorted(compare)).sort(([a], [b]) => compare(a, b))
