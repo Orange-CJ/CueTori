@@ -3,10 +3,25 @@ import { budgetMs, initial, type WorldEvent } from '../contracts/index'
 import type { Metrics } from './Metrics'
 import { InputRegistry } from './InputRegistry'
 import {
-  ChatCandidates, ViewerHistory, expiryAt, priority, rankedGroups, sameQuestion, sameViewer, selectionRank,
-  strongerMessage, type PaidReply, type PendingReply,
+  ViewerHistory, expiryAt, priority,
+  strongerMessage, type PaidReply, type ChatCandidates,
 } from './ReplyCandidates'
 import { normalizeEventId } from './types'
+
+export interface WindowBatch {
+  id: string
+  arrived: number
+  windowOrder: number
+  decidedAt: number
+  candidates: ChatCandidates
+  paid: PaidReply[]
+}
+
+export type PrepareWindow = (batch: WindowBatch) => {
+  effective: number
+  nextChange?: number
+  commit: () => void
+}
 
 export { priority } from './ReplyCandidates'
 
@@ -17,15 +32,76 @@ interface PendingInput {
   arrived: number
   result?: WorldEvent | null
 }
+
+// A viewer with several texts can contribute at most one. A single-text
+// viewer adds at most one distinct text across all such viewers. The index
+// only rules out a full window; actual admission belongs to ReplyQueue.
+class ChatBuffer {
+  private readonly viewers = new Map<string | WorldEvent, Map<string, WorldEvent[]>>()
+  private readonly fixed = new Map<string, number>()
+  private readonly texts = new Set<string>()
+  private flexible = 0
+  size = 0
+
+  get bound() { return Math.min(this.texts.size, this.fixed.size + this.flexible) }
+
+  collect(event: WorldEvent) {
+    const id = event.uid ?? event
+    let choices = this.viewers.get(id)
+    const same = choices?.get(event.text)
+    const gift = event.tags.includes('free_gift')
+    const previous = same?.find(e => e.tags.includes('free_gift') === gift)
+    if (previous && same) {
+      if (strongerMessage(previous, event)) return { kept: previous, dropped: event }
+      same[same.indexOf(previous)] = event
+      return { kept: event, dropped: previous }
+    }
+    if (this.size >= initial.dedupLimit) return
+    this.size++
+    const duplicate = this.texts.has(event.text)
+    this.texts.add(event.text)
+    if (same) same.push(event)
+    else {
+      if (!choices) {
+        choices = new Map()
+        this.viewers.set(id, choices)
+        this.fixed.set(event.text, (this.fixed.get(event.text) ?? 0) + 1)
+      } else if (choices.size === 1) {
+        const text = choices.keys().next().value!
+        const count = this.fixed.get(text)!
+        if (count === 1) this.fixed.delete(text)
+        else this.fixed.set(text, count - 1)
+        this.flexible++
+      }
+      choices.set(event.text, [event])
+    }
+    return { kept: event, duplicate }
+  }
+
+  groups() {
+    const groups = new Map<string, WorldEvent[]>()
+    for (const choices of this.viewers.values()) for (const [text, events] of choices) {
+      const group = groups.get(text)
+      if (group) group.push(...events)
+      else groups.set(text, events.slice())
+    }
+    return [...groups.values()]
+  }
+}
+
+const mixedIntervalMs = 50
 /** 输入已通过清洗边界；此类独占窗口、去重和旁路资格。 */
 export class Window {
   readonly inputs: InputRegistry
   readonly viewers = new ViewerHistory()
-  private readonly received = new WeakMap<WorldEvent, number>()
-  // One slot per distinct text. Its representative is first, followed by bounded
-  // alternatives in case one viewer changes their message before the window closes.
-  private candidates: WorldEvent[][] = []
+  private chat = new ChatBuffer()
+  private paid: WorldEvent[] = []
   private filtering: PendingInput[] = []
+  private windowOrder = 0
+  private shortAt = Infinity
+  private mixedAt = -Infinity
+  private changeAt = Infinity
+  private alarm = Infinity
   private timer: ReturnType<typeof setTimeout> | null = null
   private arrived = 0
   private id = ''
@@ -37,7 +113,7 @@ export class Window {
   private onRemoved?: (event: WorldEvent, reason: Removal) => void
   constructor(
     private readonly metrics: Metrics,
-    private readonly decide: (first: PendingReply, rest: PaidReply[]) => void,
+    private readonly prepare: PrepareWindow,
     private readonly filler: (id: string) => boolean,
     private readonly isEventRevoked: (id: string) => boolean = () => false,
     private readonly beforeEvent?: (event: WorldEvent, signal: AbortSignal) => Promise<WorldEvent | null> | undefined,
@@ -48,8 +124,9 @@ export class Window {
     this.onRemoved = onRemoved
   }
   get hasCandidates(): boolean {
-    return this.candidates.length > 0 || this.filtering.length > 0
+    return this.buffered || this.filtering.length > 0
   }
+  private get buffered() { return this.chat.size > 0 || this.paid.length > 0 }
   accept(event: WorldEvent): void {
     if (event.tags.includes('sc') && this.isEventRevoked(event.id)) {
       this.metrics.traces.receive(event, priority(event) >= 3, 'revoked')
@@ -100,15 +177,19 @@ export class Window {
     })
     else finish(event)
   }
-  private drainFilters(): void {
+  private drainFilters(prepare = this.prepare): void {
     while (this.filtering[0]?.result !== undefined) {
       const { result, original, arrived } = this.filtering.shift()!
       if (result) {
         this.metrics.traces.adopt(original, result)
         this.metrics.traces.note(result, 'filter_pass')
-        this.admit(result, arrived)
+        this.admit(result, arrived, prepare)
       } else this.removed(original, 'filtered')
     }
+    // Coalesce late results with the same original deadline. A later
+    // arrival still closes the earlier window before it is admitted.
+    if (this.buffered && performance.now() >= this.arrived + budgetMs.arrivalToDecision)
+      this.check('deadline', prepare)
   }
   private removed(event: WorldEvent, reason: Removal): void {
     this.inputs.seal(event)
@@ -117,9 +198,9 @@ export class Window {
     if (priority(event) >= 3) this.inputs.release(event)
     this.onRemoved?.(event, reason)
   }
-  private admit(event: WorldEvent, arrived: number): void {
+  private admit(event: WorldEvent, arrived: number, prepare = this.prepare): void {
     // The timer may be late after a blocked event loop. Never extend that window with a new arrival.
-    if (this.candidates.length && arrived - this.arrived >= budgetMs.arrivalToDecision) this.flush()
+    if (this.buffered && arrived - this.arrived >= budgetMs.arrivalToDecision) this.check('deadline', prepare)
     const now = performance.now()
     const eventPrio = priority(event)
     if (expiryAt(arrived, eventPrio) <= now) {
@@ -132,78 +213,44 @@ export class Window {
       this.metrics.count('drop.recent_viewer')
       return
     }
-    if (eventPrio < 3) this.received.set(event, arrived)
+    if (eventPrio < 3) this.inputs.recordChat(event, arrived)
     const idle = this.activityListener?.() === true
+    const first = !this.buffered
     if (eventPrio >= 3) {
-      for (const slot of this.candidates) {
-        const merged = this.inputs.combine(slot[0], event)
+      let i = 0
+      for (; i < this.paid.length; i++) {
+        const merged = this.inputs.combine(this.paid[i], event)
         if (!merged) continue
-        slot[0] = merged
+        this.paid[i] = merged
         this.metrics.count('window.gift_merged')
         this.metrics.count('window.compressed')
+        break
+      }
+      if (i === this.paid.length) this.paid.push(event)
+    } else {
+      const result = this.chat.collect(event)
+      if (!result) {
+        this.metrics.traces.finish(event, 'overflow')
+        this.metrics.count('drop.window_overflow')
         return
       }
-    } else if (this.candidates.some(([x]) => sameViewer(x, event) && priority(x) >= 3)) {
-      this.metrics.traces.finish(event, 'compressed')
-      this.metrics.count('window.compressed')
-      return
+      if (result.duplicate || result.dropped) this.metrics.count('window.compressed')
+      if (result.dropped) this.metrics.traces.finish(result.dropped, 'compressed', result.kept)
+      if (result.kept !== event) return
     }
-    const same = this.candidates.find(([x]) => sameQuestion(x, event))
-    if (event.uid !== null) {
-      for (const [index, slot] of this.candidates.entries()) {
-        if (priority(slot[0]) >= 3) continue
-        const previous = slot.findIndex(x => sameViewer(x, event))
-        if (previous === -1) continue
-        if (strongerMessage(slot[previous], event)) {
-          this.metrics.traces.finish(event, 'compressed', slot[previous])
-          this.metrics.count('window.compressed')
-          return
-        }
-        // One vote per known viewer, including retries of the exact same text.
-        this.metrics.traces.finish(slot[previous], 'compressed', event)
-        slot.splice(previous, 1)
-        if (slot.length || slot === same) break
-        if (same) {
-          this.candidates.splice(index, 1)
-          break
-        }
-        slot.push(event)
-        // A paid event cannot inherit the FIFO position of an earlier chat.
-        // Move the slot without restarting the window, its deadline or its filler.
-        if (eventPrio >= 3 && index !== this.candidates.length - 1) {
-          this.candidates.splice(index, 1)
-          this.candidates.push(slot)
-        }
-        this.metrics.count('window.compressed')
-        return
-      }
-    }
-    if (same) {
-      same.unshift(event)
-      same.sort((a, b) => selectionRank(b) - selectionRank(a))
-      if (same.length > initial.windowSize) this.metrics.traces.finish(same.pop()!, 'compressed', same[0])
-      this.metrics.count('window.compressed')
-      return
-    }
-    if (this.candidates.length === 0) {
+    if (first) {
       this.id = randomUUID()
+      this.windowOrder++
       this.arrived = arrived
       this.tryFiller(this.id)
-      const remaining = (ms: number) => Math.max(0, ms - Math.floor(performance.now() - arrived))
-      const normal = () => setTimeout(() => this.flush(), remaining(budgetMs.arrivalToDecision)).unref()
-      // Keep the original deadline for bursts, in-flight filters and mergeable gifts.
-      if (idle && !event.tags.includes('gift')) {
-        this.timer = setTimeout(() => {
-          if (this.candidates.length === 1 && !this.filtering.length && !this.candidates[0][0].tags.includes('gift'))
-            this.flush()
-          else this.timer = normal()
-        }, remaining(eventPrio >= 3 ? initial.idlePaidWindowMs : initial.idleWindowMs)).unref()
-      } else this.timer = normal()
+      if (idle && !event.tags.includes('gift'))
+        this.shortAt = arrived + (eventPrio >= 3 ? initial.idlePaidWindowMs : initial.idleWindowMs)
     }
-    this.candidates.push([event])
-    if (this.candidates.length === initial.windowSize) this.flush()
+    this.changeAt = now
+    this.check('full', prepare)
   }
-  revoke(ids: readonly string[], onEmptied?: (id: string) => void): number {
+
+  revoke(ids: readonly string[], onEmptied?: (id: string) => void, prepare = this.prepare): number {
     const idSet = new Set(ids.map(normalizeEventId))
     for (const id of idSet) this.inputs.remember(id)
     const before = this.filtering.length
@@ -214,24 +261,32 @@ export class Window {
       return false
     })
     let removed = before - this.filtering.length
-    this.candidates = this.candidates.map(slot => slot.filter(candidate => {
+    const kept = new ChatBuffer()
+    for (const candidate of this.chat.groups().flat()) {
+      if (idSet.has(normalizeEventId(candidate.id))) {
+        removed++
+        this.removed(candidate, 'revoked')
+      } else kept.collect(candidate)
+    }
+    this.chat = kept
+    this.paid = this.paid.filter(candidate => {
       if (!idSet.has(normalizeEventId(candidate.id))) return true
       removed++
       this.removed(candidate, 'revoked')
       return false
-    })).filter(slot => slot.length > 0)
-    if (this.candidates.length === 0 && this.timer !== null) {
-      clearTimeout(this.timer)
-      this.timer = null
-      // Draining filters can immediately create a new window with a different ID.
+    })
+    if (!this.buffered && this.timer !== null) {
+      this.resetWindow()
       onEmptied?.(this.id)
-    }
-    this.drainFilters()
+    } else if (removed) this.changed()
+    // Only windows closed synchronously by this drain share the deletion.
+    // Future timers and unresolved filters keep the normal preparation.
+    this.drainFilters(prepare)
     return removed
   }
   detachFiller(id: string): void {
     // DeviceSink and the stage permanently reject a stopped playback ID.
-    if (this.id === id && this.candidates.length) this.id = randomUUID()
+    if (this.id === id && this.buffered) this.id = randomUUID()
   }
   tryFiller(id: string): boolean {
     const now = performance.now()
@@ -243,51 +298,91 @@ export class Window {
     if (this.filled.size > 128) this.filled.delete(this.filled.values().next().value!)
     return true
   }
-  flush(): void {
+  flush(): void { this.check('deadline') }
+
+  // Facts can change without a new input. Wake the current window, never
+  // call back into the scheduler while it is committing a queue change.
+  changed(): void {
+    if (!this.buffered) return
+    this.changeAt = performance.now()
+    this.arm()
+  }
+
+  private get possible() {
+    return this.inputs.paidBound(this.paid) + this.chat.bound >= initial.windowSize
+  }
+
+  private arm() {
+    const at = Math.min(this.arrived + budgetMs.arrivalToDecision, this.shortAt,
+      this.possible ? Math.max(this.mixedAt, this.changeAt) : Infinity)
+    if (at === this.alarm) return
+    if (this.timer !== null) clearTimeout(this.timer)
+    this.alarm = at
+    const timer = setTimeout(() => {
+      if (timer !== this.timer) return
+      this.timer = null
+      this.alarm = Infinity
+      this.check('timer')
+    }, Math.max(0, Math.ceil(at - performance.now()))).unref()
+    this.timer = timer
+  }
+
+  private resetWindow() {
     if (this.timer !== null) clearTimeout(this.timer)
     this.timer = null
-    if (!this.candidates.length) return
-    const now = performance.now()
-    const slots = this.candidates
-    this.candidates = []
-    const { rank } = this.viewers.at(now)
-    const paid = slots.filter(([event]) => priority(event) >= 3)
-    this.metrics.sample('arrivalToDecision', now - this.arrived)
-    if (!paid.length) {
-      const candidates = new ChatCandidates(slots, this.received, this.arrived, now)
-      this.decide(candidates.pick(this.id, rank)!, [])
-      return
-    }
-
-    // Every paid member leaves with its own FIFO and expiry. Only the primary
-    // carries the window's chat peers and the device's provisional filler ID.
-    const peers = rankedGroups(slots.filter(([event]) => priority(event) < 3), rank)
-    const [first, ...rest] = rankedGroups(paid, rank).map(([selected], i): PaidReply => ({
-      kind: 'paid', id: i === 0 ? this.id : randomUUID(), selected, priority: priority(selected), rank: rank(selected),
-      peers: i === 0 ? peers : [], arrived: this.arrived, decidedAt: now, ...this.inputs.timing(selected),
-    }))
-    this.decide(first, rest)
+    this.alarm = this.shortAt = this.changeAt = Infinity
+    this.mixedAt = -Infinity
+    this.chat = new ChatBuffer()
+    this.paid = []
   }
+
+  private check(trigger: 'timer' | 'full' | 'deadline', prepare = this.prepare): void {
+    if (!this.buffered) return
+    const now = performance.now()
+    const overdue = now >= this.arrived + budgetMs.arrivalToDecision
+    const final = trigger === 'deadline' || this.paid.length >= initial.windowSize
+    if (!final && overdue && trigger === 'full') return this.arm()
+    const shortDue = now >= this.shortAt
+    const short = shortDue && !this.filtering.length && !this.paid.some(e => e.tags.includes('gift'))
+    if (shortDue) this.shortAt = Infinity
+    const mixed = this.possible && now >= this.mixedAt && now >= this.changeAt
+    if (!final && !overdue && !short && !mixed) return this.arm()
+    const base = { arrived: this.arrived, decidedAt: now, windowOrder: this.windowOrder }
+    const result = prepare({
+      ...base, id: this.id,
+      candidates: this.inputs.candidates(this.chat.groups(), this.arrived, now, this.windowOrder),
+      paid: this.paid.map(selected => ({
+        ...base, kind: 'paid', id: '', selected, priority: priority(selected), rank: priority(selected),
+        candidates: this.inputs.candidates([], this.arrived, now, this.windowOrder), ...this.inputs.timing(selected),
+      })),
+    })
+    if (!final && !overdue && result.effective < initial.windowSize && !(short && result.effective === 1)) {
+      if (mixed) this.mixedAt = now + mixedIntervalMs
+      this.changeAt = result.nextChange ?? Infinity
+      return this.arm()
+    }
+    const arrived = this.arrived
+    this.resetWindow()
+    result.commit()
+    this.metrics.sample('arrivalToDecision', performance.now() - arrived)
+  }
+
   isCoolingDown(uid: string | null, now = performance.now()): boolean {
     return this.viewers.cooling(uid, now)
   }
   markReplied(event: WorldEvent): void {
     this.viewers.markReplied(event, performance.now())
+    this.changed()
   }
   discard(): string | null {
     for (const slot of this.filtering) {
       slot.abort.abort()
       this.removed(slot.original, 'cancelled')
     }
-    for (const slot of this.candidates)
-      for (const candidate of slot) this.removed(candidate, 'cancelled')
+    for (const event of [...this.chat.groups().flat(), ...this.paid]) this.removed(event, 'cancelled')
     this.filtering = []
-    if (this.timer !== null) {
-      clearTimeout(this.timer)
-      this.timer = null
-    }
-    if (this.candidates.length === 0) return null
-    this.candidates = []
+    if (!this.buffered) return null
+    this.resetWindow()
     const discardedId = this.id
     this.id = ''
     return discardedId

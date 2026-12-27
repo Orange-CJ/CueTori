@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import type { WorldEvent } from '../contracts/index'
+import { initial, type WorldEvent } from '../contracts/index'
 import {
   memoryDetails, traceIdPattern, traceListLimit, traceStepLimit, type EventTrace, type TraceCode,
   type TraceFilter, type TraceState, type TraceStep, type TraceSummary,
@@ -9,9 +9,9 @@ import type { RequestTrace } from './LLMStreamWorker'
 import { viewerKind } from './types'
 
 const retentionMs = 15 * 60_000
-// Keep unfinished paid tickets out of chat churn. Allow 4 x 8 x 8 chat
-// candidates or 8 x 64 unsealed gifts, plus filter backlog and live turns.
-const limits = { active: 512, activePaid: 1024, paid: 256, issues: 128, other: 512 }
+// The open window can hold one ID history of provisional inputs in addition
+// to the bounded waiting groups, filter backlog and live turns.
+const limits = { active: initial.dedupLimit + 512, activePaid: 1024, paid: 256, issues: 128, other: 512 }
 type Pool = keyof typeof limits
 type Fields = Pick<TraceStep, 'memory' | 'segmentIndex' | 'delayMs' | 'status' | 'relatedTraceId' | 'requestAttempt' | 'round'>
 interface Entry {

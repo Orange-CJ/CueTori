@@ -18,7 +18,7 @@ import { loadPluginConfig, PluginHost } from '../server/PluginHost'
 import { StandaloneWSServer } from '../server/StandaloneWSServer'
 import { WorkerProcess } from '../server/WorkerProcess'
 import { baseSettings, makeDummyConfig, makeEvent } from './fixtures'
-import { Window } from '../server/Window'
+import { observedWindow } from './fixtures/turn'
 import { isChat, type PendingReply } from '../server/ReplyCandidates'
 import { PluginRPC } from '../server/PluginRPC'
 
@@ -1146,7 +1146,7 @@ test('concurrent filters preserve arrival order and do not undo revocation, dedu
   let filtersEmpty = 0
   const decisions: PendingReply[] = []
   const metrics = new Metrics()
-  const window = new Window(metrics, d => decisions.push(d), () => false, () => false,
+  const window = observedWindow(metrics, d => decisions.push(d), () => false, () => false,
     (event, signal) => new Promise(resolve => {
       signal.addEventListener('abort', () => aborted.push(event.id))
       checks.set(event.id, resolve)

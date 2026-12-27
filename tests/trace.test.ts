@@ -118,7 +118,7 @@ test('revoking an SC settled after recording stopped cannot debit an uncounted r
   traces.receive(sc, true)
   const [{ id }] = recap.page().sessions
   assert.ok(await recap.command({ action: 'end', id }))
-  queue.settle(sc, 'replied')
+  queue.settle({ selected: sc, peers: [] }, 'replied')
   assert.ok(await recap.command({ action: 'start', id }))
   queue.revoke(new Set([sc.id]), performance.now())
   assert.equal(queue.snapshot(null, false).recentPaid[0].outcome, 'revoked')
@@ -343,18 +343,21 @@ test('window and queue gift merges preserve the first trace through plugin clone
   window.close()
 })
 
-for (const first of [63, 64]) test('only the two retained gift groups count as selected at ' + first, async t => {
+for (const [first, total] of [[63, 65], [64, 65], [2, 67], [63, 128]]) test('gift split and remerge ' + first + '/' + total, async t => {
   const metrics = new Metrics()
   await openRecap(t, metrics)
   const { queue, window } = waitingWindow(metrics)
   t.after(() => window.close())
-  for (let i = 1; i <= 65; i++) {
+  const finishes = t.mock.method(metrics.traces, 'finish')
+  for (let i = 1; i <= total; i++) {
     window.accept(makeEvent({ tags: ['gift'], text: '送出 测试 ×1' }))
-    if (i === first || i === 65) window.flush()
+    if (i === first || i === total) window.flush()
   }
-  assert.equal(queue.count, 2)
+  assert.deepEqual(queue.snapshot(null, false).waiting.map(row => row.text), ['送出 测试 ×64', '送出 测试 ×' + (total - 64)])
   const { counts } = metrics.recap.page().sessions[0]
-  assert.deepEqual([counts.selected, counts.merged], [2, 63])
+  assert.deepEqual([counts.selected, counts.merged], [2, total - 2])
+  queue.clear('operator')
+  assert.equal(finishes.mock.callCount(), total)
 })
 
 test('clear finishes every peer transferred between unlaunched windows', async t => {
@@ -369,6 +372,41 @@ test('clear finishes every peer transferred between unlaunched windows', async t
   const rows = metrics.traces.list('recent')
   assert.equal(rows.length, 4)
   assert.ok(rows.every(entry => entry.outcome))
+})
+
+for (const op of ['skip', 'revoke'] as const) test(op + ' at recovery commits only the automatic winner', async t => {
+  const { coordinator, window, metrics, context } = await setupTurn(t, (req, res) => {
+    req.resume(); writeDelta(res, firstSentence); finishStream(res)
+  })
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  await openRecap(t, metrics)
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  const question = (uid: string) => makeEvent({ uid, id: uid, text: 'Q' })
+  const k = question('K'), d = question('D')
+  for (const e of [k, d]) window.viewers.markReplied(e, now - 30_000)
+  window.accept(question('P')); window.flush()
+  now += 1_000
+  window.accept(k); window.flush()
+  now += 8_000
+  window.accept(d); window.flush()
+  const trace = metrics.traces.list('recent')[0].traceId
+  now += 1_000
+  window.accept(makeEvent({ uid: 'S', id: 'sc', tags: ['sc'] })); window.flush()
+  const id = coordinator.operatorStatus.waiting[0].id
+  now = 114_000
+  window.markReplied(d)
+  Object.assign(coordinator, { mutedUntil: 115_000 })
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'resume', requestId: 'r' })
+  const selected = () => metrics.recap.page().sessions[0].counts.selected
+  const before = selected()
+  now = 115_000
+  if (op === 'skip') await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op, requestId: 's', id })
+  else coordinator.revokeEvents(['sc'])
+  await coordinator.waitForActiveTurn()
+  assert.deepEqual(context.getMemorySnapshot().pairs.map(p => p.eventId), ['K'])
+  assert.deepEqual(read(metrics, trace).steps.map(s => s.code), ['received', 'compressed'])
+  assert.equal(selected() - before, 1)
 })
 
 test('dense chat candidates and pending filters preserve waiting SC trace and recap', async t => {
@@ -389,7 +427,7 @@ test('dense chat candidates and pending filters preserve waiting SC trace and re
   window.accept(makeEvent({ id: 'held' }))
   for (let i = 1; i < 64; i++) window.accept(makeEvent())
   const pending = read(metrics, sc.id)
-  queue.discard(sc, 'operator')
+  queue.advance(window.viewers.at(performance.now()), false, { op: 'skip', id: sc.id })
   const receipt = queue.snapshot(null, false).recentPaid[0]
   const trace = read(metrics, receipt.id)
   assert.equal(trace.traceId, pending.traceId)
@@ -465,7 +503,47 @@ test('memory writes only acknowledge included committed turns, once, after a fai
   }
 })
 
-test('paid admission prunes revoked peers before assigning the remaining traces', async t => {
+test('chat links to the first admitted SC when one viewer sends two', t => {
+  const metrics = new Metrics()
+  const { window, queue } = waitingWindow(metrics)
+  t.after(() => window.close())
+  window.accept(makeEvent({ uid: 'A' }))
+  const chat = metrics.traces.list('recent')[0].traceId
+  window.accept(makeEvent({ uid: 'A', tags: ['sc'], text: 'first' }))
+  const first = metrics.traces.list('paid')[0].traceId
+  window.accept(makeEvent({ uid: 'A', tags: ['sc'], text: 'second' }))
+  window.flush()
+  assert.deepEqual(queue.snapshot(null, false).waiting.map(row => row.text), ['first', 'second'])
+  const link = read(metrics, chat).steps.at(-1)!
+  assert.equal(link.code, 'compressed')
+  assert.equal(link.relatedTraceId, first)
+})
+
+for (const next of ['empty', 'weaker', 'fresh']) test('a gift combo takes the latest admitted peer group: ' + next, t => {
+  const metrics = new Metrics()
+  const { queue, window } = waitingWindow(metrics)
+  t.after(() => window.close())
+  const gift = () => makeEvent({ uid: 'A', tags: ['gift'], text: '送出 玫瑰 ×1' })
+  window.accept(gift())
+  window.accept(makeEvent({ uid: 'B', tags: ['chat', 'mention'], text: '@host' }))
+  window.accept(makeEvent({ uid: 'C', text: '旧窗口' }))
+  window.flush()
+  window.accept(gift())
+  if (next !== 'empty') window.accept(makeEvent({ uid: 'B', text: '新问题？' }))
+  if (next === 'fresh') window.accept(makeEvent({ uid: 'D', text: '新窗口' }))
+  window.flush()
+  const selection = queue.refresh(performance.now())
+  const reply = queue.next(selection, 0)!
+  assert.equal(reply.selected.text, '送出 玫瑰 ×2')
+  assert.deepEqual(reply.peers.flat().map(event => event.text), next === 'fresh' ? ['新窗口'] : ['@host', '旧窗口'])
+  queue.settle(reply, 'replied')
+  const outcomes = metrics.traces.list('recent').filter(row => row.kind === 'chat').map(row => row.outcome)
+  const expected = next === 'fresh' ? ['peer', 'pending_replaced', 'pending_replaced'] : ['peer', 'peer']
+  if (next !== 'empty') expected.push('pending_lower_priority')
+  assert.deepEqual(outcomes.sort(), expected.sort())
+})
+
+test('paid admission prunes revoked peers and leaves the rest pending until settlement or discard', async t => {
   const { window, metrics, context, coordinator } = await setupTurn(t, () => assert.fail('paused'))
   await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
   window.accept(makeEvent({ id: 'sc', uid: 's', tags: ['sc'] }))
@@ -475,10 +553,34 @@ test('paid admission prunes revoked peers before assigning the remaining traces'
   window.flush()
   const revoked = metrics.traces.list('recent').find(row => row.outcome === 'revoked')!
   assert.deepEqual(read(metrics, revoked.traceId).steps.map(s => s.code), ['received', 'revoked'])
-  assert.equal(metrics.traces.list('recent').filter(row => row.outcome === 'peer').length, 1)
+  const kept = metrics.traces.list('recent').find(row => row.kind === 'chat' && row.outcome === null)!
+  assert.equal(kept.last, 'received')
+  const id = coordinator.operatorStatus.waiting[0].id
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'skip', id, requestId: 's' })
+  assert.equal(read(metrics, kept.traceId).outcome, 'cancelled')
 })
 
-test('llm auth drop records auth failure on selected and paid peers without tainting chat peers', async t => {
+test('authentication failure expires the old speaker without electing a doomed reserve', async t => {
+  const { coordinator, metrics, window } = await setupTurn(t, (req, res) => { req.resume(); res.writeHead(401).end() })
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  window.accept(makeEvent({ uid: 'P', text: 'Q' })); window.flush()
+  const id = coordinator.operatorStatus.waiting[0].id
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pin', id, requestId: 'pin' })
+  now += 10_000
+  window.accept(makeEvent({ uid: 'D', text: 'Q' })); window.flush()
+  const reserve = metrics.traces.list('recent')[0].traceId
+  window.accept(makeEvent({ uid: 'S', tags: ['sc'] })); window.flush()
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'reply', id: coordinator.operatorStatus.waiting[0].id, requestId: 's' })
+  now += 5_000
+  await coordinator.waitForActiveTurn()
+  assert.equal(read(metrics, id).outcome, 'pending_expired')
+  assert.deepEqual(read(metrics, reserve).steps.map(s => s.code), ['received', 'llm_auth'])
+  assert.equal(metrics.counters.get('queue.discarded_inputs'), 1)
+})
+
+test('llm auth drop rejects the full window without recording an unused peer', async t => {
   const { coordinator, window, metrics, start } = await setupTurn(t, (req, res) => {
     req.resume()
     res.writeHead(401)
@@ -500,16 +602,16 @@ test('llm auth drop records auth failure on selected and paid peers without tain
     assert.equal(trace.outcome, 'failed')
     assert.deepEqual(trace.steps.slice(-2).map(s => s.code), ['llm_auth', 'failed'])
   }
-  const peerSummary = metrics.traces.list('recent').find(item => item.outcome === 'peer')
+  const peerSummary = metrics.traces.list('recent').find(item => item.outcome === 'llm_auth')
   assert.ok(peerSummary)
   const peerTrace = read(metrics, peerSummary.traceId)
-  assert.equal(peerTrace.issue, false)
-  assert.deepEqual(peerTrace.steps.map(s => s.code), ['received', 'peer'])
+  assert.equal(peerTrace.issue, true)
+  assert.deepEqual(peerTrace.steps.map(s => s.code), ['received', 'llm_auth'])
 
   // A chat-only window has no paid owner. The whole group was rejected by the same gate.
   const before = metrics.counters.get('queue.discarded_inputs') ?? 0
   for (const uid of ['x', 'y', 'z']) window.accept(makeEvent({ uid, text: uid === 'x' ? 'A' : 'B' }))
   window.flush()
-  assert.equal(metrics.traces.list('recent').filter(row => row.outcome === 'llm_auth').length, 3)
+  assert.equal(metrics.traces.list('recent').filter(row => row.outcome === 'llm_auth').length, 4)
   assert.equal(metrics.counters.get('queue.discarded_inputs'), before + 2)
 })

@@ -1,15 +1,22 @@
 import { randomUUID } from 'node:crypto'
-import { replyLimits, type PaidOutcome, type ReplyItem, type ReplyStatus, type WorldEvent } from '../contracts/index'
+import { initial, replyLimits, type PaidOutcome, type QueueAction, type ReplyItem, type ReplyStatus, type WorldEvent } from '../contracts/index'
 import type { InputRegistry } from './InputRegistry'
 import type { Metrics } from './Metrics'
 import { normalizeEventId, viewerKind } from './types'
 import {
-  type ViewerHistory, expiryAt, isChat, priority, rankedGroups, recentViewerRank, sameQuestion, sameViewer, strongerMessage,
-  type ChatReply, type Decision, type PaidReply, type PendingReply, type Selection,
+  ChatCandidates, type ViewerHistory, expiryAt, isChat, priority, chatRanking, sameQuestion, sameViewer,
+  type Decision, type PaidReply, type PendingReply, type Selection,
 } from './ReplyCandidates'
+import { allocateChat, type ChatSlot } from './ChatAllocation'
+import type { WindowBatch } from './Window'
 
 type DiscardReason = 'pending_replaced' | 'pending_lower_priority' | 'pending_expired' | 'operator' | 'llm_auth' | 'recent_viewer' | 'shutdown'
+type DiscardOutcome = Exclude<DiscardReason, 'operator' | 'shutdown'> | 'cancelled'
 type WindowMode = 'start' | 'wait' | 'shutdown' | 'llm_auth'
+
+type Command = Extract<QueueAction, { id: string }>
+type Update = { op: 'revoke'; ids: Set<string> } | { op: 'retry'; decision: Decision }
+export type QueueChange = Command | Update
 
 const lastArrival = (item: PendingReply) => isChat(item) ? item.received : item.lastArrived
 const expires = (item: PendingReply) => expiryAt(lastArrival(item), item.priority)
@@ -27,7 +34,7 @@ export class ReplyQueue {
 
   constructor(
     private readonly metrics: Metrics,
-    private readonly inputs: Pick<InputRegistry, 'seal' | 'release' | 'pack'>,
+    private readonly inputs: Pick<InputRegistry, 'seal' | 'release' | 'packing' | 'candidates' | 'chatOrder'>,
     private readonly viewers: Pick<ViewerHistory, 'at'>,
     private readonly revoked: (id: string) => boolean,
   ) {}
@@ -35,7 +42,7 @@ export class ReplyQueue {
   get head(): PendingReply | null { return this.items[0] ?? null }
   get count(): number { return this.items.length }
   get nextExpiry(): number {
-    return Math.min(...this.items.map(item => isChat(item) ? item.candidates.nextExpiry : expires(item)))
+    return Math.min(...this.items.map(item => Math.min(item.candidates.nextExpiry, expires(item))))
   }
 
   snapshot(active: Decision | null, busy: boolean): ReplyStatus {
@@ -50,7 +57,16 @@ export class ReplyQueue {
     }
   }
 
-  settle(event: WorldEvent, outcome: PaidOutcome, alreadyRevoked = false): void {
+  settle({ selected, peers }: Pick<Decision, 'selected' | 'peers'>, outcome: PaidOutcome, alreadyRevoked = false): void {
+    // A paid retry can still lose, replace or expire its peers. Only a final turn owns their outcome.
+    for (const [lead, ...others] of peers) {
+      this.metrics.traces.finish(lead, 'peer', selected)
+      for (const event of others) this.metrics.traces.finish(event, 'compressed', lead)
+    }
+    this.finishSelected(selected, outcome, alreadyRevoked)
+  }
+
+  private finishSelected(event: WorldEvent, outcome: PaidOutcome, alreadyRevoked = false): void {
     if (priority(event) >= 3) {
       this.inputs.seal(event)
       this.inputs.release(event)
@@ -59,21 +75,15 @@ export class ReplyQueue {
   }
 
   // A live revocation is visible immediately, even while the device is still stopping.
-  recordOutcome(event: WorldEvent, outcome: PaidOutcome): void {
+  recordOutcome(event: WorldEvent, outcome: PaidOutcome, alreadyFinished = false): void {
     if (priority(event) < 3) return this.metrics.traces.finish(event, outcome)
     const row = { ...describe(event, randomUUID()), outcome, at: Date.now() }
     this.metrics.traces.link(event, row.id)
-    this.metrics.traces.finish(event, outcome)
+    if (!alreadyFinished) this.metrics.traces.finish(event, outcome)
     if (outcome === 'revoked') row.nickname = row.text = ''
     this.recent.unshift({ eventId: normalizeEventId(event.id), row })
     if (this.recent.length > replyLimits.history) this.recent.pop()
   }
-
-  private compare = (a: PendingReply, b: PendingReply): number =>
-    Number(isChat(a)) - Number(isChat(b)) || Number(b === this.pinned) - Number(a === this.pinned) ||
-    b.rank - a.rank || (!isChat(a) && !isChat(b) ? comparePaid(a, b) : lastArrival(b) - lastArrival(a))
-
-  private sort(): void { this.items.sort(this.compare) }
 
   find(id: string): PendingReply | undefined { return this.items.find(item => item.id === id) }
 
@@ -84,22 +94,7 @@ export class ReplyQueue {
   }
 
   pin(item: PendingReply, enabled: boolean): void {
-    this.metrics.traces.note(item.selected, enabled ? 'pin' : 'unpin')
-    if (enabled) this.pinned = item
-    else if (this.pinned === item) this.pinned = null
-    this.sort()
-  }
-
-  take(item: PendingReply): void {
-    const index = this.items.indexOf(item)
-    if (index < 0) throw new Error('decision no longer pending')
-    this.items.splice(index, 1)
-    if (this.pinned === item) this.pinned = null
-  }
-
-  discard(item: PendingReply, reason: DiscardReason): void {
-    this.take(item)
-    this.recordDiscard(item, reason)
+    this.advance(this.viewers.at(performance.now()), false, { op: enabled ? 'pin' : 'unpin', id: item.id })
   }
 
   private countDiscard(reason: DiscardReason, questions: number): void {
@@ -107,33 +102,38 @@ export class ReplyQueue {
     this.metrics.count('queue.discarded_inputs', questions)
   }
 
-  private recordDiscard(item: PendingReply, reason: DiscardReason): void {
-    const outcome = reason === 'operator' || reason === 'shutdown' ? 'cancelled' : reason
-    if (isChat(item)) {
-      this.countDiscard(reason, item.candidates.groups().length)
-      for (const event of item.candidates.events) this.metrics.traces.finish(event, outcome)
-      return
+  // Settle every input, but charge only questions absent from the final projection.
+  private discardCandidates(
+    events: Iterable<WorldEvent>, reason: DiscardReason, accounted: Set<string>, whole?: PendingReply['kind'],
+  ) {
+    const outcome: DiscardOutcome = reason === 'operator' || reason === 'shutdown' ? 'cancelled' : reason
+    let lost = whole === 'paid' ? 1 : 0
+    const expired = new Set<string>()
+    for (const event of events) {
+      this.metrics.traces.finish(event, outcome)
+      if (reason === 'pending_expired') expired.add(event.text)
+      if (accounted.has(event.text)) continue
+      accounted.add(event.text)
+      lost++
     }
-    this.countDiscard(reason, 1 + item.peers.length)
+    // Cancelling a whole turn counts even if another turn still carries the question.
+    if (expired.size && !whole) {
+      this.metrics.count('drop.pending_expired', expired.size)
+      this.metrics.count('queue.discarded_inputs', lost)
+    } else if (whole || lost || reason === 'pending_replaced') this.countDiscard(reason, lost)
+    return outcome
+  }
+
+  private recordDiscard(item: PendingReply, reason: DiscardReason, kept: Set<string>, events: WorldEvent[]): void {
+    const outcome = this.discardCandidates(events, reason, kept, item.kind)
+    if (isChat(item)) return
     if (reason !== 'shutdown') this.metrics.traces.note(item.selected, reason)
-    this.settle(item.selected, outcome === 'pending_expired' ? 'expired' : outcome === 'cancelled' ? outcome
+    this.finishSelected(item.selected, outcome === 'pending_expired' ? 'expired' : outcome === 'cancelled' ? outcome
       : outcome === 'llm_auth' ? 'failed' : 'overflow')
   }
 
   clear(reason: 'operator' | 'llm_auth'): void {
-    for (const item of this.items.slice()) {
-      if (reason === 'operator') this.metrics.traces.note(item.selected, 'clear')
-      this.discard(item, reason)
-    }
-  }
-
-  private finishPeers(groups: WorldEvent[][], selected: WorldEvent): void {
-    for (const [first, ...rest] of groups) {
-      const same = sameQuestion(first, selected)
-      if (!same) this.metrics.traces.finish(first, 'peer', selected)
-      for (const event of same ? [first, ...rest] : rest)
-        if (event !== selected) this.metrics.traces.finish(event, 'compressed', same ? selected : first)
-    }
+    if (this.items.length) this.plan(this.viewers.at(performance.now()), reason).commit()
   }
 
   refreshPeers(item: Decision, revoked = this.revoked): WorldEvent[] {
@@ -145,92 +145,278 @@ export class ReplyQueue {
     return item.peers.map(([event]) => event)
   }
 
-  // The speaker and each peer keep their own discussion boundary. A paid
-  // window has one peer clock, including after a merge or an unplayed retry.
-  launch(item: PendingReply, selection: Selection, since: number): Decision {
-    if (!isChat(item)) {
-      this.inputs.seal(item.selected)
-      if (item.arrived < since) item.peers = []
-      return item
-    }
-    const { candidates, received, ...reply } = item
-    this.finishPeers(rankedGroups(candidates.groups(), selection.rank), item.selected)
-    const peers = rankedGroups(candidates.groups(since), selection.rank)
+  // Only the launch snapshot crosses into the live reply. A paid primary never extends a chat deadline.
+  private prepareLaunch(item: PendingReply, selection: Selection, since: number): () => Decision {
+    const { bySpeaker, compareGroups } = chatRanking(selection.rank, this.inputs.chatOrder)
+    const peers = item.candidates.groups(since).map(group => group.toSorted(bySpeaker)).sort(compareGroups)
       .filter(([event]) => !sameQuestion(event, item.selected))
-    return { ...reply, peers }
+    const attached = new Set(peers.flat())
+    return () => {
+      for (const event of item.candidates.events) {
+        if (event === item.selected || attached.has(event)) continue
+        if (sameQuestion(event, item.selected)) this.metrics.traces.finish(event, 'compressed', item.selected)
+        else this.metrics.traces.finish(event, 'cancelled')
+      }
+      if (!isChat(item)) {
+        this.inputs.seal(item.selected)
+        const { candidates, ...reply } = item
+        return { ...reply, peers, peerWindow: candidates.peerWindow(item) }
+      }
+      const { candidates, received, ...reply } = item
+      return { ...reply, peers }
+    }
   }
 
-  // Apply permanent exclusions before ranking, equally for a late window and
-  // a waiting group. Count a question only when its last valid source expires.
-  private prune(item: PendingReply, now: number, revoked: (id: string) => boolean): boolean {
-    if (!isChat(item)) {
-      this.refreshPeers(item, revoked)
-      const withdrawn = revoked(item.selected.id)
-      if (!withdrawn && expires(item) > now) return true
-      // A rejected primary cannot own a peer trace. Only the withdrawn inputs are revoked.
-      for (const group of item.peers) for (const event of group)
-        this.metrics.traces.finish(event, withdrawn ? 'cancelled' : 'pending_expired')
-      if (withdrawn) this.settle(item.selected, 'revoked')
-      else this.recordDiscard(item, 'pending_expired')
+  // Resolve the complete paid batch before removing any ordinary votes.
+  // Existing objects remain untouched even when one combo splits twice.
+  private planPaid(waiting: PaidReply[], arrivals: PaidReply[], capacity: number, pinned: PendingReply | null) {
+    const packing = this.inputs.packing()
+    const held = waiting.slice()
+    const rejected: PaidReply[] = []
+    // Preserve the order of contributions, then count only surviving receivers.
+    const contributions = new Set<PaidReply>()
+    let merges = 0
+    const compare = (a: PaidReply, b: PaidReply) =>
+      Number(b.id === pinned?.id) - Number(a.id === pinned?.id) || b.rank - a.rank || comparePaid(a, b)
+    for (const incoming of arrivals.toSorted(compare)) {
+      let part: PaidReply | undefined = incoming
+      if (incoming.selected.tags.includes('gift')) for (const item of held.toSorted(comparePaid)) {
+        if (!item.selected.tags.includes('gift')) continue
+        const earlier = comparePaid(part, item) < 0
+        const older = part.lastArrived < item.lastArrived || (part.lastArrived === item.lastArrived && earlier)
+        const packed = packing.pack(item.selected, part.selected, older)
+        if (!packed) continue
+        merges++
+        contributions.add(item)
+        if (earlier) item.firstOrder = part.firstOrder
+        item.firstArrived = Math.min(item.firstArrived, part.firstArrived)
+        item.selected = packed.merged
+        if (!older) {
+          item.arrived = part.arrived
+          item.decidedAt = part.decidedAt
+          item.windowOrder = part.windowOrder
+          item.lastArrived = packed.lastMerged ?? part.lastArrived
+        }
+        if (!packed.remainder) {
+          part = undefined
+          break
+        }
+        part = {
+          ...part, selected: packed.remainder,
+          firstArrived: packed.firstRemaining.received, firstOrder: packed.firstRemaining.order,
+        }
+      }
+      if (!part) continue
+      held.push(part)
+      held.sort(compare)
+      const lost = held.length > capacity ? held.pop() : undefined
+      if (lost) rejected.push(lost)
+      contributions.add(part)
+    }
+    held.sort(compare)
+    const targets = [...contributions].filter(item => held.includes(item))
+    return { held, rejected, targets, carrier: targets[0], commit: () => {
+      packing.commit()
+      for (const item of targets) this.inputs.seal(item.selected)
+      if (merges) this.metrics.count('queue.gift_merged', merges)
+    } }
+  }
+
+  prepare(batch: WindowBatch, mode: WindowMode, selection: Selection, revoked?: Set<string>, since = -Infinity) {
+    return this.plan(selection, mode, batch, revoked && { op: 'revoke', ids: revoked }, since)
+  }
+
+  private plan(selection: Selection, mode: WindowMode | 'next' | 'operator', batch?: WindowBatch,
+    change?: Update | { op: Command['op']; target: PendingReply }, since = -Infinity) {
+    const { now } = selection
+    const retry = change?.op === 'retry'
+    const ids = change?.op === 'revoke' ? change.ids : undefined
+    const revoked = (id: string) => ids?.has(normalizeEventId(id)) || this.revoked(id)
+    const command = change && 'target' in change ? change : undefined
+    const target = command?.target
+    const skipped = command?.op === 'skip' ? target : undefined
+    let pinned = this.pinned
+    if (command?.op === 'pin') pinned = command.target
+    if (target === pinned && command?.op === 'unpin') pinned = null
+    const blocked = mode === 'llm_auth' || mode === 'shutdown' ? mode : undefined
+    const ended = new Map<WorldEvent, DiscardReason | 'revoked' | 'cancelled' | 'whole'>()
+    const live = (group: ChatCandidates) => group.events.filter(e => {
+      if (revoked(e.id)) ended.set(e, 'revoked')
+      else if (group.expired(e, now)) ended.set(e, 'pending_expired')
+      else return true
+      return false
+    })
+    const paidEnds = new Map<PaidReply, DiscardReason | 'revoked'>()
+    const validPaid = (p: PaidReply) => {
+      if (revoked(p.selected.id)) paidEnds.set(p, 'revoked')
+      else if (expires(p) <= now) paidEnds.set(p, 'pending_expired')
+      else return true
       return false
     }
-    const { candidates } = item
-    for (const group of candidates.groups()) {
-      let expired = false
-      for (const event of group) {
-        const withdrawn = revoked(event.id)
-        if (!withdrawn && !candidates.expired(event, now)) continue
-        candidates.remove(event)
-        this.metrics.traces.finish(event, withdrawn ? 'revoked' : 'pending_expired')
-        if (!withdrawn) expired = true
+    const previous = this.items
+    const originals = previous.map(p => p.candidates)
+    if (batch) originals.push(batch.candidates)
+    const waiting: PaidReply[] = []
+    const slots: ChatSlot[] = []
+    const dismissed: { item: PendingReply; events: WorldEvent[] }[] = []
+    for (const item of previous) {
+      const peers = live(item.candidates)
+      if (!isChat(item) && !validPaid(item)) {
+        const reason = paidEnds.get(item) === 'revoked' ? 'cancelled' : 'pending_expired'
+        for (const event of peers) ended.set(event, reason)
+        continue
       }
-      if (expired && !group.some(event => candidates.has(event))) this.countDiscard('pending_expired', 1)
+      // Exclude whole seats before replacements compete. Revoked and
+      // expired members keep their own outcomes even on skip or clear.
+      if (item === skipped || mode === 'operator' || mode === 'llm_auth') {
+        for (const e of peers) ended.set(e, 'whole')
+        if (peers.length || !isChat(item)) dismissed.push({ item, events: peers })
+        continue
+      }
+      if (isChat(item)) {
+        slots.push({ selected: item.selected, events: peers })
+        continue
+      }
+      waiting.push({ ...item, candidates: ChatCandidates.regroup(item.candidates.groups()
+        .map(g => g.filter(e => peers.includes(e))).filter(g => g.length), originals) })
     }
-    return candidates.events.length > 0
-  }
+    const direct = mode === 'start' && !waiting.length && !slots.some(slot => slot.events.length)
+    const arrivals = (batch?.paid ?? []).filter(validPaid)
+    if (blocked) for (const item of arrivals) paidEnds.set(item, blocked)
+    const paid = this.planPaid(waiting, blocked ? [] : arrivals, replyLimits.pending + Number(direct), pinned)
+    for (const item of paid.rejected) paidEnds.set(item, item.id ? 'pending_replaced' : 'pending_lower_priority')
 
-  // Rank-only changes keep the waiting identity and its trace. A replacement
-  // cannot inherit an operator pin or an id already visible to the operator.
-  private update(item: ChatReply, next: ChatReply): ChatReply {
-    if (next.selected === item.selected) {
-      item.rank = next.rank
-      return item
+    // Multiple paid replies can share a UID. Link superseded chat to the
+    // first admitted one, using the same order that determines the carrier.
+    const payers = retry ? [] : paid.targets
+    const payerOf = (event: WorldEvent) => payers.find(p => sameViewer(event, p.selected))?.selected
+    for (const slot of slots) slot.events = slot.events.filter(e => !payerOf(e))
+    for (const item of paid.held) for (const event of item.candidates.events)
+      if (payerOf(event)) item.candidates.remove(event)
+    const carrier = paid.carrier
+    const paidSources = paid.held.flatMap(item => item.candidates.events)
+    const incoming = batch ? live(batch.candidates) : []
+    const superseded = new Map<WorldEvent, WorldEvent>()
+    // Retry can recover the original peer window, never overwrite a newer
+    // one or claim an identity already present in the queue.
+    const retryAt = retry ? batch!.windowOrder : undefined
+    const retainWindow = retryAt !== undefined && (!carrier || (carrier.candidates.events.length > 0 &&
+      carrier.candidates.peerWindow(carrier).windowOrder >= retryAt))
+    const taken = retryAt === undefined ? undefined : new Set([
+      ...slots.flatMap(slot => slot.events), ...paidSources,
+      ...waiting.filter(p => p.windowOrder >= retryAt).map(p => p.selected),
+    ].map(e => e.uid))
+    const eligible = incoming.filter(e => {
+      if (blocked) { ended.set(e, blocked); return false }
+      const payer = payerOf(e)
+      if (payer) { superseded.set(e, payer); return false }
+      if (retainWindow || (e.uid !== null && taken?.has(e.uid))) {
+        ended.set(e, 'pending_lower_priority')
+        return false
+      }
+      return true
+    })
+    const manual = command?.op === 'reply' ? target : undefined
+    const starting = mode === 'start' || (mode === 'next' && !manual)
+    const automatic = starting && !paid.held.length
+    const allocation = allocateChat({
+      slots, incoming: eligible, order: this.inputs.chatOrder, selection, automatic,
+      paidPeers: !!carrier, paidSources, pinned: pinned?.selected,
+      manual: !starting && !skipped ? target?.selected : undefined,
+      capacity: Math.min(replyLimits.chats, replyLimits.pending - paid.held.length + Number(direct)),
+    })
+    const newChats = allocation.seats.map(({ selected, groups }) => {
+      const prior = previous.find(item => item.selected === selected)
+      return ChatCandidates.regroup(groups, originals).reply(selected, selection.rank(selected), prior?.id ?? '')
+    })
+    // A new peer window replaces the previous group only if it has a survivor.
+    const replacing = new Set(eligible.filter(e => e.uid && allocation.present.has(e)).map(e => e.uid))
+    for (const item of paid.held) {
+      if (item === carrier && allocation.attached.length) item.candidates = ChatCandidates.regroup(allocation.attached, originals)
+      else for (const e of item.candidates.events) if (replacing.has(e.uid)) item.candidates.remove(e)
     }
-    this.take(item)
-    const replacement = { ...next, id: randomUUID() }
-    this.insert(replacement, 'candidate')
-    return replacement
+    const final: PendingReply[] = [...paid.held, ...newChats]
+    const kept = new Set(final.flatMap(p => p.candidates.events))
+    const accepted = incoming.filter(e => kept.has(e))
+    const effective = Math.max(arrivals.length >= initial.windowSize ? arrivals.length : 0,
+      paid.targets.length + new Set(accepted.map(e => e.text)).size)
+    const admitted = paid.targets.length > 0 || newChats.some(item => !item.id)
+
+    const ready = manual ? final.find(p => p.id === manual.id) ?? null
+      : starting ? final[0] ?? null : null
+    const launch = ready && this.prepareLaunch(ready, selection, since)
+    let nextChange = this.nextExpiry
+    if (batch) for (const group of originals) for (const e of group.events)
+      nextChange = Math.min(nextChange, selection.nextChange(e))
+
+    // Only this closure may allocate visible IDs, transfer trace ownership or
+    // record a terminal outcome. A discarded early-close trial has no effects.
+    return { effective, direct, nextChange, commit: () => {
+      // A command can succeed without changing the next window's inputs.
+      // Compare before reusing the existing waiting objects, including peer-only removals.
+      const changed = ready !== null || pinned !== this.pinned || accepted.length > 0 ||
+        final.length !== previous.length || final.some((item, i) => {
+          const prior = previous[i]
+          return item.selected !== prior.selected || item.rank !== prior.rank ||
+            prior.candidates.events.some(e => !item.candidates.has(e))
+        })
+      const removed = ids ? previous.filter(item => ids.has(normalizeEventId(item.selected.id))).length : 0
+      if (command) this.metrics.traces.note(command.target.selected, command.op)
+      const queued: PendingReply[] = []
+      const fresh: PendingReply[] = []
+      for (const item of final) {
+        const prior = item.id && previous.find(row => row.id === item.id)
+        if (prior) Object.assign(prior, item)
+        else {
+          item.id = direct && item === ready ? batch!.id : randomUUID()
+          fresh.push(item)
+        }
+        if (item !== ready) queued.push(prior || item)
+      }
+      this.items = queued
+      this.pinned = pinned && queued.includes(pinned) ? pinned : null
+      paid.commit()
+      for (const item of fresh) {
+        if (!retry || isChat(item)) this.metrics.traces.note(item.selected, 'selected')
+        if (item === ready) continue
+        this.metrics.traces.link(item.selected, item.id)
+        this.metrics.traces.note(item.selected, 'queued')
+        if (this.paused) this.metrics.traces.note(item.selected, 'paused')
+      }
+      if (ready && !manual && !fresh.includes(ready)) this.metrics.traces.note(ready.selected, 'dequeued')
+      const accounted = new Set([...kept].map(e => e.text))
+      const pending = new Map<DiscardReason, WorldEvent[]>()
+      const incomingSet = new Set(incoming)
+      for (const group of originals) for (const e of group.events) {
+        if (kept.has(e)) continue
+        const reason = ended.get(e)
+        if (reason === 'whole') continue
+        const owner = superseded.get(e) ?? allocation.compressed.get(e)
+        if (reason === 'revoked' || reason === 'cancelled') this.metrics.traces.finish(e, reason)
+        else if (owner && !reason) this.metrics.traces.finish(e, 'compressed', owner)
+        else {
+          const drop = reason ?? (automatic && selection.automatic(e) === null ? 'recent_viewer'
+            : incomingSet.has(e) || allocation.rejected.has(e) ? 'pending_lower_priority' : 'pending_replaced')
+          const events = pending.get(drop)
+          if (events) events.push(e)
+          else pending.set(drop, [e])
+        }
+      }
+      for (const { item, events } of dismissed) {
+        if (mode === 'operator') this.metrics.traces.note(item.selected, 'clear')
+        this.recordDiscard(item, mode === 'llm_auth' ? mode : 'operator', accounted, events)
+      }
+      for (const [reason, events] of pending) this.discardCandidates(events, reason, accounted)
+      for (const [item, reason] of paidEnds) {
+        if (reason === 'revoked') this.finishSelected(item.selected, 'revoked')
+        else this.recordDiscard(item, reason, accounted, [])
+      }
+      return { ready: launch ? launch() : null, admitted, removed, changed, applied: true }
+    } }
   }
 
-  refresh(now: number, activeUid?: string | null, operatorId?: string): Selection {
-    return this.reconcile(now, activeUid, this.revoked, operatorId)
-  }
-
-  private reconcile(now: number, activeUid: string | null | undefined, revoked: (id: string) => boolean, operatorId?: string) {
-    const selection = this.viewers.at(now, activeUid)
-    for (const item of this.items.slice()) {
-      if (!this.prune(item, now, revoked)) this.take(item)
-      else if (isChat(item)) this.rerank(item, selection, operatorId)
-    }
-    this.sort()
-    return selection
-  }
-
-  private rerank(item: ChatReply, selection: Selection, operatorId?: string): void {
-    // An operator targets the displayed speaker. Only permanent removal
-    // invalidates that target, even if a newly acquired reserve scores higher.
-    if ((item === this.pinned || item.id === operatorId) && item.candidates.has(item.selected)) {
-      item.rank = selection.rank(item.selected)
-      return
-    }
-    const next = item.candidates.pick(item.id, selection.rank)
-    if (next) this.update(item, next)
-    else this.take(item)
-  }
-
-  revoke(ids: Set<string>, now: number, activeUid?: string | null) {
-    const matches = (id: string) => ids.has(normalizeEventId(id))
-    const removed = new Set(this.items.filter(item => matches(item.selected.id)).map(item => normalizeEventId(item.selected.id)))
+  revokeReceipts(ids: Set<string>): number {
+    const removed = new Set<string>()
     for (const { eventId, row } of this.recent) {
       if (!ids.has(eventId) || row.outcome === 'revoked') continue
       // An expiry callback may have won the race with the deletion frame.
@@ -239,187 +425,49 @@ export class ReplyQueue {
       row.outcome = 'revoked'
       row.text = row.nickname = ''
     }
-    const selection = this.reconcile(now, activeUid, id => matches(id) || this.revoked(id))
-    return { removed: removed.size, selection }
+    return removed.size
   }
 
-  private automatic(item: PendingReply, selection: Selection): PendingReply | null {
-    return !isChat(item) || this.pinned === item ? item : item.candidates.pick(item.id, selection.automatic)
+  // The command and the launch gate describe one projection. Do not
+  // commit a waiting winner before automatic cooldowns are known.
+  advance(selection: Selection, start: boolean, change?: QueueChange, since = -Infinity) {
+    const mode = start ? 'next' : 'wait'
+    if (change && 'id' in change) {
+      // A stale ID cannot trigger a replacement. Leave the original wake-up intact.
+      const target = this.find(change.id)
+      if (!target || expires(target) <= selection.now || this.revoked(target.selected.id))
+        return { ready: null, removed: 0, changed: false, applied: false }
+      return this.plan(selection, mode, undefined, { op: change.op, target }, since).commit()
+    }
+    const batch = change?.op === 'retry' ? this.retryBatch(change.decision) : undefined
+    return this.plan(selection, mode, batch, change, since).commit()
   }
 
-  // Project before sorting: a non-head group can supply a newer eligible
-  // speaker. Unchosen projections never acquire an ID, a pin or a trace.
-  next(selection: Selection): PendingReply | null {
-    const ranked = this.items.map(item => ({ item, ready: this.automatic(item, selection) }))
-      .sort((a, b) => this.compare(a.ready ?? a.item, b.ready ?? b.item))
-    for (const { item, ready } of ranked) {
-      if (!ready) {
-        this.discard(item, 'recent_viewer')
-        continue
-      }
-      let next = item
-      if (isChat(item) && isChat(ready) && ready.selected !== item.selected) next = this.update(item, ready)
-      this.metrics.traces.note(next.selected, 'dequeued')
-      this.take(next)
-      return next
-    }
-    return null
+  refresh(now: number, activeUid?: string | null): Selection {
+    const selection = this.viewers.at(now, activeUid)
+    if (this.items.length) this.advance(selection, false)
+    return selection
   }
 
-  private insert(item: PendingReply, origin: 'candidate' | 'retry'): void {
-    // Window ranking and gift splits are provisional. A retry keeps its original selection.
-    if (origin === 'candidate') this.metrics.traces.note(item.selected, 'selected')
-    this.metrics.traces.link(item.selected, item.id)
-    this.metrics.traces.note(item.selected, 'queued')
-    if (this.paused) this.metrics.traces.note(item.selected, 'paused')
-    this.items.push(item)
-    this.sort()
+  revoke(ids: Set<string>, now: number, activeUid?: string | null) {
+    return this.revokeReceipts(ids) + this.advance(this.viewers.at(now, activeUid), false, { op: 'revoke', ids }).removed
   }
 
-  private mergePaid(decision: PaidReply): PaidReply | null {
-    // Iterate in FIFO order even if the operator has pinned a later group.
-    const gifts = this.items.filter((item): item is PaidReply => !isChat(item) && item.selected.tags.includes('gift')).sort(comparePaid)
-    for (const item of gifts) {
-      const earlier = comparePaid(decision, item) < 0
-      const age = decision.lastArrived - item.lastArrived
-      const older = age < 0 || (age === 0 && earlier)
-      const packed = this.inputs.pack(item.selected, decision.selected, older)
-      if (!packed) continue
-      if (earlier) item.firstOrder = decision.firstOrder
-      item.selected = packed.merged
-      item.firstArrived = Math.min(item.firstArrived, decision.firstArrived)
-      if (!older) {
-        item.arrived = decision.arrived
-        item.lastArrived = packed.lastMerged ?? decision.lastArrived
-        item.decidedAt = decision.decidedAt
-        item.peers = decision.peers
-      }
-      this.metrics.count('queue.gift_merged')
-      this.sort()
-      if (!packed.remainder) return null
-      decision = {
-        ...decision, selected: packed.remainder, peers: [],
-        firstArrived: packed.firstRemaining.received, firstOrder: packed.firstRemaining.order,
-      }
-    }
-    this.inputs.seal(decision.selected)
-    return decision
-  }
-
-  // A viewer may update their message and a question may move to a new
-  // window. Resolve ownership for the whole batch before replacing speakers.
-  private transfer(incoming: WorldEvent[], target: ChatReply | null, selection: Selection, winner?: WorldEvent): void {
-    const updated = (event: WorldEvent) => incoming.some(next => sameViewer(event, next))
-    const chats = this.items.filter(isChat)
-    const owners = new Map(chats.filter(item => !updated(item.selected) &&
-      !(winner && sameQuestion(item.selected, winner))).map(item => [item.selected.text, item]))
-    for (const item of chats) {
-      const { candidates } = item
-      for (const event of candidates.events) {
-        if (!updated(event)) {
-          if (!target || owners.has(event.text) || !incoming.some(next => sameQuestion(event, next))) continue
-          if (candidates.transfer(event, target.candidates)) continue
-        }
-        candidates.remove(event)
-        this.metrics.traces.finish(event, 'pending_replaced')
-        if (event === item.selected) this.countDiscard('pending_replaced', 1)
-      }
-    }
-    if (target) for (const event of incoming) {
-      const owner = owners.get(event.text)
-      if (!owner || target.candidates.transfer(event, owner.candidates)) continue
-      target.candidates.remove(event)
-      this.metrics.traces.finish(event, 'compressed', owner.selected)
-    }
-    // A transferred reserve can outrank a surviving speaker in either
-    // direction. Re-elect before competing for capacity or preemption.
-    for (const item of chats) this.rerank(item, selection)
-  }
-
-  private mergeChat(item: ChatReply, selection: Selection): ChatReply | null {
-    const chats = this.items.filter(isChat)
-    if (!chats.length) return item
-    const { candidates } = item
-    const waiting = chats.flatMap(chat => chat.candidates.events)
-    const protectedBy = (owner: ChatReply, event: WorldEvent) =>
-      owner === this.pinned || owner.rank > selection.rank(event)
-    const protectedQuestion = (event: WorldEvent) =>
-      chats.some(chat => sameQuestion(chat.selected, event) && protectedBy(chat, event))
-    const fresh = chats.some(chat => chat.rank >= 0)
-    const size = candidates.groups().length
-    // A protected viewer cannot be replaced. A different viewer asking the
-    // protected question is still a reserve, even with no other speaker.
-    for (const event of candidates.events) {
-      if (!waiting.some(previous => strongerMessage(previous, event)) &&
-          !chats.some(chat => sameViewer(chat.selected, event) && protectedBy(chat, event))) continue
-      candidates.remove(event)
-      this.metrics.traces.finish(event, 'pending_lower_priority')
-    }
-    const winner = candidates.pick(item.id, event => {
-      const score = selection.rank(event)
-      return protectedQuestion(event) || (fresh && score === recentViewerRank) ? null : score
-    })
-    if (winner) {
-      this.transfer(candidates.events, item, selection, winner.selected)
-      return candidates.pick(item.id, selection.rank)
-    }
-
-    const reserves = candidates.events.filter(protectedQuestion)
-    if (reserves.length) this.transfer(reserves, item, selection)
-    for (const event of candidates.events) this.metrics.traces.finish(event, 'pending_lower_priority')
-    const discarded = size - new Set(reserves.map(event => event.text)).size
-    if (discarded) this.countDiscard('pending_lower_priority', discarded)
-    return null
-  }
-
-  private enqueue(item: PendingReply, selection: Selection, origin: 'candidate' | 'retry'): boolean {
-    let admitted: PendingReply | null
-    if (isChat(item)) {
-      admitted = this.mergeChat(item, selection)
-      if (!admitted) return false
-    } else {
-      this.transfer([item.selected], null, selection)
-      admitted = this.mergePaid(item)
-      if (!admitted) return true
-    }
-    this.insert(admitted, origin)
-    if (this.items.length <= replyLimits.pending && this.items.filter(isChat).length <= replyLimits.chats) return true
-    const last = this.items[this.items.length - 1]
-    this.discard(last, isChat(item) && last !== admitted ? 'pending_replaced' : 'pending_lower_priority')
-    return last !== admitted || (!isChat(item) && item !== admitted)
-  }
-
-  private admitWindow(batch: PendingReply[], selection: Selection): PendingReply[] {
-    const live: PendingReply[] = []
-    for (const item of batch) {
-      if (!this.prune(item, selection.now, this.revoked)) continue
-      if (!isChat(item)) this.finishPeers(item.peers, item.selected)
-      live.push(isChat(item) ? item.candidates.pick(item.id, selection.rank)! : item)
-    }
-    return live
-  }
-
-  // Preempt once for the whole admitted batch. An invalid primary cannot
-  // mask an accepted sibling, including a partial gift merge at capacity.
-  receive(batch: PendingReply[], mode: WindowMode, selection: Selection) {
-    const live = this.admitWindow(batch, selection)
-    if (mode === 'llm_auth' || mode === 'shutdown') {
-      for (const item of live) this.recordDiscard(item, mode)
-      return { ready: null, admitted: false }
-    }
-
-    const direct = mode === 'start' ? live.shift() : undefined
-    const ready = direct ? this.automatic(direct, selection) : null
-    if (ready) this.metrics.traces.note(ready.selected, 'selected')
-    else if (direct) this.recordDiscard(direct, 'recent_viewer')
-    let admitted = false
-    for (const item of live) if (this.enqueue(item, selection, 'candidate')) admitted = true
-    return { ready, admitted }
+  next(selection: Selection, since = -Infinity): Decision | null {
+    return this.advance(selection, true, undefined, since).ready
   }
 
   requeue(decision: Decision, selection: Selection): void {
+    this.advance(selection, false, { op: 'retry', decision })
+  }
+
+  private retryBatch(decision: Decision): WindowBatch {
     if (decision.kind !== 'paid') throw new Error('Only unplayed paid replies can retry')
-    if (this.prune(decision, selection.now, this.revoked))
-      this.enqueue({ ...decision, id: randomUUID() }, selection, 'retry')
+    const { peers, peerWindow, ...reply } = decision
+    return {
+      ...reply, decidedAt: peerWindow.decidedAt, windowOrder: peerWindow.windowOrder,
+      candidates: this.inputs.candidates(peers, peerWindow.windowAt, peerWindow.decidedAt, peerWindow.windowOrder),
+      paid: [{ ...reply, id: '', candidates: this.inputs.candidates([], reply.arrived, reply.decidedAt, reply.windowOrder) }],
+    }
   }
 }

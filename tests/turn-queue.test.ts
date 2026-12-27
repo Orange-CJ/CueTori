@@ -1,14 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { initial, replyLimits } from '../contracts/index'
+import { budgetMs, initial, replyLimits } from '../contracts/index'
 import { Window, priority } from '../server/Window'
 import { normalizeWorld } from '../server/DanmakuClient'
 import { Metrics } from '../server/Metrics'
 import { TurnCoordinator } from '../server/TurnCoordinator'
 import { baseSettings, makeDummyConfig, makeEvent } from './fixtures'
 import { writeDelta, finishStream } from './fixtures/sse'
-import { firstSentence, longSentence, deferred, setupTurn } from './fixtures/turn'
+import { firstSentence, longSentence, deferred, setupTurn, observedWindow } from './fixtures/turn'
 import { setupCoordinator } from './fixtures/coordinator'
 
 const delay = (ms: number) => new Promise<void>(r => setTimeout(r, ms))
@@ -144,6 +144,270 @@ for (const order of ['AB', 'BA']) test('SC replaces even a hidden mention before
   for (let i = 0; i < 2 && coordinator.operatorStatus.busy; i++) await coordinator.waitForActiveTurn()
   assert.equal(coordinator.operatorStatus.busy, false)
   assert.deepEqual(context.getMemorySnapshot().pairs.map(p => p.eventId), [...order].map(uid => 'sc' + uid))
+})
+
+for (const phase of ['fresh', 'expired', 'updated', 'mention', 'keyword'] as const)
+test('chat beside an SC keeps its own deadline and viewer ownership: ' + phase, async t => {
+  const prompts: string[][] = []
+  const { coordinator, window, context, metrics } = await setupTurn(t, async (req, res) => {
+    let body = ''
+    for await (const chunk of req) body += chunk
+    const { selected, otherViewers } = JSON.parse(JSON.parse(body).messages.at(-1).content)
+    prompts.push([selected, ...otherViewers].map(event => event.text))
+    writeDelta(res, firstSentence); finishStream(res)
+  })
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  window.accept(chat('old', 'C', '旧问题？'))
+  window.flush()
+  now += 500
+  const arrived = now
+  const peer = chat('peer', 'C', '新问题？')
+  if (phase === 'mention' || phase === 'keyword') peer.tags = ['chat', phase]
+  window.accept(peer)
+  now += 250
+  window.accept({ ...chat('sc', 'A', 'SC'), tags: ['sc'] })
+  window.flush()
+  assert.deepEqual(coordinator.operatorStatus.waiting.map(row => row.text), ['SC'])
+  const protectedPeer = phase === 'mention' || phase === 'keyword'
+  const updated = phase === 'updated'
+  const admitted = phase === 'fresh' || protectedPeer
+  if (updated || protectedPeer) {
+    now += 500
+    window.accept(chat('new', 'C', '最新问题？'))
+    window.flush()
+  } else now = arrived + replyLimits.chatMs - (phase === 'fresh' ? 1 : 0)
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'resume', requestId: 'r' })
+  for (let i = 0; i < 2 && coordinator.operatorStatus.busy; i++) await coordinator.waitForActiveTurn()
+  assert.deepEqual(prompts, admitted ? [['SC', '新问题？']] : updated ? [['SC'], ['最新问题？']] : [['SC']])
+  const outcomes = metrics.traces.list('recent').filter(row => row.kind === 'chat').map(row => row.outcome)
+  assert.ok(outcomes.includes(admitted ? 'peer' : updated ? 'replied' : 'pending_expired'))
+  assert.equal(outcomes.includes('pending_lower_priority'), protectedPeer)
+  assert.equal(outcomes.filter(outcome => outcome === 'pending_replaced').length, updated ? 2 : 1)
+  assert.equal(metrics.counters.get('queue.discarded_inputs'), phase === 'fresh' ? 1 : 2)
+  const idle = context.assemble(makeEvent(), [], coordinator.currentSettings, { proactiveTopic: '暖场' })
+  assert.deepEqual(JSON.parse(idle.at(-1)!.content).unselectedQuestions,
+    admitted ? [{ text: '新问题？', occurrences: 1 }] : undefined)
+})
+
+test('one burst of identical questions creates a single reply with the newest eligible speaker', async t => {
+  let calls = 0
+  const { coordinator, window, context } = await setupTurn(t, (req, res) => {
+    calls++
+    req.resume()
+    writeDelta(res, firstSentence)
+    finishStream(res)
+  })
+  const size = initial.windowSize ** 2
+  for (let i = 0; i <= size; i++) window.accept(chat('b' + i, 'u' + i, 'Q'))
+  assert.equal(coordinator.operatorStatus.busy, false)
+  window.flush()
+  await coordinator.waitForActiveTurn()
+  assert.equal(calls, 1)
+  assert.deepEqual(context.getMemorySnapshot().pairs.map(pair => pair.nickname), ['u' + size])
+})
+
+test('an unrelated withdrawal cannot delay closing a window when space opens', async t => {
+  const { coordinator, window, metrics } = await setupTurn(t, () => assert.fail())
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const tick = (ms: number) => { now += ms; t.mock.timers.tick(ms) }
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'pause' })
+  for (const uid of '123456') window.accept(makeEvent({ id: uid, uid, tags: ['sc'] }))
+  window.flush()
+  for (const uid of 'ABCDEFGH') window.accept(chat(uid, uid, uid))
+  tick(1)
+  coordinator.revokeEvents(['unrelated'])
+  tick(49)
+  assert.ok(window.hasCandidates)
+  tick(1)
+  coordinator.revokeEvents(['1', '2'])
+  tick(1)
+  assert.equal(window.hasCandidates, false)
+  tick(8)
+  window.accept(chat('I', 'I', 'I'))
+  tick(400)
+  assert.deepEqual(coordinator.operatorStatus.waiting.slice(-2).map(r => r.nickname), ['I', 'A'])
+  assert.equal(metrics.counters.get('queue.discarded_inputs') ?? 0, 0)
+})
+
+test('only a real gate change wakes a full mixed window with no waiting replies', async t => {
+  const { coordinator, metrics, context } = await setupTurn(t, (req, res) => {
+    req.resume(); writeDelta(res, firstSentence); finishStream(res)
+  })
+  const prepare = t.mock.fn(coordinator.schedule)
+  const window = new Window(metrics, prepare, () => false, context.isEventRevoked)
+  t.after(() => window.close())
+  coordinator.attach({ publish() {}, updateSettings() {}, updateStageState() {} }, window)
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const tick = (ms: number) => { now += ms; t.mock.timers.tick(ms) }
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'pause' })
+  for (const uid of '1234567') window.accept(makeEvent({ uid, tags: ['sc'] }))
+  window.accept(chat('C', 'C', 'Q'))
+  tick(1)
+  coordinator.revokeEvents(['unrelated'])
+  tick(49)
+  assert.equal(prepare.mock.callCount(), 1)
+  assert.equal(coordinator.pendingCount, 0)
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'resume', requestId: 'resume' })
+  assert.ok(window.hasCandidates)
+  tick(1)
+  assert.equal(prepare.mock.callCount(), 2)
+  assert.equal(window.hasCandidates, false)
+  assert.equal(coordinator.pendingCount, replyLimits.pending)
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'hold' })
+  await coordinator.waitForActiveTurn()
+})
+
+for (const recover of [false, true]) test('released filter shares the SC deletion batch, recovery=' + recover, async t => {
+  const { coordinator, metrics, context } = await setupTurn(t, (req, res) => {
+    assert.ok(recover)
+    req.resume(); writeDelta(res, firstSentence); finishStream(res)
+  })
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  const window = new Window(metrics, coordinator.schedule, () => false, context.isEventRevoked,
+    event => event.id === 'held' ? new Promise(() => {}) : Promise.resolve(event))
+  t.after(() => window.close())
+  coordinator.attach({ publish() {}, updateSettings() {}, updateStageState() {} }, window)
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  const sc = (id: string) => makeEvent({ id, uid: id, nickname: id, tags: ['sc'] })
+  if (recover) {
+    window.accept(chat('A', 'A', 'A'))
+    await new Promise<void>(resolve => setImmediate(resolve))
+    window.flush()
+    window.accept(sc('old0'))
+  } else for (let i = 0; i < replyLimits.pending; i++) window.accept(sc('old' + i))
+  await new Promise<void>(resolve => setImmediate(resolve))
+  window.flush()
+  assert.equal(coordinator.pendingCount, recover ? 2 : replyLimits.pending)
+  if (recover) {
+    Object.assign(coordinator, { mutedUntil: now + 1_000 })
+    await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'resume', requestId: 'r' })
+  }
+  window.accept(sc('held'))
+  window.accept(sc('new'))
+  for (let i = 1; i < initial.windowSize; i++) window.accept(chat('q' + i, 'u' + i, 'Q' + i))
+  await new Promise<void>(resolve => setImmediate(resolve))
+  now += 1_000
+  coordinator.revokeEvents(['held', 'old0'])
+  const { waiting, recentPaid, current } = coordinator.operatorStatus
+  assert.equal(waiting.length, recover ? 1 : replyLimits.pending)
+  assert.equal(waiting.at(-1)?.nickname, recover ? 'A' : 'new')
+  if (recover) {
+    assert.equal(current?.nickname, 'new')
+    await coordinator.waitForActiveTurn()
+    await coordinator.waitForActiveTurn()
+    assert.deepEqual(context.getMemorySnapshot().pairs.map(p => p.eventId), ['new', 'A'])
+  }
+  assert.deepEqual(recentPaid.map(row => row.outcome), ['revoked', 'revoked'])
+  assert.equal(metrics.counters.get('sc.deleted'), 2)
+  assert.equal(metrics.counters.get('queue.discarded_inputs') ?? 0, 0)
+})
+
+for (const age of [0, 10_000, initial.dedupMs - 1, initial.dedupMs])
+test('a rejected sibling cannot give a demoted incumbent the winning vote, age=' + age, async t => {
+  const { coordinator, window, context } = await setupTurn(t, (req, res) => {
+    req.resume(); writeDelta(res, firstSentence); finishStream(res)
+  })
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const duration = budgetMs.arrivalToDecision
+  const step = (ms: number) => { now += ms; t.mock.timers.tick(ms) }
+  const r = chat('r', 'R', 'Q')
+  if (age) { window.markReplied(r); now += age - 4 * duration }
+  window.accept(r)
+  step(duration)
+  for (const uid of 'KL') {
+    window.accept({ ...chat(uid, uid, '@' + uid), tags: ['mention'] })
+    step(duration)
+  }
+  window.accept(chat('x', 'X', 'W'))
+  step(31)
+  window.accept(chat('c', 'C', 'Q'))
+  step(duration - 31)
+  t.mock.timers.reset()
+  const expected = age && age < initial.dedupMs ? 'C' : 'X'
+  assert.equal(coordinator.operatorStatus.waiting.at(-1)?.nickname, expected)
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'resume', requestId: 'r' })
+  for (let i = 0; i < 3 && coordinator.operatorStatus.busy; i++) await coordinator.waitForActiveTurn()
+  assert.deepEqual(context.getMemorySnapshot().pairs.map(pair => pair.nickname), ['L', 'K', expected])
+})
+
+for (const remaining of [2, 3]) test('a closed exchange keeps both original topics or loses both seats, capacity=' + remaining, async t => {
+  const prompts: string[][] = []
+  const { coordinator, window, context } = await setupTurn(t, async (req, res) => {
+    let body = ''
+    for await (const chunk of req) body += chunk
+    const { selected, otherViewers } = JSON.parse(JSON.parse(body).messages.at(-1).content)
+    prompts.push([selected, ...otherViewers].map(e => e.nickname))
+    writeDelta(res, firstSentence)
+    finishStream(res)
+  })
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  const paid = remaining === 2 ? 'EFGH' : ''
+  for (const uid of paid) window.accept(makeEvent({ uid, nickname: uid, tags: ['sc'] }))
+  window.flush()
+  window.accept(chat('a0', 'A', 'P'))
+  window.flush()
+  window.accept(chat('b0', 'B', 'Q'))
+  window.flush()
+  const previous = coordinator.operatorStatus.waiting.slice(paid.length).map(r => r.id)
+  window.accept(chat('a1', 'A', 'Q'))
+  window.accept(chat('b1', 'B', 'P'))
+  window.accept({ ...chat('k', 'K', '@host'), tags: ['mention'] })
+  window.flush()
+  assert.ok(coordinator.operatorStatus.waiting.every(r => !previous.includes(r.id)))
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'resume', requestId: 'r' })
+  for (let i = 0; i < replyLimits.pending && coordinator.operatorStatus.busy; i++) await coordinator.waitForActiveTurn()
+  assert.deepEqual(prompts.slice(paid.length), paid ? [['K', 'A', 'B']] : [['K'], ['B'], ['A']])
+  assert.deepEqual(context.getMemorySnapshot().pairs.map(p => p.nickname), prompts.map(group => group[0]))
+})
+
+for (const reserve of [false, true]) for (const age of [null, 10_000, initial.dedupMs - 1, initial.dedupMs])
+test(`a viewer changing questions leaves only independently supported slots, reserve=${reserve}, age=${age}`, async t => {
+  const prompts: string[][] = []
+  const { coordinator, window, context, metrics } = await setupTurn(t, async (req, res) => {
+    let body = ''
+    for await (const chunk of req) body += chunk
+    const { selected, otherViewers } = JSON.parse(JSON.parse(body).messages.at(-1).content)
+    prompts.push([selected, ...otherViewers].map(event => event.text))
+    writeDelta(res, firstSentence); finishStream(res)
+  })
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const c = chat('c', 'C', 'Q')
+  const duration = budgetMs.arrivalToDecision
+  const closeWindow = () => {
+    now += duration
+    t.mock.timers.tick(duration)
+    assert.equal(window.hasCandidates, false)
+  }
+  if (age !== null) {
+    window.markReplied(c)
+    now += age - 2 * duration
+  }
+  if (reserve) window.accept(chat('d', 'D', 'Q'))
+  window.accept(chat('b', 'B', 'Q'))
+  closeWindow()
+  window.accept({ ...chat('new', 'B', '@host new'), tags: ['mention'] })
+  window.accept(c)
+  closeWindow()
+  t.mock.timers.reset()
+  const expected = reserve ? [['@host new'], ['Q']] : [['@host new', 'Q']]
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'resume', requestId: 'r' })
+  for (let i = 0; i < 2 && coordinator.operatorStatus.busy; i++) await coordinator.waitForActiveTurn()
+  assert.deepEqual(prompts, expected)
+  assert.deepEqual(context.getMemorySnapshot().pairs.map(p => p.nickname), reserve ? ['B', 'D'] : ['B'])
+  assert.equal(metrics.counters.get('queue.discarded_inputs') ?? 0, 0)
 })
 
 test('cross-window transfer cannot restore an older question beside the same viewer', async t => {
@@ -620,7 +884,7 @@ test('SuperChat normalization (Web and BliveChat) and same-viewer gift combo mer
 
   const picked: ReturnType<typeof makeEvent>[] = []
   const metrics = new Metrics()
-  const win = new Window(metrics, d => picked.push(d.selected), () => false)
+  const win = observedWindow(metrics, d => picked.push(d.selected), () => false)
   win.accept(makeEvent({ id: 'g1', uid: '100', tags: ['gift'], text: '送出 小心心 ×1' }))
   win.accept(makeEvent({ id: 'g2', uid: '100', tags: ['gift'], text: '送出 小心心 ×2' }))
   win.flush()
@@ -794,6 +1058,43 @@ for (const loss of ['expired', 'sc', 'unpin', 'skip'] as const) test('pinned que
   }
 })
 
+for (const owner of ['pin', 'mention']) for (const loss of ['sc', 'expiry']) {
+  test(`a full queue keeps a reserve for ${owner} after ${loss} despite a rejected sibling`, async t => {
+    const { coordinator, window, metrics } = await setupTurn(t, () => assert.fail('paused'))
+    let now = 100_000
+    t.mock.method(performance, 'now', () => now)
+    await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+    window.accept({ ...chat('B', 'B', 'Q'), tags: [owner === 'pin' ? 'chat' : 'mention'] })
+    window.flush()
+    const id = coordinator.operatorStatus.waiting[0].id
+    if (owner === 'pin') await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pin', id, requestId: 'pin' })
+    now += 500
+    for (const uid of 'KL') {
+      window.accept({ ...chat(uid, uid, uid), tags: ['keyword'] })
+      window.flush()
+    }
+    const sibling = chat('C', 'C', 'unrelated')
+    const reserve = chat('D', 'D', 'Q')
+    for (const event of loss === 'sc' ? [sibling, reserve] : [reserve, sibling]) window.accept(event)
+    window.flush()
+    assert.equal(metrics.counters.get('queue.discarded_inputs'), 1)
+    assert.equal(coordinator.operatorStatus.waiting.find(row => row.text === 'Q')?.id, id)
+    if (loss === 'sc') {
+      window.accept({ ...chat('S', 'B', 'paid'), tags: ['sc'] })
+      window.flush()
+    } else {
+      now += replyLimits.chatMs - 500
+      coordinator.providerChanged()
+    }
+    const next = coordinator.operatorStatus.waiting.find(row => row.text === 'Q')
+    assert.equal(next?.nickname, 'D')
+    assert.notEqual(next?.id, id)
+    assert.equal(next?.pinned, false)
+    assert.equal(next?.remainingMs, loss === 'sc' ? replyLimits.chatMs : 500)
+    assert.equal(metrics.counters.get('queue.discarded_inputs'), 1)
+  })
+}
+
 for (const queued of [false, true]) test('expired questions count once per text, queued=' + queued, async t => {
   const { coordinator, window, metrics } = await setupTurn(t, () => assert.fail('paused'))
   let now = 100_000
@@ -905,6 +1206,63 @@ test('a known SC revocation beats late expiry and authentication failure', async
   }
   assert.deepEqual(coordinator.operatorStatus.recentPaid.map(p => [p.outcome, p.nickname, p.text]),
     [['revoked', '', ''], ['revoked', '', '']])
+})
+
+test('a stale command cannot consume a due automatic wake-up or launch the new speaker', async t => {
+  const { coordinator, window, context, events } = await setupTurn(t, (req, res) => {
+    req.resume(); writeDelta(res, firstSentence); finishStream(res)
+  })
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  window.accept(chat('P', 'P', 'Q')); window.flush()
+  const id = coordinator.operatorStatus.waiting[0].id
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pin', id, requestId: 'keep' })
+  now += 10_000
+  window.accept(chat('D', 'D', 'Q')); window.flush()
+  Object.assign(coordinator, { mutedUntil: 115_000 })
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'resume', requestId: 'r' })
+  now += 5_000
+  for (const op of ['reply', 'skip', 'pin', 'unpin'] as const) {
+    await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op, id, requestId: op })
+    assert.ok(events.some(e => e.type === 'ack' && e.requestId === op && !e.ok))
+    assert.equal(coordinator.operatorStatus.current, null)
+  }
+  t.mock.timers.tick(5_000)
+  await coordinator.waitForActiveTurn()
+  assert.deepEqual(context.getMemorySnapshot().pairs.map(p => p.eventId), ['D'])
+})
+
+test('skip excludes the whole live seat before another speaker expires and reserves compete', async t => {
+  const { coordinator, window, metrics, context } = await setupTurn(t, (req, res) => {
+    req.resume(); writeDelta(res, firstSentence); finishStream(res)
+  })
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  const reserve = chat('D', 'D', 'Q')
+  window.viewers.markReplied(reserve, now - 10_000)
+  window.accept(chat('P', 'P', 'Q')); window.flush()
+  now += 1_000
+  window.accept(reserve); window.flush()
+  now += 1_000
+  window.accept({ ...chat('K', 'K', 'K'), tags: ['mention'] })
+  window.accept(chat('peer', 'peer', 'other'))
+  window.flush()
+  const [k, p] = coordinator.operatorStatus.waiting
+  assert.equal(k.nickname, 'K')
+  now = 100_000 + replyLimits.chatMs
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'skip', requestId: 's', id: k.id })
+  const [d] = coordinator.operatorStatus.waiting
+  assert.deepEqual([d.nickname, d.remainingMs], ['D', 1_000])
+  assert.notEqual(d.id, p.id)
+  assert.equal(metrics.counters.get('queue.discarded_inputs'), 2)
+  assert.equal(metrics.counters.get('drop.operator'), 1)
+  assert.deepEqual(metrics.traces.list('recent').map(e => e.outcome).sort(), ['cancelled', 'cancelled', 'pending_expired', null].sort())
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'resume', requestId: 'r' })
+  await coordinator.waitForActiveTurn()
+  assert.deepEqual(context.getMemorySnapshot().pairs.map(p => p.eventId), ['D'])
 })
 
 for (const op of ['pin', 'reply', 'unpin'] as const) test('live manual target survives soft reranking on ' + op, async t => {

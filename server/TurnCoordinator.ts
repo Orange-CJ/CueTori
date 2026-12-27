@@ -21,9 +21,9 @@ import { LiveReply } from './turn/LiveReply'
 import { LocalSpeech } from './turn/LocalSpeech'
 import type { ActiveTurn, CoordinatorDeps, PlaybackHost } from './turn/types'
 import { PlaybackSession } from './PlaybackSession'
-import type { Window } from './Window'
-import { priority, type Decision, type PaidReply, type PendingReply, type Selection } from './ReplyCandidates'
-import { ReplyQueue } from './ReplyQueue'
+import type { PrepareWindow, Window, WindowBatch } from './Window'
+import { priority, type Decision, type PendingReply, type Selection } from './ReplyCandidates'
+import { ReplyQueue, type QueueChange } from './ReplyQueue'
 import type { StandaloneWSServer } from './StandaloneWSServer'
 import { normalizeEventId } from './types'
 
@@ -101,6 +101,7 @@ export class TurnCoordinator {
       publishStatus: () => this.publishOperatorStatus(),
       settled: () => {
         this.lastActivityAt = performance.now()
+        this.window?.changed?.()
         this.scheduleNextPending()
       },
     })
@@ -116,7 +117,6 @@ export class TurnCoordinator {
       authFailed: turn => {
         this.httpAuthBlocked = true
         if (this.llmAuthBlocked) {
-          this.refreshPending(performance.now())
           this.queue.clear('llm_auth')
           if (this.pendingTimer !== null) {
             clearTimeout(this.pendingTimer)
@@ -142,7 +142,7 @@ export class TurnCoordinator {
     this.queue = new ReplyQueue(this.deps.metrics, window.inputs, window.viewers, this.deps.context.isEventRevoked)
     this.window.onActivity?.(this.noteViewerActivity, () => this.resetIdleTimer(), (event, reason) => {
       if (reason === 'cancelled') this.deps.metrics.count('drop.window_cancelled')
-      this.queue.recordOutcome(event, reason)
+      if (priority(event) >= 3) this.queue.recordOutcome(event, reason, true)
       if ((reason === 'filtered' || reason === 'expired') && priority(event) >= 3) this.publishOperatorStatus()
     })
   }
@@ -198,7 +198,9 @@ export class TurnCoordinator {
   }
 
   providerChanged(): void {
-    this.scheduleNextPending()
+    const now = performance.now()
+    if (this.deps.replyProvider && this.admission('pending', now) === 'start') this.window?.changed?.()
+    this.scheduleNextPending(undefined, now)
   }
 
   get llmState(): OperatorDiagnostics['llm'] {
@@ -223,7 +225,10 @@ export class TurnCoordinator {
     }
   }
 
+  private revoking = false
+
   publishOperatorStatus(): void {
+    if (this.revoking) return
     this.hub?.publish({ type: 'operator_status', ...this.operatorStatus }, 'operator')
   }
 
@@ -333,6 +338,7 @@ export class TurnCoordinator {
     if (this.pausedBeforeModelChange === undefined) return
     this.queue.setPaused(this.pausedBeforeModelChange)
     this.pausedBeforeModelChange = undefined
+    if (!this.queue.paused) this.window?.changed?.()
     this.lastActivityAt = performance.now()
     this.scheduleNextPending()
   }
@@ -350,15 +356,13 @@ export class TurnCoordinator {
     return 'start'
   }
 
-  private refreshPending(now: number, operatorId?: string) {
-    return this.queue.refresh(now, this.active?.decision.selected.uid, operatorId)
-  }
-
   private controlQueue(action: QueueAction): string | null {
     if (this.pausedBeforeModelChange !== undefined && (action.op === 'reply' || !('id' in action)))
       return '换模期间已暂停播报，请先在 VTS 页恢复原档案或完成换模。'
     if (!('id' in action)) {
-      this.queue.setPaused(action.op === 'pause')
+      const paused = action.op === 'pause'
+      if (paused !== this.queue.paused) this.window?.changed?.()
+      this.queue.setPaused(paused)
       if (this.queue.paused) {
         this.clearIdleTimer()
         if (!this.active && !this.local.busy) this.interrupt('operator')
@@ -368,24 +372,12 @@ export class TurnCoordinator {
       return null
     }
     const now = performance.now()
-    const selection = this.refreshPending(now, action.id)
-    const item = this.queue.find(action.id)
-    if (!item) return '该条已处理或已过期'
     if (action.op === 'reply') {
       const gate = this.admission('manual', now)
       if (gate === 'busy') return '请等当前播报结束'
       if (gate !== 'start') return '模型暂不可用'
-      this.deps.metrics.traces.note(item.selected, 'reply')
-      this.queue.take(item)
-      this.startReply(item, selection)
-    } else if (action.op === 'skip') {
-      this.deps.metrics.traces.note(item.selected, 'skip')
-      this.queue.discard(item, 'operator')
-    } else {
-      this.queue.pin(item, action.op === 'pin')
     }
-    this.scheduleNextPending(selection)
-    return null
+    return this.scheduleNextPending(action, now)?.applied ? null : '该条已处理或已过期'
   }
 
   private clearIdleTimer(): void {
@@ -475,26 +467,25 @@ export class TurnCoordinator {
     return true
   }
 
-  schedule = (first: PendingReply, rest: PaidReply[]): void => {
-    const now = first.decidedAt
-    const selection = this.refreshPending(now)
-    const gate = this.admission('window', now)
-    this.lastActivityAt = now
-    this.clearIdleTimer()
+  schedule = (batch: WindowBatch, revoked?: Set<string>) => {
+    const now = batch.decidedAt
+    const activeUid = this.active?.decision.selected.uid
+    const selection = this.window.viewers.at(now, activeUid)
+    const gate = this.admission('pending', now)
     const mode = gate === 'start' || gate === 'llm_auth' || gate === 'shutdown' ? gate : 'wait'
-    // A stopped filler ID cannot be reused by the device or the stage.
-    if (mode !== 'start' && this.stopFiller(first.id, mode === 'wait' ? 'priority' : 'operator'))
-      first = { ...first, id: randomUUID() }
-    const { ready, admitted } = this.queue.receive([first, ...rest], mode, selection)
-    if (mode === 'shutdown') return
-    if (mode === 'start' && ready?.id !== first.id) this.stopFiller(first.id, 'priority')
-    if (ready) {
-      this.startReply(ready, selection)
-      this.publishOperatorStatus()
-      return
-    }
-    if (admitted) this.preemptForPending(now)
-    this.scheduleNextPending(selection)
+    const plan = this.queue.prepare(batch, mode, selection, revoked, this.commands.discussionStartedAt)
+    const nextChange = Math.min(plan.nextChange, gate === 'backoff' ? this.resumeAt : Infinity)
+    return { effective: plan.effective, nextChange, commit: () => {
+      this.lastActivityAt = now
+      this.clearIdleTimer()
+      if (!plan.direct) this.stopFiller(batch.id, mode === 'shutdown' || mode === 'llm_auth' ? 'operator' : 'priority')
+      const { ready, admitted, removed } = plan.commit()
+      if (mode === 'shutdown') return removed
+      if (plan.direct && !ready) this.stopFiller(batch.id, 'priority')
+      if (!ready && admitted) this.preemptForPending(now)
+      this.finishScheduling(ready, selection, gate === 'backoff')
+      return removed
+    } }
   }
 
   private preemptForPending(now: number): void {
@@ -513,10 +504,11 @@ export class TurnCoordinator {
     this.interrupt('priority')
   }
 
-  private startReply(item: PendingReply, selection: Selection): void {
+  private startReply(item: Decision, selection: Selection): void {
+    if (this.pendingTimer !== null) { clearTimeout(this.pendingTimer); this.pendingTimer = null }
     this.lastActivityAt = selection.now
     this.clearIdleTimer()
-    this.startRun(this.queue.launch(item, selection, this.commands.discussionStartedAt))
+    this.startRun(item)
   }
 
   private startRun(decision: Decision): void {
@@ -549,12 +541,23 @@ export class TurnCoordinator {
   revokeEvents = (ids: readonly string[]): void => {
     const idSet = new Set(ids.filter(Boolean))
     if (idSet.size === 0) return
+    // A filter release may complete several windows synchronously. Redact
+    // history before inserting new receipts, and publish only the final frame.
+    this.revoking = true
+    try {
+      this.applyRevocation(idSet)
+    } finally {
+      this.revoking = false
+    }
+    this.publishOperatorStatus()
+  }
+
+  private applyRevocation(idSet: Set<string>): void {
     const rawIds = [...idSet]
     for (const id of rawIds) idSet.add(normalizeEventId(id))
+    const corrected = this.queue.revokeReceipts(idSet)
     const matchesId = (id: string) => idSet.has(normalizeEventId(id))
-    const windowRemoved = this.window?.revoke?.(rawIds, id => this.stopFiller(id, 'operator')) ?? 0
     const now = performance.now()
-    const { removed: queueRemoved, selection } = this.queue.revoke(idSet, now, this.active?.decision.selected.uid)
     if (this.active) this.queue.refreshPeers(this.active.decision, matchesId)
     const historyRemoved = this.deps.context.revoke(idSet)
     this.deps.replyProvider?.invalidate()
@@ -577,11 +580,20 @@ export class TurnCoordinator {
         activeRemoved = 1
       }
     }
-    const removed = windowRemoved + queueRemoved + activeRemoved
+    // Releasing a filter can close one or more windows synchronously.
+    // Let the first actual commit consume the deletion, never a preview.
+    let queueRemoved: number | undefined
+    const release: PrepareWindow = batch => {
+      if (queueRemoved !== undefined) return this.schedule(batch)
+      const plan = this.schedule(batch, idSet)
+      return { ...plan, commit: () => { queueRemoved = plan.commit() } }
+    }
+    const windowRemoved = this.window?.revoke?.(rawIds, id => this.stopFiller(id, 'operator'), release) ?? 0
+    queueRemoved ??= this.scheduleNextPending({ op: 'revoke', ids: idSet }, now)!.removed
+    const removed = corrected + windowRemoved + queueRemoved + activeRemoved
     const counted = removed > 0 ? removed : historyRemoved > 0 ? 1 : 0
     for (let i = 0; i < counted; i++) this.deps.metrics.count('sc.deleted')
     if (counted > 0) this.deps.observe('danmaku', { type: 'revoked', ids: rawIds, removed: counted })
-    this.scheduleNextPending(selection)
   }
 
   private armPendingTimer(at: number): void {
@@ -590,21 +602,36 @@ export class TurnCoordinator {
     this.pendingTimer.unref()
   }
 
-  private scheduleNextPending(prepared?: Selection): void {
+  private scheduleNextPending(change?: QueueChange, now = performance.now()) {
+    if (this.shuttingDown && !change) return
+    const gate = this.admission('pending', now)
+    if (!this.pending && (!change || change.op === 'revoke')) {
+      this.finishWaiting(false)
+      return { applied: false, ready: null, removed: 0, changed: false }
+    }
+    const selection = this.window.viewers.at(now, this.active?.decision.selected.uid)
+    const result = this.queue.advance(selection, gate === 'start', change, this.commands.discussionStartedAt)
+    // Occupancy and gate changes notify at their source. An empty refresh
+    // must not spend a mixed-window check on an unchanged queue.
+    if (result.changed) this.window?.changed?.()
+    if (result.applied) this.finishScheduling(result.ready, selection, gate === 'backoff')
+    return result
+  }
+
+  private finishScheduling(ready: Decision | null, selection: Selection, backoff: boolean) {
+    if (!ready) return this.finishWaiting(backoff)
+    this.startReply(ready, selection)
+    this.publishOperatorStatus()
+  }
+
+  // A committed window or command has already resolved the next speaker.
+  // Timers and status updates must not start another election.
+  private finishWaiting(backoff: boolean): void {
     if (this.pendingTimer !== null) { clearTimeout(this.pendingTimer); this.pendingTimer = null }
     if (this.shuttingDown) return
-    const selection = prepared ?? this.refreshPending(performance.now())
-    const { now } = selection
-    if (this.llmAuthBlocked) this.queue.clear('llm_auth')
     if (this.pending) {
-      const gate = this.admission('pending', now)
-      if (gate === 'start') {
-        const ready = this.queue.next(selection)
-        if (ready) this.startReply(ready, selection)
-      } else {
-        const retryAt = gate === 'backoff' ? this.deps.replyProvider?.recover(this.currentSettings.persona) ?? Infinity : Infinity
-        this.armPendingTimer(Math.min(gate === 'backoff' ? this.resumeAt : Infinity, retryAt, this.queue.nextExpiry))
-      }
+      const retryAt = backoff ? this.deps.replyProvider?.recover(this.currentSettings.persona) ?? Infinity : Infinity
+      this.armPendingTimer(Math.min(backoff ? this.resumeAt : Infinity, retryAt, this.queue.nextExpiry))
     }
     this.resetIdleTimer()
     this.publishOperatorStatus()
@@ -639,13 +666,15 @@ export class TurnCoordinator {
     const { decision } = turn
     if (this.lastFillerId === decision.id) this.lastFillerId = null
     this.active = null
+    this.window?.changed?.()
     this.lastActivityAt = performance.now()
-    const selection = this.refreshPending(this.lastActivityAt)
     if (requeue) {
       this.deps.metrics.traces.note(decision.id, 'retry')
-      this.queue.requeue(decision, selection)
-    } else this.queue.settle(decision.selected, paidOutcome, turn.revoked)
-    this.scheduleNextPending(selection)
+      this.scheduleNextPending({ op: 'retry', decision }, this.lastActivityAt)
+    } else {
+      this.queue.settle(decision, paidOutcome, turn.revoked)
+      this.scheduleNextPending()
+    }
   }
 
   handleCommand = async (frame: ClientFrame, admittedByHub = false) => {

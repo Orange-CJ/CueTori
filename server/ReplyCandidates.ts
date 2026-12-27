@@ -38,7 +38,14 @@ export class ViewerHistory {
         (uid === activeUid || now - (this.replied.get(uid) ?? -Infinity) < initial.dedupMs) ? recentViewerRank : base
     }
     const automatic: Score = event => priority(event) === 0 && this.cooling(event.uid, now) ? null : rank(event)
-    return { now, rank, automatic }
+    // A failed window preview only needs the next relevant clock boundary.
+    const nextChange = (event: WorldEvent) => {
+      if (event.uid === null || priority(event) !== 0) return Infinity
+      const last = this.replied.get(event.uid) ?? -Infinity
+      if (now < last + initial.viewerCooldownMs) return last + initial.viewerCooldownMs
+      return now < last + initial.dedupMs ? last + initial.dedupMs : Infinity
+    }
+    return { now, rank, automatic, nextChange }
   }
 }
 
@@ -59,8 +66,9 @@ export interface ChatReply extends Reply {
 
 export interface PaidReply extends Reply {
   kind: 'paid'
-  peers: WorldEvent[][]
+  candidates: ChatCandidates
   firstArrived: number
+  windowOrder: number
   firstOrder: number
   lastArrived: number
 }
@@ -69,9 +77,11 @@ export type PendingReply = ChatReply | PaidReply
 export const isChat = (item: PendingReply): item is ChatReply => item.kind === 'chat'
 
 // A launched reply carries only its final question groups. No mutable candidate set survives.
-export type Decision = PaidReply | (Reply & { kind: 'chat' | 'idle'; peers: WorldEvent[][] })
+export type Decision = ((Omit<PaidReply, 'candidates'> & { peerWindow: PeerWindow }) | (Reply & { kind: 'chat' | 'idle' })) & { peers: WorldEvent[][] }
 
-type Origin = { slot: number; received: number; windowAt: number; decidedAt: number }
+type Origin = { slot: number; windowOrder: number; received: number; windowAt: number; decidedAt: number }
+
+type PeerWindow = Readonly<Pick<Origin, 'windowAt' | 'decidedAt' | 'windowOrder'>>
 
 // A newer person wins a tie within one question. Between questions the
 // first source to reach the winning rank sets the order.
@@ -89,19 +99,28 @@ export function chatRanking(rank: (event: WorldEvent) => number, order: (event: 
   return { bySpeaker, firstAt, compareGroups }
 }
 
-export function rankedGroups(groups: readonly WorldEvent[][], rank: Score) {
-  const compare = (a: WorldEvent, b: WorldEvent) => (rank(b) ?? Number.MIN_SAFE_INTEGER) - (rank(a) ?? Number.MIN_SAFE_INTEGER)
-  return groups.map(group => group.toSorted(compare)).sort(([a], [b]) => compare(a, b))
-}
-
 // A question owns one stable slot. A transfer changes only the slot, never the clocks.
 // Peers are derived on consumption, including for pinned and manually chosen speakers.
 export class ChatCandidates {
-  private readonly origins = new Map<WorldEvent, Origin>()
+  private constructor(private readonly origins: Map<WorldEvent, Origin>) {}
 
-  constructor(slots: WorldEvent[][], received: WeakMap<WorldEvent, number>, windowAt: number, decidedAt: number) {
+  // Re-group the same input identities. A seat change must not restart
+  // a peer's arrival, window or discussion clock.
+  static regroup(groups: WorldEvent[][], sources: ChatCandidates[]) {
+    const origins = new Map<WorldEvent, Origin>()
+    for (const [slot, group] of groups.entries()) for (const e of group) {
+      const source = sources.find(group => group.has(e))
+      if (!source) throw new Error('Missing chat origin')
+      origins.set(e, { ...source.origins.get(e)!, slot })
+    }
+    return new ChatCandidates(origins)
+  }
+
+  static from(slots: WorldEvent[][], arrivals: WeakMap<WorldEvent, { received: number }>, windowAt: number, decidedAt: number, windowOrder: number) {
+    const origins = new Map<WorldEvent, Origin>()
     for (const [slot, events] of slots.entries()) for (const event of events)
-      this.origins.set(event, { slot, received: received.get(event)!, windowAt, decidedAt })
+      origins.set(event, { slot, received: arrivals.get(event)!.received, windowAt, decidedAt, windowOrder })
+    return new ChatCandidates(origins)
   }
 
   get events() { return [...this.origins.keys()] }
@@ -111,18 +130,18 @@ export class ChatCandidates {
     return next
   }
 
+  // A paid reply carries a single peer window. Its gift may be newer.
+  peerWindow(fallback: PaidReply): PeerWindow {
+    const first = this.origins.values().next().value
+    return {
+      windowAt: first?.windowAt ?? fallback.arrived, decidedAt: first?.decidedAt ?? fallback.decidedAt,
+      windowOrder: first?.windowOrder ?? fallback.windowOrder,
+    }
+  }
+
   has(event: WorldEvent): boolean { return this.origins.has(event) }
   remove(event: WorldEvent): void { this.origins.delete(event) }
   expired(event: WorldEvent, now: number): boolean { return expiryAt(this.origins.get(event)!.received, 0) <= now }
-
-  transfer(event: WorldEvent, target: ChatCandidates): boolean {
-    const peers = target.events
-    const group = peers.filter(peer => sameQuestion(event, peer))
-    if (!group.length || group.length >= initial.windowSize || peers.some(peer => sameViewer(peer, event))) return false
-    target.origins.set(event, { ...this.origins.get(event)!, slot: target.origins.get(group[0])!.slot })
-    this.remove(event)
-    return true
-  }
 
   groups(since = -Infinity): WorldEvent[][] {
     const groups: WorldEvent[][] = []
@@ -131,11 +150,7 @@ export class ChatCandidates {
     return groups.filter(group => group.length)
   }
 
-  pick(id: string, score: Score): ChatReply | null {
-    const selected = rankedGroups(this.groups(), score)[0]?.[0]
-    if (!selected) return null
-    const rank = score(selected)
-    if (rank === null) return null
+  reply(selected: WorldEvent, rank: number, id: string): ChatReply {
     const { windowAt, received, decidedAt } = this.origins.get(selected)!
     return { kind: 'chat', id, selected, candidates: this, priority: priority(selected), rank, arrived: windowAt, received, decidedAt }
   }

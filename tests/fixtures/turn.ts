@@ -3,6 +3,7 @@ import { EventEmitter, once } from 'node:events'
 import type { RequestListener } from 'node:http'
 import { audioFormat, type AudioChunk, type Payload, type Sentence, type ServerPayloads } from '../../contracts/index'
 import { Window } from '../../server/Window'
+import type { PendingReply } from '../../server/ReplyCandidates'
 import { ReplyQueue } from '../../server/ReplyQueue'
 import { ContextManager } from '../../server/ContextManager'
 import { Metrics } from '../../server/Metrics'
@@ -22,11 +23,25 @@ export function deferred() {
 }
 
 export function waitingWindow(metrics = new Metrics(), beforeEvent?: ConstructorParameters<typeof Window>[4]) {
-  const window = new Window(metrics, (first, rest) => {
-    queue.receive([first, ...rest], 'wait', queue.refresh(first.decidedAt))
-  }, () => false, undefined, beforeEvent)
+  const window: Window = new Window(metrics, batch =>
+    queue.prepare(batch, 'wait', window.viewers.at(batch.decidedAt)), () => false, undefined, beforeEvent)
   const queue = new ReplyQueue(metrics, window.inputs, window.viewers, () => false)
   return { window, queue }
+}
+
+// Observe one isolated batch through the same allocation and commit as a paused turn.
+export function observedWindow(metrics: Metrics, inspect: (item: PendingReply, queue: ReplyQueue) => void,
+  filler: ConstructorParameters<typeof Window>[2], revoked = (id: string) => false,
+  filter?: ConstructorParameters<typeof Window>[4]) {
+  const window: Window = new Window(metrics, batch => {
+    const queue = new ReplyQueue(metrics, window.inputs, window.viewers, revoked)
+    const plan = queue.prepare(batch, 'wait', window.viewers.at(batch.decidedAt))
+    return { effective: plan.effective, commit: () => {
+      plan.commit()
+      if (queue.head) inspect(queue.head, queue)
+    } }
+  }, filler, revoked, filter)
+  return window
 }
 
 export async function setupTurn(

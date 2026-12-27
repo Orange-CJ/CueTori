@@ -1,4 +1,4 @@
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -7,10 +7,9 @@ import { join } from 'node:path'
 import type { OperatorStatus, WorldEvent } from '../contracts/index'
 import { budgetMs, initial, replyLimits } from '../contracts/index'
 import { Window, priority } from '../server/Window'
-import { ReplyQueue } from '../server/ReplyQueue'
 import { isChat, ViewerHistory } from '../server/ReplyCandidates'
 import { allocateChat } from '../server/ChatAllocation'
-import { waitingWindow } from './fixtures/turn'
+import { observedWindow, waitingWindow } from './fixtures/turn'
 import { TurnCoordinator } from '../server/TurnCoordinator'
 import { PlaybackSession } from '../server/PlaybackSession'
 import { Metrics } from '../server/Metrics'
@@ -19,11 +18,18 @@ import { ContextManager } from '../server/ContextManager'
 import { DanmakuClient, normalizeRevocations, normalizeWorld, Recorder, ReplayInput } from '../server/DanmakuClient'
 import { baseSettings, makeDummyConfig, makeEvent } from './fixtures'
 
+function windowClock(t: TestContext) {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  return (ms: number) => { now += ms; t.mock.timers.tick(ms) }
+}
+
 test('Window deduplicates IDs, enforces priority ordering, and compresses duplicate viewers', () => {
   const metrics = new Metrics()
   const decisions: ReturnType<typeof Array.prototype.push>[] = []
   const picked: WorldEvent[] = []
-  const win = new Window(
+  const win = observedWindow(
     metrics,
     d => {
       decisions.push(d.priority)
@@ -51,17 +57,16 @@ test('Window deduplicates IDs, enforces priority ordering, and compresses duplic
 
 test('a viewer changing their message or sending SC does not erase another viewer asking the same question', () => {
   for (const uid of ['a', 'b']) for (const paid of [false, true]) {
-    const result: WorldEvent[] = []
-    const win = new Window(new Metrics(), d => {
-      const groups = isChat(d) ? d.candidates.groups().filter(group => !group.includes(d.selected)) : d.peers
-      assert.ok(groups.every(group => group.length === 1))
-      result.push(d.selected, ...groups.flat())
-    }, () => false)
+    const { window: win, queue } = waitingWindow()
     win.accept(makeEvent({ uid: 'host', id: 'mention', tags: ['mention'], text: '@主播 你好' }))
     for (const viewer of ['a', 'b'])
       win.accept(makeEvent({ uid: viewer, id: viewer, text: '小店几点打烊？' }))
     win.accept(makeEvent({ uid, id: 'next', tags: [paid ? 'sc' : 'chat'], text: '我先去吃饭啦' }))
     win.flush()
+    const d = queue.head!
+    const groups = d.candidates.groups().filter(group => !group.includes(d.selected))
+    assert.ok(groups.every(group => group.length === 1))
+    const result = [d.selected, ...groups.flat()]
     assert.equal(result[0].id, paid ? 'next' : 'mention')
     assert.deepEqual(result.map(row => row.id).sort(), [uid === 'a' ? 'b' : 'a', 'mention', 'next'])
     win.close()
@@ -70,12 +75,10 @@ test('a viewer changing their message or sending SC does not erase another viewe
 
 test('repeated questions retain one source per known viewer and discard counts every retained source', () => {
   const removed: string[] = []
-  const win = new Window(new Metrics(), d => {
+  const win = observedWindow(new Metrics(), (d, queue) => {
     assert.equal(d.selected.id, 'mention')
     assert.ok(isChat(d))
     assert.deepEqual(d.candidates.groups().map(group => group.map(peer => peer.id)), [['mention'], ['preferred', 'peer']])
-    const queue = new ReplyQueue(new Metrics(), win.inputs, win.viewers, () => false)
-    queue.receive([d], 'wait', queue.refresh(d.decidedAt))
     queue.revoke(new Set(['preferred']), performance.now())
     assert.ok(queue.head && isChat(queue.head))
     assert.equal(queue.head.selected.id, 'mention')
@@ -104,7 +107,7 @@ test('only isolated idle messages use the short window, bursts retain the origin
   t.mock.method(performance, 'now', () => now)
   let idle = true
   const picked: string[] = []
-  const win = new Window(new Metrics(), d => picked.push(d.selected.id), () => false)
+  const win = observedWindow(new Metrics(), d => picked.push(d.selected.id), () => false)
   win.onActivity(() => idle)
   win.accept(makeEvent({ id: 'single' }))
   tick(initial.idleWindowMs)
@@ -134,7 +137,7 @@ test('Window enforces short hard cooldown and soft-demotes recently replied view
   t.mock.method(performance, 'now', () => now)
   const metrics = new Metrics()
   const picked: WorldEvent[] = []
-  const win = new Window(
+  const win = observedWindow(
     metrics,
     d => picked.push(d.selected),
     () => false
@@ -316,14 +319,14 @@ test('only positive gold gifts receive paid priority and settlement on either in
     ]),
   ]) {
     assert.equal(priority(gift), 0)
-    queue.settle(gift, 'replied')
+    queue.settle({ selected: gift, peers: [] }, 'replied')
   }
   assert.deepEqual(queue.snapshot(null, false).recentPaid, [])
   for (const gift of [
     webGift('gold', '1', { coin_type: 'gold', total_coin: 100 }), bridgeGift({ totalCoin: 100, totalFreeCoin: 0 }),
   ]) {
     assert.equal(priority(gift), 3)
-    queue.settle(gift, 'replied')
+    queue.settle({ selected: gift, peers: [] }, 'replied')
   }
   assert.deepEqual(queue.snapshot(null, false).recentPaid.map(item => item.kind), ['gift', 'gift'])
 })
@@ -350,34 +353,6 @@ test('free gift bursts cannot displace questions within a window or across queue
   queue.clear('operator')
   assert.deepEqual(queue.snapshot(null, false).recentPaid, [])
   win.close()
-})
-
-test('only incumbent updates branch when a full question excludes a draft', () => {
-  for (let n = 3; n <= 8; n++) for (let d = 1; d <= 3; d++) {
-    const order = new Map<WorldEvent, number>()
-    const ask = (uid: string, text: string) => {
-      const event = makeEvent({ uid, text })
-      order.set(event, order.size)
-      return event
-    }
-    const people = [...'ABCDEFGH'.slice(0, n)]
-    const old = people.map(uid => ask(uid, 'Q'))
-    const prior = ask('V', 'P')
-    const drafts = people.flatMap(uid => [...'abc'.slice(0, d)].map(text => ask(uid, text)))
-    const excluded = ask('V', 'Q')
-    const full = [...'12345678'].map(uid => ask(uid, 'Q'))
-    for (const extra of [[], [excluded]]) {
-      const result = allocateChat({
-        slots: [{ selected: old.at(-1)!, events: old }, { selected: prior, events: [prior] }],
-        selection: new ViewerHistory().at(0), capacity: replyLimits.chats, order: e => order.get(e)!,
-        incoming: [...drafts, ...extra, ...full],
-      })
-      const newest = drafts.filter((_, i) => i % d === d - 1).reverse()
-      assert.deepEqual(result.seats.map(s => s.groups), [[newest, full.toReversed()], [[prior]]])
-      // Only the last Q speaker has a live update. No exchange is possible.
-      assert.ok(result.projections <= 4)
-    }
-  }
 })
 
 test('free gifts expire as chat and never count towards a paid combo from the same viewer', t => {
@@ -423,7 +398,7 @@ test('gift combos retain their FIFO position and take the latest peer window and
   assert.equal(queue.head?.selected.text, '送出 玫瑰 ×2')
   assert.equal(queue.head?.arrived, 300)
   assert.equal(queue.head?.decidedAt, 301)
-  assert.equal(queue.head.peers[0][0].id, 'peer-combo')
+  assert.equal(queue.head.candidates.groups()[0][0].id, 'peer-combo')
   queue.refresh(200 + replyLimits.paidMs)
   assert.equal(queue.count, 1)
   assert.equal(queue.head?.id, first)
@@ -434,20 +409,1289 @@ test('gift combos retain their FIFO position and take the latest peer window and
   const original = queue.find(gift('old', 'a', 400))!
   const peer = queue.find(gift('peer', 'b', 400))!
   assert.ok(!isChat(original))
-  queue.take(original)
+  const launched = queue.next(queue.refresh(now), 0)!
+  assert.equal(launched.selected, original.selected)
   const newer = gift('new', 'a', 500)
-  queue.requeue(original, queue.refresh(now))
+  queue.requeue(launched, queue.refresh(now))
   assert.equal(queue.head?.selected.id, 'new')
   assert.equal(queue.head?.selected.text, '送出 玫瑰 ×2')
   queue.pin(peer, true)
   assert.equal(queue.head?.id, peer.id)
   queue.pin(peer, false)
   assert.equal(queue.head?.id, newer)
+  queue.refresh(500 + replyLimits.chatMs - 1)
+  assert.equal(queue.head.candidates.groups()[0][0].id, 'peer-new')
+  queue.refresh(500 + replyLimits.chatMs)
+  assert.equal(queue.head.candidates.events.length, 0)
   queue.refresh(400 + replyLimits.paidMs)
   assert.equal(queue.count, 1)
-  assert.equal(queue.head.peers[0][0].id, 'peer-new')
+  assert.equal(queue.head?.id, newer)
   queue.refresh(500 + replyLimits.paidMs)
   assert.equal(queue.count, 0)
+})
+
+test('only the first split gift replaces a waiting peer group', t => {
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  const metrics = new Metrics()
+  const { queue, window } = waitingWindow(metrics)
+  t.after(() => window.close())
+  const pack = (count: number, peer: string) => {
+    window.accept(makeEvent({ uid: peer, text: peer }))
+    for (let i = 0; i < count; i++)
+      window.accept(makeEvent({ id: peer + i, uid: 'G', tags: ['gift'], text: '送出 玫瑰 ×1' }))
+    window.flush()
+    now += 500
+  }
+  pack(40, 'A')
+  const selection = queue.refresh(now)
+  const active = queue.next(selection, 0)!
+  pack(40, 'B')
+  queue.requeue(active, queue.refresh(now))
+  pack(28, 'C')
+  const waiting = queue.snapshot(null, false).waiting
+  assert.deepEqual(waiting.map(row => [row.text, queue.find(row.id)?.candidates.events.map(e => e.uid)]),
+    [['送出 玫瑰 ×64', ['C']], ['送出 玫瑰 ×44', ['B']]])
+  assert.equal(metrics.counters.get('queue.discarded_inputs'), 1)
+  queue.refresh(100_500 + replyLimits.chatMs)
+  assert.equal(queue.find(waiting[1].id)?.candidates.events.length, 0)
+})
+
+for (const paid of [false, true]) test('a failed promotion leaves existing peers in place, paid=' + paid, t => {
+  const metrics = new Metrics()
+  const { queue, window } = waitingWindow(metrics)
+  t.after(() => window.close())
+  const limit = paid ? replyLimits.pending : replyLimits.chats
+  for (let i = 0; i < limit; i++) {
+    window.accept(makeEvent({ id: 'main' + i, uid: 'u' + i, text: 'q' + i, tags: [paid ? 'sc' : 'keyword'] }))
+    if (!i) window.accept(makeEvent({ id: 'peer', uid: 'X', text: 'same' }))
+    window.flush()
+  }
+  const id = queue.snapshot(null, false).waiting.find(row => row.text === 'q0')!.id
+  if (paid) window.accept(makeEvent({ uid: 'G', tags: ['gift'], text: '送出 玫瑰 ×1' }))
+  window.accept(makeEvent({ uid: paid ? 'X' : 'Y', text: paid ? 'updated' : 'same' }))
+  window.flush()
+  assert.equal(queue.count, limit)
+  const voters = queue.find(id)!.candidates.events
+  assert.ok(voters.some(event => event.id === 'peer'))
+  assert.equal(voters.some(event => event.uid === 'Y'), !paid)
+  const chats = metrics.traces.list('recent').filter(row => row.kind === 'chat')
+  assert.equal(chats.filter(row => row.outcome === 'pending_lower_priority').length, Number(paid))
+})
+
+for (const order of ['chat-first', 'gift-first', 'transferred']) test('a free gift cannot admit a demoted viewer: ' + order, t => {
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  const metrics = new Metrics()
+  const { queue, window } = waitingWindow(metrics)
+  t.after(() => window.close())
+  const free = webGift('free', '100', { coin_type: 'silver', total_coin: 100 })
+  const recent = makeEvent({ uid: 'R', text: order === 'transferred' ? free.text : 'repeat' })
+  window.markReplied(recent)
+  now += initial.viewerCooldownMs + 1
+  window.accept(makeEvent({ uid: 'A', text: 'fresh' }))
+  if (order === 'transferred') window.accept(recent)
+  window.flush()
+  if (order === 'chat-first') window.accept(recent)
+  window.accept(free)
+  if (order === 'gift-first') window.accept(recent)
+  window.flush()
+  for (const id of ['A', free.uid]) {
+    const selection = queue.refresh(now)
+    assert.equal(queue.next(selection)?.selected.uid, id)
+  }
+  assert.equal(metrics.counters.get('queue.discarded_inputs') ?? 0, order === 'transferred' ? 0 : 1)
+})
+
+test('fallback votes cannot expand one batch beyond the question limit', t => {
+  const { window, queue } = waitingWindow()
+  t.after(() => window.close())
+  for (let i = 0; i < initial.windowSize * 3; i++) {
+    window.accept(makeEvent({ uid: 'u' + i, text: 'P' + i }))
+    window.accept(makeEvent({ uid: 'u' + i, text: 'Q' }))
+  }
+  window.flush()
+  for (const row of queue.snapshot(null, false).waiting)
+    assert.ok(queue.find(row.id)!.candidates.groups().length <= initial.windowSize)
+})
+
+test('blocked ninth votes cannot compress the sole eligible speaker', t => {
+  const metrics = new Metrics()
+  const { window, queue } = waitingWindow(metrics)
+  t.after(() => window.close())
+  for (let i = 0; i < initial.windowSize; i++)
+    window.accept(makeEvent({ uid: 'u' + i, text: '@host', tags: ['mention'] }))
+  window.flush()
+  const valid = makeEvent({ uid: 'valid', text: 'Q' })
+  window.accept(valid)
+  for (let i = 0; i < initial.windowSize; i++) window.accept(makeEvent({ uid: 'u' + i, text: 'Q' }))
+  window.flush()
+  assert.ok(queue.snapshot(null, false).waiting.some(row => queue.find(row.id)?.selected === valid))
+  assert.equal(metrics.counters.get('queue.discarded_inputs') ?? 0, 0)
+})
+
+test('a defeated chat cannot revive its covered same-window free gift', t => {
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  const { window, queue } = waitingWindow()
+  t.after(() => window.close())
+  const old = webGift('old', '101', { coin_type: 'silver' })
+  window.markReplied(old)
+  now += 10_000
+  window.accept(makeEvent({ uid: 'A', text: '@host', tags: ['mention'] }))
+  window.flush()
+  window.accept(old)
+  window.accept(webGift('new', '102', { coin_type: 'silver' }))
+  window.accept(makeEvent({ uid: old.uid, text: 'unrelated' }))
+  window.flush()
+  window.accept(makeEvent({ uid: '102', tags: ['sc'] }))
+  window.flush()
+  const rows = queue.snapshot(null, false).waiting.map(row => queue.find(row.id)!)
+  assert.deepEqual(rows.map(row => row.selected.uid), ['102', 'A'])
+  assert.ok(!rows.some(row => row.candidates.has(old)))
+})
+
+for (const role of ['gift', 'incumbent', 'uncontested']) test('eligibility before the eighth same-text vote, ' + role, t => {
+  const metrics = new Metrics()
+  const { queue, window } = waitingWindow(metrics)
+  t.after(() => window.close())
+  const leader = makeEvent({ uid: 'U', text: 'T', tags: role === 'incumbent' ? ['chat'] : ['free_gift'] })
+  const recent = (e: WorldEvent) => window.viewers.markReplied(e, performance.now() - 10_000)
+  if (role === 'incumbent') recent(leader)
+  window.accept(leader)
+  window.flush()
+  const original = queue.head!.id
+  if (role !== 'uncontested') {
+    window.accept(makeEvent({ uid: 'K', text: '@host', tags: ['mention'] }))
+    window.flush()
+  }
+  for (const uid of 'ABCDEFGH') {
+    const event = makeEvent({ uid, text: 'T' })
+    recent(event)
+    window.accept(event)
+  }
+  window.flush()
+  if (role === 'uncontested') {
+    assert.equal(queue.head!.selected.uid, 'H')
+    assert.equal(queue.head!.candidates.events.length, 8)
+  } else {
+    assert.deepEqual(queue.find(original)?.candidates.events, [leader])
+    assert.equal(metrics.counters.get('queue.discarded_inputs') ?? 0, 0)
+  }
+})
+
+for (const support of ['soft', 'normal', 'squeezed']) test('only surviving old sources sustain a separate seat: ' + support, t => {
+  t.mock.method(performance, 'now', () => 100_000)
+  const { queue, window } = waitingWindow()
+  t.after(() => window.close())
+  const prior = makeEvent({ uid: 'S', text: 'Q' })
+  if (support === 'soft') window.viewers.markReplied(prior, 90_000)
+  window.accept(prior)
+  window.accept(makeEvent({ uid: 'A', text: 'Q' }))
+  window.flush()
+  window.accept(makeEvent({ uid: 'A', text: 'P', tags: ['mention'] }))
+  if (support === 'squeezed') {
+    for (let i = 0; i < 8; i++) window.accept(makeEvent({ uid: String(i), text: 'Q' }))
+  } else window.accept(makeEvent({ uid: 'B', text: 'Q', tags: ['free_gift'] }))
+  window.flush()
+  const expected = support === 'normal' ? ['A', 'S'] : ['A']
+  assert.deepEqual(queue.snapshot(null, false).waiting.map(r => queue.find(r.id)!.selected.uid), expected)
+  if (expected.length === 1) assert.ok(queue.head!.candidates.events.some(e => e.text === 'Q'))
+})
+
+test('an ineligible same-text reserve cannot prevent the incumbent from reusing a seat', t => {
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  const { queue, window } = waitingWindow()
+  t.after(() => window.close())
+  const k = makeEvent({ uid: 'K', text: 'K' })
+  window.viewers.markReplied(k, now - initial.dedupMs + 1_000)
+  window.accept(k); window.flush()
+  for (const uid of ['S', 'A']) {
+    const e = makeEvent({ uid, text: 'Q' })
+    window.viewers.markReplied(e, now - 10_000)
+    window.accept(e)
+  }
+  window.flush()
+  now += 1_200
+  window.accept(makeEvent({ uid: 'A', text: 'P' })); window.flush()
+  assert.deepEqual(queue.snapshot(null, false).waiting.map(r => r.text), ['K', 'P'])
+})
+
+test('a failed update cannot reserve seats for ineligible voters on a different topic', t => {
+  for (const extra of [false, true]) {
+    const { queue, window } = waitingWindow()
+    t.after(() => window.close())
+    const ask = (uid: string, text: string, tags: WorldEvent['tags'] = ['chat']) =>
+      window.accept(makeEvent({ uid, text, tags }))
+    for (const uid of 'ABCDEFGH') {
+      window.viewers.markReplied(makeEvent({ uid }), performance.now() - 10_000)
+      ask(uid, 'T')
+    }
+    window.flush()
+    ask('R', 'W', ['free_gift'])
+    window.flush()
+    ask('U', 'X', ['free_gift'])
+    window.flush()
+    ask('K', '@K', ['mention'])
+    ask('R', 'T', ['free_gift'])
+    ask('U', 'other')
+    if (extra) ask('U', '@Y', ['mention'])
+    for (const uid of 'abcdefgh') ask(uid, '@Y', ['mention'])
+    window.flush()
+    const events = queue.snapshot(null, false).waiting.flatMap(row => queue.find(row.id)!.candidates.events)
+    assert.deepEqual(events.filter(e => e.text === 'T').map(e => e.uid), ['H', 'R'])
+  }
+})
+
+test('new votes from an evicted seat compete with all other followers in their own order', t => {
+  const tick = windowClock(t)
+  const { queue, window } = waitingWindow()
+  t.after(() => window.close())
+  for (const uid of ['K', 'L']) {
+    window.accept(makeEvent({ uid, text: '@' + uid, tags: ['mention'] }))
+    window.flush()
+  }
+  for (const uid of 'AB') window.accept(makeEvent({ uid, text: uid }))
+  window.flush()
+  for (const text of 'BA123456') {
+    const e = makeEvent({ uid: 'new' + text, text })
+    window.viewers.markReplied(e, performance.now() - 10_000)
+    window.accept(e)
+  }
+  assert.ok(window.hasCandidates)
+  window.accept(makeEvent({ uid: 'Z', text: '@Z', tags: ['mention'] }))
+  tick(49)
+  assert.equal(window.hasCandidates, true)
+  tick(1)
+  assert.equal(window.hasCandidates, false)
+  const groups = queue.head!.candidates.groups()
+  assert.deepEqual(groups.map(([event]) => event.text), ['@Z', ...'BA12345'])
+  assert.equal(groups.flat().length, 8)
+})
+
+test('a vote sent to the evicted slot cannot replace a surviving peer', t => {
+  const metrics = new Metrics()
+  const { window, queue } = waitingWindow(metrics)
+  t.after(() => window.close())
+  const old = makeEvent({ uid: 'A', text: 'W' })
+  window.accept(makeEvent({ uid: 'B', text: 'Q' }))
+  window.flush()
+  for (const uid of 'KLZ') {
+    window.accept(makeEvent({ uid, id: uid, text: '@' + uid, tags: ['mention'] }))
+    if (uid === 'K') window.accept(old)
+    if (uid === 'Z') window.accept(makeEvent({ uid: 'A', text: 'Q' }))
+    window.flush()
+  }
+  queue.revoke(new Set(['K']), performance.now())
+  assert.ok(queue.snapshot(null, false).waiting.some(row => queue.find(row.id)?.selected === old))
+  assert.equal(metrics.counters.get('queue.discarded_inputs'), 1)
+})
+
+test('a failed re-election cannot remove a vote from a different waiting group', t => {
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  const metrics = new Metrics()
+  const { window, queue } = waitingWindow(metrics)
+  t.after(() => window.close())
+  const old = makeEvent({ uid: 'R', text: 'P' })
+  window.markReplied(old)
+  now += 10_000
+  window.accept(makeEvent({ uid: 'K', text: '@one', tags: ['mention'] }))
+  window.accept(old)
+  window.flush()
+  window.accept(makeEvent({ uid: 'S', text: 'Q' }))
+  window.flush()
+  window.accept(makeEvent({ uid: 'Z', text: '@two', tags: ['mention'] }))
+  window.accept(makeEvent({ uid: 'S', text: '@one', tags: ['mention'] }))
+  window.accept(makeEvent({ uid: 'R', text: 'Q' }))
+  window.flush()
+  assert.ok(queue.snapshot(null, false).waiting.some(row => queue.find(row.id)?.candidates.has(old)))
+  assert.equal(metrics.counters.get('queue.discarded_inputs'), 1)
+})
+
+for (const paid of [false, true]) test('a compressed alternative cannot mask the last rejected source, paid=' + paid, t => {
+  const metrics = new Metrics()
+  const { window, queue } = waitingWindow(metrics)
+  t.after(() => window.close())
+  window.accept(makeEvent({ uid: 'X', text: '@host', tags: ['mention'] }))
+  window.flush()
+  if (paid) window.accept(makeEvent({ uid: 'S', tags: ['sc'] }))
+  window.accept(makeEvent({ uid: 'X', text: 'Q' }))
+  window.accept(makeEvent({ uid: 'Y', text: 'Q' }))
+  window.accept(makeEvent({ uid: 'Y', text: 'Z', tags: ['keyword'] }))
+  window.flush()
+  assert.equal(queue.count, 2)
+  assert.equal(metrics.counters.get('queue.discarded_inputs'), 1)
+})
+
+for (const loss of ['skip', 'expiry', 'overflow', 'update'])
+test('a question survives with its SC peer on ' + loss, t => {
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  const metrics = new Metrics()
+  const { window, queue } = waitingWindow(metrics)
+  t.after(() => window.close())
+  window.accept(makeEvent({ uid: 'B', text: 'Q' }))
+  window.flush()
+  const original = queue.head!
+  now += 500
+  const peer = makeEvent({ uid: 'A', text: 'Q' })
+  window.accept(makeEvent({ uid: 'S', tags: ['sc'] }))
+  window.accept(peer)
+  window.flush()
+  const sc = queue.head!
+  if (loss === 'skip') queue.advance(window.viewers.at(now), false, { op: 'skip', id: original.id })
+  else if (loss === 'expiry') queue.refresh(now += replyLimits.chatMs - 500)
+  else for (const uid of loss === 'update' ? 'B' : 'XYZ') {
+    window.accept(makeEvent({ uid, text: '@' + uid, tags: ['mention'] }))
+    window.flush()
+  }
+  assert.equal(queue.find(original.id), undefined)
+  assert.ok(sc.candidates.has(peer))
+  if (loss === 'skip') assert.equal(metrics.counters.get('drop.operator'), 1)
+  if (loss === 'expiry') assert.equal(metrics.counters.get('drop.pending_expired'), 1)
+  if (loss === 'overflow') assert.equal(metrics.counters.get('drop.pending_replaced'), 1)
+  assert.equal(metrics.counters.get('queue.discarded_inputs') ?? 0, 0)
+  queue.refresh(now + replyLimits.chatMs)
+  assert.equal(metrics.counters.get('queue.discarded_inputs'), loss === 'update' ? 2 : loss === 'overflow' ? 4 : 1)
+})
+
+for (const loss of ['before', 'revoke', 'sc', 'expiry', 'both revoked'])
+test('a demoted peer must qualify again after losing the ordinary speaker: ' + loss, t => {
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  const { window, queue } = waitingWindow()
+  t.after(() => window.close())
+  const free = webGift('f', '102', { coin_type: 'silver' })
+  const recent = makeEvent({ uid: 'R', text: 'unrelated' })
+  const main = makeEvent({ uid: 'S', id: 's', text: free.text })
+  window.markReplied(recent)
+  now += 10_000
+  if (loss === 'expiry') {
+    window.accept(makeEvent({ uid: 'J', text: '@first', tags: ['mention'] }))
+    window.accept(main)
+    window.flush()
+    now += 500
+  }
+  window.accept(makeEvent({ uid: 'K', id: 'k', text: '@host', tags: ['mention'] }))
+  window.flush()
+  if (loss !== 'expiry') window.accept(main)
+  window.accept(free)
+  window.accept(recent)
+  if (loss === 'before') window.revoke(['s'])
+  window.flush()
+  if (loss === 'revoke') queue.revoke(new Set(['s']), now)
+  if (loss === 'both revoked') queue.revoke(new Set(['s', 'k']), now)
+  if (loss === 'sc') {
+    window.accept(makeEvent({ uid: 'S', tags: ['sc'] }))
+    window.flush()
+  }
+  if (loss === 'expiry') now += replyLimits.chatMs - 500
+  const leads: WorldEvent[] = []
+  while (queue.count) {
+    const next = queue.next(queue.refresh(now))
+    if (next) leads.push(next.selected)
+  }
+  // With no competing speaker left, soft demotion alone cannot suppress the reply.
+  assert.equal(leads.at(-1), loss === 'both revoked' ? recent : free)
+  assert.equal(leads.includes(recent), loss === 'both revoked')
+})
+
+for (const order of ['AB', 'BA']) test('ownership follows the new question regardless of its speaker: ' + order, t => {
+  const metrics = new Metrics()
+  const { window, queue } = waitingWindow(metrics)
+  t.after(() => window.close())
+  window.accept(makeEvent({ uid: 'B', text: 'Q' }))
+  window.flush()
+  for (const uid of order) window.accept(makeEvent({ uid, text: '@host', tags: ['mention'] }))
+  const peer = makeEvent({ uid: 'C', text: 'Q' })
+  window.accept(peer)
+  window.flush()
+  assert.equal(queue.count, 1)
+  assert.equal(queue.head?.selected.uid, order.at(-1))
+  assert.ok(queue.head?.candidates.has(peer))
+  assert.equal(metrics.counters.get('queue.discarded_inputs') ?? 0, 0)
+})
+
+for (const pin of [false, true]) test('a rejected repeat does not count a surviving question as lost, pin=' + pin, t => {
+  const metrics = new Metrics()
+  const { window, queue } = waitingWindow(metrics)
+  t.after(() => window.close())
+  const repeat = webGift('f', '100', { coin_type: 'silver' })
+  if (!pin) window.accept(makeEvent({ uid: 'K', text: '@host', tags: ['mention'] }))
+  for (let i = 0; i < initial.windowSize; i++) window.accept(makeEvent({ uid: 'u' + i, text: repeat.text }))
+  window.flush()
+  if (pin) queue.pin(queue.head!, true)
+  const before = queue.snapshot(null, false).waiting[0]
+  window.accept(pin ? makeEvent({ uid: queue.head!.selected.uid, text: repeat.text }) : repeat)
+  window.flush()
+  assert.equal(queue.head?.id, before.id)
+  assert.equal(metrics.traces.list('recent').filter(row => row.outcome === (pin ? 'pending_lower_priority' : 'compressed')).length, 1)
+  assert.equal(metrics.counters.get('queue.discarded_inputs') ?? 0, 0)
+})
+
+for (const move of [false, true]) test('a promoted peer does not consume a different question, move=' + move, t => {
+  const { window, queue } = waitingWindow()
+  t.after(() => window.close())
+  window.accept(makeEvent({ uid: 'A', text: '@host', tags: ['mention'] }))
+  window.accept(makeEvent({ uid: 'Y', text: 'promoted', tags: ['keyword'] }))
+  window.flush()
+  window.accept(makeEvent({ uid: 'B', text: 'Q' }))
+  window.flush()
+  const original = queue.snapshot(null, false).waiting[1]
+  if (move) window.accept(makeEvent({ uid: 'B', text: 'side' }))
+  window.accept(makeEvent({ uid: 'C', text: 'Q' }))
+  window.accept(makeEvent({ uid: 'Z', text: 'promoted' }))
+  window.flush()
+  const waiting = queue.snapshot(null, false).waiting
+  assert.deepEqual(waiting.map(row => queue.find(row.id)!.selected.uid), move ? ['A', 'Y'] : ['A', 'Y', 'B'])
+  // A move to a different peer question does not allow C to recreate an independent Q.
+  assert.equal(waiting.some(row => row.id === original.id), !move)
+  const target = queue.find(waiting[move ? 1 : 2].id)!
+  assert.deepEqual(target.candidates.groups().map(g => g.map(e => e.uid)), move
+    ? [['Y', 'Z'], ['B'], ['C']] : [['B', 'C']])
+})
+
+for (const source of ['same window', 'matching gift', 'matching demoted peer'])
+test('transferred primary determines peer admission: ' + source, t => {
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  const { window, queue } = waitingWindow()
+  t.after(() => window.close())
+  const free = webGift('f', '100', { coin_type: 'silver' })
+  const indirect = source === 'matching demoted peer'
+  const ordinary = makeEvent({ uid: 'S', text: indirect ? 'side' : free.text })
+  const recent = makeEvent({ uid: 'R', text: 'side' })
+  window.markReplied(recent)
+  now += 10_000
+  window.accept(makeEvent({ uid: 'K', text: '@host', tags: ['mention'] }))
+  if (source === 'same window') window.flush()
+  window.accept(ordinary)
+  if (source !== 'same window') window.flush()
+  window.accept(free)
+  window.accept(recent)
+  window.flush()
+  const [first, second] = queue.snapshot(null, false).waiting
+  assert.equal(queue.find(second.id)?.selected, indirect ? free : ordinary)
+  assert.equal(queue.find(second.id)?.candidates.has(recent), !indirect)
+  assert.equal(queue.find(first.id)?.candidates.has(ordinary), indirect)
+})
+
+for (const reverse of [false, true]) test('a rejected demoted update cannot block an older transfer, reverse=' + reverse, t => {
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  const metrics = new Metrics()
+  const { window, queue } = waitingWindow(metrics)
+  t.after(() => window.close())
+  const old = webGift('old', '101', { coin_type: 'silver' })
+  const free = webGift('f', '102', { coin_type: 'silver' })
+  const update = makeEvent({ uid: old.uid, text: 'side' })
+  window.markReplied(old)
+  now += 10_000
+  window.accept(makeEvent({ uid: 'X', text: 'other' }))
+  window.accept(old)
+  window.flush()
+  for (const event of reverse ? [update, free] : [free, update]) window.accept(event)
+  window.flush()
+  assert.equal(metrics.counters.get('queue.discarded_inputs'), 1)
+  window.accept(makeEvent({ uid: free.uid, tags: ['sc'] }))
+  window.flush()
+  assert.ok(queue.snapshot(null, false).waiting.some(row => queue.find(row.id)?.selected === old))
+})
+
+for (const across of [false, true]) for (const size of [7, 8])
+test(`capacity rejection preserves the viewer's previous message, across=${across}, size=${size}`, t => {
+  const { window, queue } = waitingWindow()
+  t.after(() => window.close())
+  const old = webGift('old', '101', { coin_type: 'silver' }, '玫瑰')
+  const update = webGift('new', '101', { coin_type: 'silver' })
+  window.accept(makeEvent({ uid: 'X', text: '@host', tags: ['mention'] }))
+  window.accept(old)
+  if (across) window.flush()
+  for (let i = 0; i < size; i++) window.accept(makeEvent({ uid: 'u' + i, text: update.text }))
+  if (across) window.flush()
+  window.accept(update)
+  window.flush()
+  const kept = queue.snapshot(null, false).waiting.flatMap(row => queue.find(row.id)!.candidates.events)
+  assert.equal(kept.includes(old), size === 8)
+  assert.equal(kept.includes(update), size === 7)
+})
+
+for (const first of ['ordinary', 'pinned', 'keyword']) for (const other of [false, true])
+test(`full question keeps the newest eligible eight without extending expiry, first=${first}, other=${other}`, t => {
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  const metrics = new Metrics()
+  const { window, queue } = waitingWindow(metrics)
+  t.after(() => window.close())
+  const oldest = makeEvent({ uid: 'u0', text: 'Q', tags: [first === 'keyword' ? 'keyword' : 'chat'] })
+  window.accept(oldest)
+  if (first === 'pinned') {
+    window.flush()
+    queue.pin(queue.head!, true)
+  }
+  for (let i = 1; i < initial.windowSize; i++) window.accept(makeEvent({ uid: 'u' + i, text: 'Q' }))
+  window.flush()
+  now += 10_000
+  const fresh = makeEvent({ uid: 'D', text: 'Q' })
+  window.accept(fresh)
+  if (other) window.accept(makeEvent({ uid: 'K', text: '@host', tags: ['mention'] }))
+  window.flush()
+  const old = queue.snapshot(null, false).waiting.find(row => row.text === 'Q')!
+  const kept = queue.find(old.id)!.candidates.events
+  assert.equal(kept.length, initial.windowSize)
+  assert.ok(kept.includes(fresh))
+  assert.equal(kept.includes(oldest), first !== 'ordinary')
+  assert.equal(kept.some(event => event.uid === 'u1'), first === 'ordinary')
+  assert.equal(old.pinned, first === 'pinned')
+  now += 5_000
+  queue.refresh(now)
+  const next = queue.snapshot(null, false).waiting.find(row => row.text === 'Q')!
+  assert.equal(queue.find(next.id)?.selected, fresh)
+  assert.equal(next.remainingMs, 10_000)
+  assert.equal(next.pinned, false)
+  assert.equal(metrics.counters.get('queue.discarded_inputs') ?? 0, 0)
+})
+
+for (const extra of [false, true]) test('two reserves can change speakers in the same window, extra=' + extra, t => {
+  const metrics = new Metrics()
+  const { queue, window } = waitingWindow(metrics)
+  t.after(() => window.close())
+  window.accept(makeEvent({ uid: 'A', text: 'first', tags: ['mention'] }))
+  window.flush()
+  window.accept(makeEvent({ uid: 'B', text: 'second', tags: ['keyword'] }))
+  window.flush()
+  window.accept(makeEvent({ uid: 'B', text: 'first', tags: ['keyword'] }))
+  window.accept(makeEvent({ uid: 'C', text: 'second' }))
+  if (extra) window.accept(webGift('free', '100', { coin_type: 'silver', total_coin: 100 }))
+  window.flush()
+  const waiting = queue.snapshot(null, false).waiting
+  assert.deepEqual(waiting.map(row => queue.find(row.id)?.candidates.events.map(e => e.uid)),
+    extra ? [['A', 'B'], ['C'], ['100']] : [['A', 'B'], ['C']])
+  queue.refresh(performance.now())
+  assert.deepEqual(queue.snapshot(null, false).waiting.map(row => row.id), waiting.map(row => row.id))
+  assert.equal(metrics.counters.get('queue.discarded_inputs') ?? 0, 0)
+})
+
+for (const sibling of ['different', 'same', 'paid', 'paid-repeat']) test('partial rejection counts lost questions: ' + sibling, t => {
+  const metrics = new Metrics()
+  const { queue, window } = waitingWindow(metrics)
+  t.after(() => window.close())
+  window.accept(makeEvent({ uid: 'B', text: 'original', tags: ['mention'] }))
+  window.flush()
+  window.accept(makeEvent({ uid: 'B', text: sibling === 'paid-repeat' ? 'original' : 'update' }))
+  window.accept(makeEvent({ uid: 'C', text: sibling === 'same' ? 'update' : 'new', tags: [sibling.startsWith('paid') ? 'sc' : 'chat'] }))
+  window.flush()
+  assert.equal(queue.count, 2)
+  assert.equal(metrics.traces.list('recent').filter(row => row.outcome === 'pending_lower_priority').length, 1)
+  assert.equal(metrics.counters.get('queue.discarded_inputs') ?? 0, sibling === 'same' || sibling === 'paid-repeat' ? 0 : 1)
+})
+
+for (const count of [7, 8]) for (const reversed of [false, true])
+test(`a second full question can restore a previous speaker, T=${count}, reversed=${reversed}`, t => {
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  const { queue, window } = waitingWindow()
+  t.after(() => window.close())
+  const ask = (uid: string, text: string) => makeEvent({ uid, text, tags: [text === 'T' ? 'mention' : 'chat'] })
+  const peer = ask('R', 'Q')
+  window.markReplied(peer)
+  now += 10_000
+  window.accept(ask('P', 'W'))
+  window.flush()
+  queue.pin(queue.head!, true)
+  window.accept(ask('S', 'Q'))
+  window.accept(makeEvent({ uid: 'G', text: 'Q', tags: ['free_gift'] }))
+  window.flush()
+  const prior = queue.snapshot(null, false).waiting[1].id
+  window.accept(peer)
+  for (const uid of reversed ? 'ZS' : 'SZ') window.accept(ask(uid, 'W'))
+  window.accept(ask('Z', 'T'))
+  for (const uid of 'abcdef') window.accept(ask(uid, 'W'))
+  for (let i = 0; i < count; i++) window.accept(ask(String(i), 'T'))
+  window.flush()
+  const restored = count === 8 && !reversed
+  const ids = queue.snapshot(null, false).waiting.map(row => row.id)
+  assert.equal(ids.includes(prior), restored)
+  const members = ids.map(id => queue.find(id)!.candidates.events.map(e => e.uid).sort().join(''))
+  assert.equal(members[0], (restored ? 'PZ' : 'PS') + 'abcdef')
+  assert.equal(members[2], restored ? 'GRS' : 'G')
+  queue.refresh(now)
+  assert.deepEqual(queue.snapshot(null, false).waiting.map(row => row.id), ids)
+})
+
+test('a discarded overflow trial neither selects a peer nor closes a mixed window', t => {
+  const tick = windowClock(t)
+  const metrics = new Metrics()
+  const { queue, window } = waitingWindow(metrics)
+  t.after(() => window.close())
+  const finish = t.mock.method(metrics.traces, 'finish')
+  const sc = (uid: string) => makeEvent({ uid, tags: ['sc'], text: uid })
+  for (const uid of 'ABCDE') window.accept(sc(uid))
+  window.flush()
+  const accepted = sc('F')
+  const rejected = sc('G')
+  window.accept(accepted)
+  window.accept(rejected)
+  for (const uid of 'ijklmn') window.accept(makeEvent({ uid, text: uid }))
+  assert.equal(queue.count, 5)
+  assert.equal(finish.mock.callCount(), 0)
+  window.accept(makeEvent({ uid: 'o', text: 'o' }))
+  tick(49)
+  assert.equal(window.hasCandidates, true)
+  tick(1)
+  assert.equal(window.hasCandidates, false)
+  const id = queue.snapshot(null, false).waiting.at(-1)!.id
+  assert.equal(queue.find(id)!.selected, accepted)
+  assert.equal(queue.find(id)!.candidates.groups().length, 7)
+  assert.deepEqual(finish.mock.calls.map(c => c.arguments.slice(0, 2)), [[rejected, 'overflow']])
+})
+
+test('only a surviving exchange can prevent an earlier question from winning', t => {
+  for (const extra of ['none', 'first', 'last', 'intact']) {
+    const { queue, window } = waitingWindow()
+    t.after(() => window.close())
+    for (const uid of 'EFGH') window.accept(makeEvent({ uid, tags: ['sc'] }))
+    window.flush()
+    window.accept(makeEvent({ uid: 'A', text: 'A' }))
+    window.accept(makeEvent({ uid: 'D', text: 'P' }))
+    window.flush()
+    window.accept(makeEvent({ uid: 'B', text: 'B' }))
+    window.flush()
+    const other = makeEvent({ uid: 'C', text: 'C' })
+    if (extra === 'first' || extra === 'intact') window.accept(other)
+    window.accept(makeEvent({ uid: 'A', text: 'B' }))
+    window.accept(makeEvent({ uid: 'B', text: 'A' }))
+    if (extra !== 'intact') window.accept(makeEvent({ uid: 'D', text: 'D' }))
+    if (extra === 'last') window.accept(other)
+    window.flush()
+    const chats = queue.snapshot(null, false).waiting.slice(4)
+    // The two new representatives beat C on recency. D displaces one
+    // of them, so the whole window must compete again in question order.
+    // On a broken exchange D:P is the independent successor on A's seat.
+    // D cannot abandon a confirmed lead just to follow the winner.
+    const groups = chats.map(row => queue.find(row.id)!.candidates.events.map(e => e.uid + ':' + e.text))
+    assert.deepEqual(groups, extra === 'intact' ? [['B:A', 'D:P'], ['A:B']] :
+      extra === 'first' ? [['C:C', 'A:B', 'B:A'], ['D:P']] :
+      extra === 'last' ? [['A:B', 'B:A', 'C:C'], ['D:P']] : [['A:B', 'B:A'], ['D:P']])
+  }
+})
+
+test('a temporarily missing peer gets its new owner after all transfers resolve', t => {
+  for (const alternate of [false, true]) {
+    const { queue, window } = waitingWindow()
+    t.after(() => window.close())
+    const ask = (uid: string, text: string) => window.accept(makeEvent({ uid, text }))
+    ask('A', 'P')
+    window.flush()
+    queue.pin(queue.head!, true)
+    ask('B', 'Q')
+    ask('X', 'T')
+    window.flush()
+    ask('C', 'S')
+    window.flush()
+    window.viewers.markReplied(makeEvent({ uid: 'B' }), performance.now() - 10_000)
+    window.accept(makeEvent({ uid: 'E', text: '@host', tags: ['mention'] }))
+    ask('D', 'S')
+    ask('B', 'P')
+    if (alternate) ask('R', 'Q')
+    ask('R', 'T')
+    window.flush()
+    const rows = queue.snapshot(null, false).waiting
+    assert.deepEqual(rows.map(r => r.text), ['P', '@host', 'T'])
+    assert.deepEqual(queue.find(rows[2].id)!.candidates.events.map(e => e.uid), ['R', 'X'])
+  }
+})
+
+test('a promoted reserve cannot also sponsor a second independent position', t => {
+  for (const alternate of [false, true]) {
+    const { queue, window } = waitingWindow()
+    t.after(() => window.close())
+    const ask = (uid: string, text: string) => window.accept(makeEvent({ uid, text }))
+    ask('A', 'P')
+    window.flush()
+    ask('B', 'Q')
+    ask('X', 'T')
+    window.flush()
+    ask('C', 'S')
+    window.flush()
+    for (const uid of 'AC') window.viewers.markReplied(makeEvent({ uid }), performance.now() - 10_000)
+    ask('X', 'P')
+    ask('C', 'Q')
+    ask('C', 'T')
+    ask('A', 'P')
+    ask('B', 'T')
+    if (alternate) ask('A', 'Q')
+    ask('A', 'S')
+    window.flush()
+    assert.equal(queue.count, 1)
+    assert.equal(queue.head!.selected.uid, 'X')
+    assert.deepEqual(queue.head!.candidates.groups().map(group => group.map(e => e.uid + e.text)),
+      [['XP'], ['BT', 'CT'], ['AS']])
+  }
+})
+
+for (const repeat of [false, true]) test('direct peer transfers do not reopen a rejected topic, repeat=' + repeat, t => {
+  const tick = windowClock(t)
+  const metrics = new Metrics()
+  const { queue, window } = waitingWindow(metrics)
+  t.after(() => window.close())
+  const ask = (uid: string, text: string) =>
+    window.accept(makeEvent({ uid, text, tags: [text.startsWith('@') ? 'mention' : 'chat'] }))
+  ask('N', 'other')
+  window.flush()
+  ask('A', '@Q')
+  // v0 can open the first replacement alone. Each next pair has
+  // a direct creator after the preceding group has moved.
+  for (let i = 0; i < 10; i++) ask('v' + i, 'old' + Math.ceil(i / 2))
+  ask('E', 'P')
+  assert.equal(window.hasCandidates, false)
+  ask('Z', '@Q')
+  ask('Y', '@W')
+  if (repeat) ask('E', 'P') // displaced by the eight newer P votes either way
+  for (const uid of 'abcdefgh') ask(uid, 'P')
+  for (let i = 0; i < 9; i++) ask('v' + i, 'new' + Math.floor(i / 2))
+  assert.equal(window.hasCandidates, true)
+  ask('v9', 'new4')
+  tick(399)
+  assert.equal(window.hasCandidates, true)
+  tick(1)
+  assert.equal(window.hasCandidates, false)
+  assert.equal(queue.count, 2)
+  assert.equal(queue.head!.selected.uid, 'Z')
+  const groups = queue.head!.candidates.groups()
+  assert.deepEqual(groups.map(g => g[0].text), ['@Q', 'P', 'new0', 'new1', 'new2', 'new3', 'new4'])
+  assert.deepEqual(groups.slice(2).map(g => g.map(e => e.uid)),
+    Array.from({ length: 5 }, (_, i) => ['v' + (2 * i + 1), 'v' + (2 * i)]))
+  assert.equal(metrics.counters.get('queue.discarded_inputs'), 7)
+  assert.deepEqual(groups.find(g => g[0].text === 'P')!.map(e => e.uid).sort(), [...'abcdefgh'])
+})
+
+for (const early of [false, true])
+test('a transfer to another existing primary releases the former peer slot, early=' + early, t => {
+  const metrics = new Metrics()
+  const { queue, window } = waitingWindow(metrics)
+  t.after(() => window.close())
+  const ask = (uid: string, text: string) => window.accept(makeEvent({ uid, text, tags: [text === '@P' ? 'mention' : 'chat'] }))
+  ask('A', '@P')
+  for (const uid of 'p123456') ask(uid, 'old' + uid)
+  ask('B', 'Q')
+  window.flush()
+  ask('C', 'R')
+  window.flush()
+  ask('p', 'R')
+  if (early) ask('Y', 'new')
+  ask('p', 'Q')
+  ask('Z', '@P')
+  ask('B', '@P')
+  if (!early) ask('Y', 'new')
+  window.flush()
+  const rows = queue.snapshot(null, false).waiting.map(r => queue.find(r.id)!)
+  assert.deepEqual(rows.map(r => r.selected.uid), ['B', 'p', 'C'])
+  assert.deepEqual(rows[0].candidates.groups().map(g => g[0].uid), ['B', ...'123456', 'Y'])
+  assert.deepEqual(rows[1].candidates.events.map(e => e.text), ['Q'])
+  assert.deepEqual(rows[2].candidates.events.map(e => e.uid), ['C'])
+  assert.equal(metrics.counters.get('queue.discarded_inputs'), 1)
+})
+
+test('overflow and weaker duplicates do not repeat a full-buffer preview', t => {
+  const metrics = new Metrics()
+  const { queue, window } = waitingWindow(metrics)
+  t.after(() => window.close())
+  t.mock.method(performance, 'now', () => 100_000)
+  window.accept(makeEvent({ uid: 'A', text: '@Q', tags: ['mention'] }))
+  for (let i = 0; i < 7; i++) window.accept(makeEvent({ uid: 'peer' + i, text: 'p' + i }))
+  const plans = t.mock.method(queue, 'prepare')
+  window.accept(makeEvent({ uid: 'Z', text: '@Q', tags: ['mention'] }))
+  for (let i = 0; i < initial.dedupLimit - 2; i++)
+    window.accept(makeEvent({ uid: 'u' + (i >> 1), text: 'topic' + (i % 6) }))
+  assert.equal(plans.mock.callCount(), 0)
+  window.accept(makeEvent({ uid: 'last', text: 'last' }))
+  assert.equal(plans.mock.callCount(), 1)
+  window.accept(makeEvent({ uid: 'Z', text: '@Q', tags: ['chat'] }))
+  for (let i = 0; i < 23; i++) window.accept(makeEvent({ uid: 'over' + i, text: 'extra' }))
+  assert.equal(metrics.counters.get('drop.window_overflow'), 23)
+  assert.equal(plans.mock.callCount(), 1)
+  assert.equal(queue.head!.selected.uid, 'A')
+  window.flush()
+  assert.equal(plans.mock.callCount(), 2)
+  assert.equal(queue.head!.selected.uid, 'Z')
+})
+
+
+for (const sameBatch of [false, true]) test('only fixed votes in this batch can rule out the first choice, sameBatch=' + sameBatch, t => {
+  const { queue, window } = waitingWindow()
+  t.after(() => window.close())
+  const text = (name: string) => '送出 ' + name + ' ×1'
+  const send = (uid: string, name: string) => window.accept(makeEvent({ uid, text: text(name), tags: ['free_gift'] }))
+  for (let i = 0; i < 8; i++) window.accept(makeEvent({ uid: 'u' + i, text: text('Q') }))
+  // Seven peers close the first window. Otherwise the eight fixed chat
+  // sources can prove B's final Q is full before B commits to it.
+  for (const uid of sameBatch ? 'BCDEFG' : 'BCDEFGH') send(uid, uid)
+  assert.equal(window.hasCandidates, sameBatch)
+  window.accept(makeEvent({ uid: 'Z', text: text('Q') }))
+  send('B', 'C')
+  send('B', 'Q')
+  send('Y', 'Y')
+  window.flush()
+  const events = queue.head!.candidates.events
+  assert.deepEqual(events.filter(e => e.uid === 'B').map(e => e.text), [text(sameBatch ? 'C' : 'B')])
+  assert.equal(events.some(e => e.uid === 'Y'), sameBatch)
+})
+
+for (const pinned of [false, true]) test('a demoted helper needs a valid destination, pinned=' + pinned, t => {
+  const { queue, window } = waitingWindow()
+  t.after(() => window.close())
+  const ask = (uid: string, text: string) => window.accept(makeEvent({ uid, text }))
+  for (const uid of 'BD') window.viewers.markReplied(makeEvent({ uid }), performance.now() - 10_000)
+  ask('D', 'd')
+  window.flush()
+  if (pinned) queue.pin(queue.head!, true)
+  const repeat = (uid: string) => window.accept(makeEvent({ uid, text: '@Q', tags: ['mention'] }))
+  repeat('A')
+  for (const uid of 'BCXEFGH') ask(uid, uid)
+  // With a pin B:d cannot follow D, so B keeps the old B:B, not B:C.
+  // Otherwise B:draft directly replaces the old peer, not B:d.
+  if (pinned) ask('B', 'C')
+  else ask('M', 'd')
+  ask('B', 'd')
+  if (!pinned) ask('B', 'draft')
+  repeat('Z')
+  ask('Y', 'W')
+  window.flush()
+  const waiting = queue.snapshot(null, false).waiting.map(row => queue.find(row.id)!)
+  assert.equal(waiting.length, 2)
+  const main = waiting.find(row => row.selected.uid === 'Z')!
+  assert.equal(main.candidates.groups().length, 8)
+  assert.ok(!main.candidates.events.some(e => e.uid === 'Y'))
+  assert.deepEqual(waiting.flatMap(row => row.candidates.events.filter(e => e.uid === 'B').map(e => e.text)),
+    [pinned ? 'B' : 'draft'])
+  assert.equal(waiting.find(row => row !== main)!.selected.uid, pinned ? 'D' : 'M')
+})
+
+test('unpinning wakes the pending window once despite a weak duplicate', t => {
+  const tick = windowClock(t)
+  const { queue, window } = waitingWindow()
+  t.after(() => window.close())
+  window.accept(makeEvent({ uid: 'A', text: 'old' }))
+  window.flush()
+  queue.pin(queue.head!, true)
+  const plans = t.mock.method(queue, 'prepare')
+  const input = { uid: 'A', text: '@host' }
+  window.accept(makeEvent({ ...input, tags: ['mention'] }))
+  for (const uid of 'BCDEFGH') window.accept(makeEvent({ uid, text: uid }))
+  window.accept(makeEvent(input))
+  assert.equal(plans.mock.callCount(), 1)
+  assert.equal(window.hasCandidates, true)
+  queue.pin(queue.head!, false)
+  window.changed()
+  window.accept(makeEvent(input))
+  tick(49)
+  assert.equal(plans.mock.callCount(), 1)
+  tick(1)
+  assert.deepEqual(plans.mock.calls.map(call => call.result!.effective), [7, 8])
+  assert.equal(window.hasCandidates, false)
+})
+
+test('a displaced peer cannot lend its timestamp to the final topic order', t => {
+  for (const n of [7, 8]) {
+    const { queue, window } = waitingWindow()
+    t.after(() => window.close())
+    const repeat = (uid: string) => window.accept(makeEvent({ uid, text: '@Q', tags: ['mention'] }))
+    repeat('A')
+    window.accept(makeEvent({ uid: 'old', text: 'F' }))
+    window.flush()
+    repeat('Z')
+    window.accept(makeEvent({ uid: 'new', text: 'N' }))
+    for (let i = 0; i < n; i++) window.accept(makeEvent({ uid: 'f' + i, text: 'F' }))
+    window.flush()
+    const topics = () => queue.head!.candidates.groups().map(([e]) => e.text)
+    const expected = n === 7 ? ['@Q', 'F', 'N'] : ['@Q', 'N', 'F']
+    assert.deepEqual(topics(), expected)
+    queue.refresh(performance.now())
+    assert.deepEqual(topics(), expected)
+  }
+})
+
+for (const alternate of [false, true]) test('a demoted speaker can reuse only a vacant seat, alternate=' + alternate, t => {
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  const { queue, window } = waitingWindow()
+  t.after(() => window.close())
+  const ask = (uid: string, text: string) => window.accept(makeEvent({ uid, text }))
+  window.viewers.markReplied(makeEvent({ uid: 'R' }), now - 10_000)
+  window.viewers.markReplied(makeEvent({ uid: 'P' }), now - 89_500)
+  ask('R', 'Q')
+  if (alternate) ask('P', 'X')
+  window.flush()
+  const prior = queue.head!.id
+  now += 600
+  ask('Z', 'normal')
+  window.flush()
+  ask('R', 'W')
+  window.flush()
+  const rows = queue.snapshot(null, false).waiting
+  assert.deepEqual(rows.map(row => row.text), ['normal', alternate ? 'Q' : 'W'])
+  assert.equal(rows[1].id === prior, alternate)
+  if (alternate) assert.deepEqual(queue.find(prior)!.candidates.events.map(e => e.uid), ['R', 'P'])
+})
+
+test('only incumbent updates branch when a full question excludes a draft', () => {
+  for (let n = 3; n <= 8; n++) for (let d = 1; d <= 3; d++) {
+    const order = new Map<WorldEvent, number>()
+    const ask = (uid: string, text: string) => {
+      const event = makeEvent({ uid, text })
+      order.set(event, order.size)
+      return event
+    }
+    const people = [...'ABCDEFGH'.slice(0, n)]
+    const old = people.map(uid => ask(uid, 'Q'))
+    const prior = ask('V', 'P')
+    const drafts = people.flatMap(uid => [...'abc'.slice(0, d)].map(text => ask(uid, text)))
+    const excluded = ask('V', 'Q')
+    const full = [...'12345678'].map(uid => ask(uid, 'Q'))
+    for (const extra of [[], [excluded]]) {
+      const result = allocateChat({
+        slots: [{ selected: old.at(-1)!, events: old }, { selected: prior, events: [prior] }],
+        selection: new ViewerHistory().at(0), capacity: replyLimits.chats, order: e => order.get(e)!,
+        incoming: [...drafts, ...extra, ...full],
+      })
+      const newest = drafts.filter((_, i) => i % d === d - 1).reverse()
+      assert.deepEqual(result.seats.map(s => s.groups), [[newest, full.toReversed()], [[prior]]])
+      // Only the last Q speaker has a live update. No exchange is possible.
+      assert.ok(result.projections <= 4)
+    }
+  }
+})
+
+test('a pinned chat cannot prove a separate paid peer group is full', t => {
+  const { queue, window } = waitingWindow()
+  t.after(() => window.close())
+  window.accept(makeEvent({ uid: 'pin', text: 'Q' }))
+  window.flush()
+  queue.pin(queue.head!, true)
+  window.accept(makeEvent({ uid: 'S', tags: ['sc'] }))
+  window.accept(makeEvent({ uid: 'A', text: 'draft' }))
+  for (const uid of 'ABCDEFGH') window.accept(makeEvent({ uid, text: 'Q' }))
+  window.flush()
+  assert.deepEqual(queue.head!.candidates.groups().map(g => g.map(e => e.uid)), [[...'HGFEDCBA']])
+  assert.equal(queue.snapshot(null, false).waiting[1].text, 'Q')
+})
+
+for (const { reason, batches, expected } of [
+  { reason: 'demoted destination', batches: [[['P', 'R']], [['A', 'Q']], [['C', 'X'], ['A', 'R'], ['B', 'Q']]], expected: 'BAC' },
+  { reason: 'departing reserve', batches: [[['B', 'Q'], ['A', 'Q']], [['D', 'W']], [['B', 'X'], ['A', 'W'], ['E', 'Q']]], expected: 'EBD' },
+]) test('a move to a surviving seat permits a same-topic replacement: ' + reason, t => {
+  const { queue, window } = waitingWindow()
+  t.after(() => window.close())
+  window.viewers.markReplied(makeEvent({ uid: 'P' }), performance.now() - 10_000)
+  for (const batch of batches) {
+    for (const [uid, text] of batch) window.accept(makeEvent({ uid, nickname: uid, text }))
+    window.flush()
+  }
+  assert.deepEqual(queue.snapshot(null, false).waiting.map(row => row.nickname), [...expected])
+})
+
+test('a reserve cannot displace its successor and then lose the last seat', t => {
+  const { queue, window } = waitingWindow()
+  t.after(() => window.close())
+  const ask = (uid: string, text: string, tags: WorldEvent['tags'] = ['chat']) =>
+    window.accept(makeEvent({ uid, nickname: uid, text, tags }))
+  ask('P', 'Z')
+  window.flush()
+  queue.pin(queue.head!, true)
+  ask('B', 'Q')
+  ask('A', 'Q')
+  window.flush()
+  ask('D', 'W', ['mention'])
+  window.flush()
+  ask('B', 'X')
+  ask('A', 'W')
+  ask('E', 'Q')
+  window.flush()
+  assert.deepEqual(queue.snapshot(null, false).waiting.map(r => r.nickname), ['P', 'D', 'B'])
+})
+
+test('the last departure refills a topic before releasing its slot', t => {
+  const { queue, window } = waitingWindow()
+  t.after(() => window.close())
+  for (const [uid, text] of [['A', 'Q'], ['D', 'X']]) {
+    window.accept(makeEvent({ uid, text: 'P', tags: ['mention'] }))
+    for (const who of '12345678') window.accept(makeEvent({ uid: who, text, tags: ['keyword'] }))
+    if (text === 'X') window.accept(makeEvent({ uid: 'V', text: 'Q' }))
+    window.flush()
+  }
+  assert.deepEqual(queue.head!.candidates.groups().map(g => g[0].text), ['P', 'X', 'Q'])
+})
+
+for (const early of [false, true]) test('a vacancy keeps the same eight eligible sources, early=' + early, t => {
+  const { queue, window } = waitingWindow()
+  t.after(() => window.close())
+  const first = makeEvent({ uid: '1', text: 'Q', tags: ['free_gift'] })
+  window.accept(makeEvent({ uid: 'A', text: 'P' }))
+  window.accept(makeEvent({ uid: 'U', text: 'Q' }))
+  if (early) window.accept(first)
+  window.flush()
+  if (!early) window.accept(first)
+  window.accept(makeEvent({ uid: 'D', text: 'P' }))
+  window.accept(makeEvent({ uid: 'U', text: 'X' }))
+  for (const uid of '2345678') window.accept(makeEvent({ uid, text: 'Q' }))
+  window.flush()
+  const group = queue.head!.candidates.groups().find(g => g[0].text === 'Q')
+  assert.deepEqual(group?.map(e => e.uid), [...'87654321'])
+})
+
+test('a direct transfer frees a place for the original supporter of a full question', t => {
+  const { queue, window } = waitingWindow()
+  t.after(() => window.close())
+  for (const uid of 'A1234567') window.accept(makeEvent({ uid, text: 'Q' }))
+  window.flush()
+  window.accept(makeEvent({ uid: 'Z', text: 'Q' }))
+  window.accept(makeEvent({ uid: '1', text: 'X' }))
+  window.flush()
+  assert.deepEqual(queue.head!.candidates.groups().map(g => g.map(e => e.uid)), [[...'Z765432A'], ['1']])
+})
+
+for (const refresh of [false, true]) test('expiry and resume preserve a cooling successor, refresh=' + refresh, t => {
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  const { queue, window } = waitingWindow()
+  t.after(() => window.close())
+  window.accept(makeEvent({ uid: 'A', text: 'Q', tags: ['mention'] }))
+  window.flush()
+  const prior = queue.head!.id
+  now += 6_900
+  const reserve = makeEvent({ uid: 'C', text: 'Q' })
+  window.accept(reserve)
+  window.flush()
+  now += 100
+  window.accept(makeEvent({ uid: 'B', text: 'flower', tags: ['free_gift'] }))
+  window.flush()
+  now += 50
+  window.markReplied(reserve)
+  now = 100_000 + replyLimits.chatMs
+  if (refresh) queue.refresh(now)
+  assert.equal(queue.next(window.viewers.at(now))!.selected.uid, 'B')
+  assert.equal(queue.head!.selected, reserve)
+  assert.notEqual(queue.head!.id, prior)
+  assert.equal(queue.next(window.viewers.at(now + 100))!.selected, reserve)
+})
+
+test('losing the last opening does not revive a covered question', t => {
+  const last = (...drafts: string[]) => {
+    const { queue, window } = waitingWindow()
+    t.after(() => window.close())
+    const repeat = (uid: string) => window.accept(makeEvent({ uid, text: '@main', tags: ['mention'] }))
+    repeat('A')
+    for (const uid of 'BCDEFG') window.accept(makeEvent({ uid, text: uid }))
+    window.flush()
+    repeat('H')
+    for (const [uid, text] of drafts) window.accept(makeEvent({ uid, text }))
+    window.flush()
+    assert.equal(queue.count, 1)
+    return queue.head!.candidates.groups().at(-1)!.map(e => e.uid + e.text)
+  }
+  assert.deepEqual(last('MX', 'TY', 'MZ'), ['TY'])
+  assert.deepEqual(last('MX', 'TY'), ['MX'])
+  assert.deepEqual(last('MX', 'MZ'), ['MZ'])
+  assert.deepEqual(last('TY', 'MZ'), ['TY'])
+  assert.deepEqual(last('UW', 'RW'), ['RW', 'UW'])
+  assert.deepEqual(last('UW', 'RW', 'RQ'), ['UW'])
+  assert.deepEqual(last('UW', 'RW', 'Ub'), ['RW'])
+  assert.deepEqual(last('UW', 'RW', 'RQ', 'Ub'), ['RQ'])
+  assert.deepEqual(last('MX', 'NW', 'TY', 'MW'), ['MW', 'NW'])
+  assert.deepEqual(last('MX', 'NW', 'TY', 'MW', 'NZ'), ['TY'])
+  for (const extra of [[], ['NX']])
+    assert.deepEqual(last('TZ', 'MK', 'TY', ...extra, 'NZ', 'MZ'), ['TY'])
+})
+
+test('a defeated incumbent keeps the original input, never its intermediate drafts', t => {
+  const { queue, window } = waitingWindow()
+  t.after(() => window.close())
+  const ask = (uid: string, text: string) => window.accept(makeEvent({ uid, text }))
+  const original = makeEvent({ uid: 'B', text: 'a' })
+  window.accept(original)
+  for (const uid of '123456') ask(uid, uid)
+  window.flush()
+  ask('H', 'a')
+  ask('B', 'a')
+  ask('B', 'Z')
+  ask('N', 'W')
+  ask('B', 'L')
+  window.flush()
+  assert.equal(queue.count, 1)
+  assert.equal(queue.head!.selected.uid, 'H')
+  assert.deepEqual(queue.head!.candidates.events.filter(e => e.uid === 'B'), [original])
+  assert.equal(queue.head!.candidates.groups().at(-1)![0].uid, 'N')
+  queue.revoke(new Set([queue.head!.selected.id]), performance.now())
+  assert.equal(queue.head!.selected, original)
+})
+
+for (const first of ['chat', 'gift']) test('same-text free gift retains its own eligibility, first=' + first, t => {
+  const { queue, window } = waitingWindow()
+  t.after(() => window.close())
+  window.accept(makeEvent({ uid: 'P', tags: ['mention'], text: '@host' }))
+  window.flush()
+  const chat = makeEvent({ uid: 'A', text: '送出 花 ×1' })
+  const gift = makeEvent({ uid: 'A', text: chat.text, tags: ['free_gift'] })
+  window.viewers.markReplied(chat, performance.now() - 10_000)
+  for (const e of first === 'chat' ? [chat, gift] : [gift, chat]) window.accept(e)
+  window.flush()
+  const rows = queue.snapshot(null, false).waiting
+  assert.equal(rows.length, 2)
+  assert.deepEqual(queue.find(rows[1].id)!.candidates.events, [gift])
+})
+
+test('an ordinary follower takes the last opening in topic order, even against a newer vote', t => {
+  const { queue, window } = waitingWindow()
+  t.after(() => window.close())
+  const repeat = (uid: string) => window.accept(makeEvent({ uid, text: '@Q', tags: ['mention'] }))
+  repeat('A')
+  for (const uid of 'BCDEFG') window.accept(makeEvent({ uid, text: uid }))
+  window.flush()
+  repeat('H')
+  window.accept(makeEvent({ uid: 'V', text: 'X' }))
+  window.accept(makeEvent({ uid: 'R', text: 'Y' }))
+  window.flush()
+  assert.equal(queue.count, 1)
+  assert.deepEqual(queue.head!.candidates.groups().map(g => g[0].uid), [...'HBCDEFGV'])
+})
+
+for (const extra of [false, true]) test('a refused vote cannot strand the fallback’s followers, extra=' + extra, t => {
+  const { queue, window } = waitingWindow()
+  t.after(() => window.close())
+  const now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  const ids = new Set<string>()
+  const ask = (uid: string, text: string) => {
+    const event = makeEvent({ uid, text })
+    if (uid !== 'S') ids.add(event.id)
+    window.accept(event)
+  }
+  for (const uid of 'RS') window.viewers.markReplied(makeEvent({ uid }), now - 10_000)
+  ask('R', 'Y')
+  window.flush()
+  ask('K', 'Q')
+  window.flush()
+  queue.pin(queue.head!, true)
+  ask('N', 'X')
+  ask('S', 'X')
+  if (extra) ask('N', 'Q')
+  ask('R', 'X')
+  for (const uid of '1234567') ask(uid, 'Q')
+  window.flush()
+  queue.revoke(ids, now)
+  assert.equal(queue.count, 1)
+  assert.equal(queue.head!.selected.uid, 'S')
+})
+
+for (const age of [89_999, 90_000]) test('peer eligibility uses the admitted speakers at age ' + age, t => {
+  let now = 120_000
+  t.mock.method(performance, 'now', () => now)
+  const { queue, window } = waitingWindow()
+  t.after(() => window.close())
+  for (const uid of 'ABCT') window.viewers.markReplied(makeEvent({ uid }), now - (uid === 'B' ? age - 800 : 10_000))
+  for (const [uid, text] of [['A', 'Q'], ['B', 'X'], ['C', 'Y']]) window.accept(makeEvent({ uid, text }))
+  now += 400
+  window.flush()
+  window.accept(makeEvent({ uid: 'T', text: 'X' }))
+  now += 400
+  window.flush()
+  const held = () => queue.snapshot(null, false).waiting.map(row => queue.find(row.id)!.candidates.events.map(e => e.uid))
+  const before = held()
+  assert.equal(before.flat().includes('C'), age < 90_000)
+  queue.refresh(now)
+  assert.deepEqual(held(), before)
+})
+
+test('a split gift displaced later in the batch does not close the window', t => {
+  const tick = windowClock(t)
+  const metrics = new Metrics()
+  const { queue, window } = waitingWindow(metrics)
+  t.after(() => window.close())
+  const gift = (uid: string) => window.accept(makeEvent({ uid, tags: ['gift'], text: '送出 花 ×1' }))
+  for (const uid of '1234') window.accept(makeEvent({ uid, tags: ['sc'] }))
+  window.flush()
+  for (let i = 0; i < 63; i++) gift('A')
+  window.flush()
+  gift('A')
+  gift('B')
+  gift('A')
+  for (const uid of 'CDEFG') window.accept(makeEvent({ uid, text: uid }))
+  assert.equal(window.hasCandidates, true)
+  window.accept(makeEvent({ uid: 'H', text: 'H' }))
+  tick(49)
+  assert.equal(window.hasCandidates, true)
+  tick(1)
+  assert.equal(window.hasCandidates, false)
+  assert.equal(queue.count, 6)
+  assert.equal(metrics.counters.get('queue.discarded_inputs'), 1)
+})
+
+test('a gift-only extension and retry keep the peer’s original topic boundary', t => {
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  const { queue, window } = waitingWindow()
+  t.after(() => window.close())
+  const gift = () => window.accept(makeEvent({ uid: 'G', tags: ['gift'], text: '送出 花 ×1' }))
+  gift()
+  window.accept(makeEvent({ uid: 'B', text: 'old' }))
+  window.flush()
+  now += 500
+  gift()
+  window.flush()
+  const launch = (since: number) => {
+    const selection = queue.refresh(now)
+    return queue.next(selection, since)!
+  }
+  const active = launch(0)
+  assert.deepEqual(active.peers.flat().map(e => e.uid), ['B'])
+  queue.requeue(active, queue.refresh(now))
+  assert.equal(queue.head!.candidates.events[0].uid, 'B')
+  assert.deepEqual(launch(100_001).peers, [])
+})
+
+test('drafts and repeats do not trigger a speculative early close', t => {
+  const { queue, window } = waitingWindow()
+  t.after(() => window.close())
+  const plans = t.mock.method(queue, 'prepare')
+  for (let i = 0; i < 7; i++) window.accept(makeEvent({ uid: 'A', text: 'draft' + i }))
+  for (let i = 0; i < 93; i++) window.accept(makeEvent({ uid: 'u' + i, text: 'Q' }))
+  assert.equal(plans.mock.callCount(), 0)
+  window.flush()
+  assert.equal(plans.mock.callCount(), 1)
+  assert.equal(queue.count, 1)
+  assert.deepEqual(queue.head!.candidates.groups().map(g => g[0].text), ['draft6', 'Q'])
+})
+
+test('retrying a paid reply preserves peer arrival times and cannot displace newer questions', t => {
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  const metrics = new Metrics()
+  const { queue, window } = waitingWindow(metrics)
+  window.accept(makeEvent({ uid: 'B', text: 'first?', id: 'first' }))
+  now += 100
+  window.accept(makeEvent({ uid: 'C', text: 'old?', id: 'old' }))
+  window.accept(makeEvent({ uid: 'D', text: 'another?', id: 'another' }))
+  window.accept(makeEvent({ uid: 'A', tags: ['sc'], id: 'sc' }))
+  window.flush()
+  const selection = queue.refresh(now)
+  const active = queue.next(selection, 0)!
+  now += 500
+  window.accept(makeEvent({ uid: 'C', text: 'new?', id: 'new' }))
+  window.flush()
+  now += 500
+  window.accept(makeEvent({ uid: 'D', text: 'updated', tags: ['sc'], id: 'updated' }))
+  window.flush()
+  queue.requeue(active, queue.refresh(now))
+  assert.equal(queue.head?.selected.id, 'sc')
+  assert.deepEqual(queue.head?.candidates.events.map(e => e.id), ['first'])
+  const next = queue.refresh(100_000 + replyLimits.chatMs)
+  assert.deepEqual(queue.next(next, 0)!.peers, [])
+  assert.deepEqual(queue.snapshot(null, false).waiting.map(row => row.text), ['updated', 'new?'])
+  const outcomes = metrics.traces.list('recent').filter(row => row.kind === 'chat' && row.outcome).map(row => row.outcome)
+  assert.deepEqual(outcomes.sort(), ['pending_expired', 'pending_lower_priority', 'pending_lower_priority'])
 })
 
 test('TurnCoordinator rate limits preemption without changing gift and guard reply priority', async t => {

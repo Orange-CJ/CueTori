@@ -1,6 +1,6 @@
 import { initial, type WorldEvent } from '../contracts/index'
 import type { TraceRecorder } from './TraceRecorder'
-import { sameViewer } from './ReplyCandidates'
+import { ChatCandidates, sameViewer } from './ReplyCandidates'
 import { normalizeEventId } from './types'
 
 const maxGiftMembers = 64
@@ -12,6 +12,7 @@ type Member = Arrival & { event: WorldEvent }
 export class InputRegistry {
   private readonly recent = new Map<string, true>()
   private readonly inFlight = new Map<string, Arrival>()
+  private readonly chatReceived = new WeakMap<WorldEvent, Arrival>()
   private order = 0
   private readonly keys = new WeakMap<WorldEvent, readonly string[]>()
   private readonly provisional = new WeakMap<WorldEvent, readonly Member[]>()
@@ -32,6 +33,17 @@ export class InputRegistry {
     return !duplicate
   }
 
+  // Filtered chat objects retain their original arrival across a paid retry.
+  recordChat(event: WorldEvent, received: number): void {
+    this.chatReceived.set(event, { received, order: this.order++ })
+  }
+
+  readonly chatOrder = (event: WorldEvent) => this.chatReceived.get(event)!.order
+
+  candidates(groups: WorldEvent[][], windowAt: number, decidedAt: number, windowOrder: number): ChatCandidates {
+    return ChatCandidates.from(groups, this.chatReceived, windowAt, decidedAt, windowOrder)
+  }
+
   private ids(event: WorldEvent) { return this.keys.get(event) ?? [normalizeEventId(event.id)] }
 
   release(event: WorldEvent): void {
@@ -44,6 +56,10 @@ export class InputRegistry {
     return arrival
   }
 
+  paidBound(groups: readonly WorldEvent[]) {
+    return groups.reduce((n, event) => n + this.ids(event).length, 0)
+  }
+
   timing(event: WorldEvent) {
     const keys = this.ids(event)
     const first = this.arrival(keys[0])
@@ -51,9 +67,8 @@ export class InputRegistry {
     return { firstArrived: first.received, firstOrder: first.order, lastArrived: last.received }
   }
 
-  private merge(prev: WorldEvent, next: WorldEvent): WorldEvent | null {
+  private merge(prev: WorldEvent, next: WorldEvent, keys: readonly string[]): WorldEvent | null {
     if (!sameViewer(prev, next) || !prev.tags.includes('gift') || !next.tags.includes('gift')) return null
-    const keys = [...this.ids(prev), ...this.ids(next)]
     if (keys.length > maxGiftMembers) return null
     const a = prev.text.match(giftPattern)
     const b = next.text.match(giftPattern)
@@ -61,13 +76,14 @@ export class InputRegistry {
     const count = Number(a[2]) + Number(b[2])
     if (!Number.isSafeInteger(count) || count <= 0) return null
     const merged = { ...next, tags: [...new Set([...prev.tags, ...next.tags])], text: `送出 ${a[1]} ×${count}` }
-    this.keys.set(merged, keys)
     return merged
   }
 
   combine(first: WorldEvent, event: WorldEvent): WorldEvent | null {
-    const merged = this.merge(first, event)
+    const keys = [...this.ids(first), ...this.ids(event)]
+    const merged = this.merge(first, event, keys)
     if (!merged) return null
+    this.keys.set(merged, keys)
     const member = (e: WorldEvent) => ({ event: e, ...this.arrival(normalizeEventId(e.id)) })
     this.provisional.set(merged, [...(this.provisional.get(first) ?? [member(first)]), member(event)])
     this.traces.adopt(first, merged)
@@ -82,29 +98,56 @@ export class InputRegistry {
     this.provisional.delete(event)
   }
 
-  pack(queued: WorldEvent, incoming: WorldEvent, older: boolean) {
-    const merged = older ? this.merge(incoming, queued) : this.merge(queued, incoming)
-    if (merged) {
+  // Split only unattempted inputs. The temporary composites and their
+  // member identities stay private to this allocation until commit.
+  packing() {
+    const keys = new Map<WorldEvent, readonly string[]>()
+    const groups = new Map<WorldEvent, readonly Member[]>()
+    const effects: (() => void)[] = []
+    const ids = (e: WorldEvent) => keys.get(e) ?? this.ids(e)
+    const merge = (a: WorldEvent, b: WorldEvent) => {
+      const members = [...ids(a), ...ids(b)]
+      const result = this.merge(a, b, members)
+      if (result) keys.set(result, members)
+      return result
+    }
+    // A receiver may itself be an unsealed remainder from an earlier split
+    // in this batch. Resolve its original members before replacing its root.
+    const absorb = (queued: WorldEvent, incoming: WorldEvent, merged: WorldEvent) => {
+      this.seal(queued)
       this.seal(incoming)
       this.traces.merge(queued, incoming, merged)
-      return { merged }
     }
-    const room = maxGiftMembers - this.ids(queued).length
-    const parts = this.provisional.get(incoming)
-    if (older || !parts || room <= 0 || room >= parts.length) return null
-    let filled = queued
-    for (const part of parts.slice(0, room)) {
-      const next = this.merge(filled, part.event)
-      if (!next) return null
-      filled = next
+    const pack = (queued: WorldEvent, incoming: WorldEvent, older: boolean) => {
+      const merged = older ? merge(incoming, queued) : merge(queued, incoming)
+      if (merged) {
+        effects.push(() => absorb(queued, incoming, merged))
+        return { merged }
+      }
+      const room = maxGiftMembers - ids(queued).length
+      const parts = groups.get(incoming) ?? this.provisional.get(incoming)
+      if (older || !parts || room <= 0 || room >= parts.length) return null
+      let filled = queued
+      for (const part of parts.slice(0, room)) {
+        const next = merge(filled, part.event)
+        if (!next) return null
+        filled = next
+      }
+      const rest = parts.slice(room)
+      let remainder = rest[0].event
+      for (const part of rest.slice(1)) remainder = merge(remainder, part.event)!
+      if (rest.length > 1) groups.set(remainder, rest)
+      effects.push(() => {
+        for (const part of parts.slice(0, room)) absorb(queued, part.event, filled)
+        this.provisional.delete(incoming)
+        this.traces.adopt(rest[0].event, remainder)
+      })
+      return { merged: filled, remainder, firstRemaining: rest[0], lastMerged: parts[room - 1].received }
     }
-    const rest = parts.slice(room)
-    let remainder = rest[0].event
-    for (const part of rest.slice(1)) remainder = this.merge(remainder, part.event)!
-    if (rest.length > 1) this.provisional.set(remainder, rest)
-    for (const part of parts.slice(0, room)) this.traces.merge(queued, part.event, filled)
-    this.provisional.delete(incoming)
-    this.traces.adopt(rest[0].event, remainder)
-    return { merged: filled, remainder, firstRemaining: rest[0], lastMerged: parts[room - 1].received }
+    return { pack, commit: () => {
+      for (const [event, members] of keys) this.keys.set(event, members)
+      for (const [event, members] of groups) this.provisional.set(event, members)
+      for (const effect of effects) effect()
+    } }
   }
 }

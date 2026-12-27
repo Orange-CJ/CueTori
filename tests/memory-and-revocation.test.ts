@@ -15,6 +15,7 @@ import { Metrics } from '../server/Metrics'
 import { TurnCoordinator, type CoordinatorDeps } from '../server/TurnCoordinator'
 import { SummaryUnavailable, type ChatPair, type Prompt } from '../server/types'
 import { Window } from '../server/Window'
+import { observedWindow } from './fixtures/turn'
 import { baseSettings, makeDummyConfig, makeEvent } from './fixtures'
 import { createServer } from 'node:http'
 import { EventEmitter, once } from 'node:events'
@@ -1111,7 +1112,7 @@ for (const persistHistory of [false, true]) {
     assert.deepEqual(restarted.exportState(), state)
     const metrics = new Metrics()
     const selected: string[] = []
-    const window = new Window(metrics, decision => selected.push(decision.selected.id), () => false, restarted.isEventRevoked)
+    const window = observedWindow(metrics, decision => selected.push(decision.selected.id), () => false, restarted.isEventRevoked)
     t.after(() => window.close())
     window.accept(sc(longIdPrefix + '-replay', '52'))
     assert.equal(window.hasCandidates, false)
