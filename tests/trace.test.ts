@@ -358,6 +358,33 @@ test('clear finishes every peer transferred between unlaunched windows', async t
   assert.ok(rows.every(entry => entry.outcome))
 })
 
+test('dense chat candidates and pending filters preserve waiting SC trace and recap', async t => {
+  const metrics = new Metrics()
+  await openRecap(t, metrics)
+  const queue = new ReplyQueue(metrics, event => window.releasePaid(event))
+  const window = new Window(metrics, d => queue.enqueue(d), () => false, undefined,
+    event => event.id === 'held' ? new Promise(() => {}) : undefined)
+  t.after(() => { window.close(); queue.clear('operator') })
+  window.accept(makeEvent({ id: 'sc', tags: ['sc'] }))
+  window.flush()
+  const sc = queue.head!
+  for (let i = 0; i < 4; i++) {
+    for (let group = 0; group < 7; group++)
+      for (let viewer = 0; viewer < 8; viewer++)
+        window.accept(makeEvent({ uid: [i, group, viewer].join('-'), text: i + '-' + group }))
+    if (i < 3) window.accept(makeEvent({ uid: 'end' + i, text: 'end' + i }))
+  }
+  window.accept(makeEvent({ id: 'held' }))
+  for (let i = 1; i < 64; i++) window.accept(makeEvent())
+  const pending = read(metrics, sc.id)
+  queue.discard(sc, 'operator')
+  const receipt = queue.snapshot(null, false).recentPaid[0]
+  const trace = read(metrics, receipt.id)
+  assert.equal(trace.traceId, pending.traceId)
+  assert.equal(trace.outcome, 'cancelled')
+  assert.equal(metrics.recap.page().sessions[0].paid.cancelled, 1)
+})
+
 test('active, paid and anomalous traces survive chat churn, trim large traces and expire all aliases', t => {
   let clock = 1
   t.mock.method(performance, 'now', () => clock++)

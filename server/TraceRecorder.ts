@@ -9,7 +9,9 @@ import type { RequestTrace } from './LLMStreamWorker'
 import { viewerKind } from './types'
 
 const retentionMs = 15 * 60_000
-const limits = { active: 256, paid: 256, issues: 128, other: 512 }
+// Keep unfinished paid tickets out of chat churn. Allow 4 x 8 x 8 chat
+// candidates or 8 x 64 unsealed gifts, plus filter backlog and live turns.
+const limits = { active: 512, activePaid: 1024, paid: 256, issues: 128, other: 512 }
 type Pool = keyof typeof limits
 type Fields = Pick<TraceStep, 'memory' | 'segmentIndex' | 'delayMs' | 'status' | 'relatedTraceId' | 'requestAttempt' | 'round'>
 interface Entry {
@@ -40,7 +42,7 @@ export class TraceRecorder {
   private readonly index = new Map<string, Entry>()
   // Separate FIFO budgets keep a burst of ordinary drops from evicting active or paid traces.
   private readonly pools: Record<Pool, Map<string, Entry>> = {
-    active: new Map(), paid: new Map(), issues: new Map(), other: new Map(),
+    active: new Map(), activePaid: new Map(), paid: new Map(), issues: new Map(), other: new Map(),
   }
   snapshot?: () => TraceState
 
@@ -149,7 +151,7 @@ export class TraceRecorder {
     data.steps.push(step)
     data.last = code
     this.pools[entry.pool].delete(data.traceId)
-    entry.pool = !data.outcome ? 'active' : entry.paid ? 'paid' : data.issue ? 'issues' : 'other'
+    entry.pool = !data.outcome ? (entry.paid ? 'activePaid' : 'active') : entry.paid ? 'paid' : data.issue ? 'issues' : 'other'
     entry.updated = now
     this.pools[entry.pool].set(data.traceId, entry)
     this.prune(now)
