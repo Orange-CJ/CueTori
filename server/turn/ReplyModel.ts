@@ -87,7 +87,7 @@ export class ReplyModel {
   async stream(request: ReplyRequest, tail: (reason: string) => void): Promise<void> {
     const { turn, context, output, watchdog } = request
     const { decision } = turn
-    const { session, settings: snapshot, others } = context
+    const { session, settings: snapshot, inDiscussion } = context
     const { traces, recap } = this.deps.metrics
     const { modelAbort, text } = output
     try {
@@ -102,7 +102,7 @@ export class ReplyModel {
       const tools = !replyProvider && plugins && llmToolsEnabled(this.llmEndpoint, snapshot.thinking) ? plugins.modelTools() : []
       const prompt = this.deps.context.assemble(
         decision.selected,
-        others ?? [],
+        inDiscussion ? this.host.refreshPeers(decision) : [],
         snapshot,
         {
           proactiveTopic: decision.proactive ? decision.idleTopic ?? decision.selected.text : undefined,

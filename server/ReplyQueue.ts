@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { replyLimits, type PaidOutcome, type ReplyItem, type ReplyStatus, type WorldEvent } from '../contracts/index'
 import type { Metrics } from './Metrics'
 import { normalizeEventId, viewerKind } from './types'
-import { mergeGiftEvent, priority, recentViewerRank, selectionRank, type Decision } from './Window'
+import { mergeGiftEvent, priority, recentViewerRank, revokePeers, selectionRank, type Decision } from './Window'
 
 type DiscardReason = 'pending_replaced' | 'pending_lower_priority' | 'pending_expired' | 'operator' | 'llm_auth' | 'recent_viewer'
 
@@ -124,7 +124,10 @@ export class ReplyQueue {
     }
     let removed = 0
     for (const item of this.items.slice()) {
-      if (!ids.has(normalizeEventId(item.selected.id))) continue
+      if (!ids.has(normalizeEventId(item.selected.id))) {
+        revokePeers(item, ids)
+        continue
+      }
       this.take(item)
       this.settle(item.selected, 'revoked')
       removed++

@@ -1,4 +1,4 @@
-import type { Mood, OperatorStatus, PaidOutcome, ServerPayloads, Settings, StreamEvent } from '../../contracts/index'
+import type { Mood, OperatorStatus, PaidOutcome, ServerPayloads, Settings, StreamEvent, WorldEvent } from '../../contracts/index'
 import type { Config } from '../config'
 import type { ContextManager, PromptSources } from '../ContextManager'
 import type { LlmEndpoint, RequestTrace } from '../LLMStreamWorker'
@@ -63,6 +63,7 @@ export interface ActiveTurn {
 
 export interface ReplyHost extends PlaybackHost {
   requestKey(): string | undefined
+  refreshPeers(decision: Decision): readonly WorldEvent[]
   authFailed(turn: ActiveTurn): Promise<void> | null
   backoff(until: number): void
   canRetryPaid(): boolean
@@ -76,5 +77,5 @@ export type ReplyDeps = Pick<CoordinatorDeps, 'config' | 'tts' | 'context' | 'pl
 export interface ReplyContext {
   session: string | undefined
   settings: Settings
-  others: Decision['others'] | undefined
+  inDiscussion: boolean
 }

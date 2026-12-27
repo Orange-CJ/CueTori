@@ -407,9 +407,9 @@ export class ContextManager {
       if (pair.kind === 'idle') this.resetDiscussion(live.settings.revision)
       else this.liveTurns.set(saved, {
         at: Date.now(), topic: live.settings.streamTopic, activity: live.settings.streamActivity,
-        questions: live.others.filter(e => viewerKind(e) === 'chat' && /[?？吗呢]\s*$/u.test(e.text))
-          .flatMap(e => [e.id, ...(e.sameTextIds ?? [])].filter(id => !this.isEventRevoked(id))
-            .map(id => ({ id: normalizeEventId(id), text: e.text }))),
+        questions: live.others.flatMap(e => e.sameText ? [e, ...e.sameText] : [e])
+          .filter(e => viewerKind(e) === 'chat' && /[?？吗呢]\s*$/u.test(e.text) && !this.isEventRevoked(e.id))
+          .map(e => ({ id: normalizeEventId(e.id), text: e.text })),
       })
     }
     if (this.history.length > initial.contextTurns) this.pending.push(this.history.shift()!)

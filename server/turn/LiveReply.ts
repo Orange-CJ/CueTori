@@ -39,18 +39,18 @@ export class LiveReply {
     const session = decision.proactive ? recap.idle() : traces.start(decision.selected, decision.id)
     const settings = structuredClone(this.commands.settings)
     // Answer the selected message even if the queue outlived its discussion.
-    const others = decision.arrived >= this.commands.discussionStartedAt ? decision.others : undefined
+    const inDiscussion = decision.arrived >= this.commands.discussionStartedAt
     if (settings.longQuestionLow && settings.thinking === 'disabled' &&
         Array.from(decision.selected.text).length >= 80 && /为什么|推导|算一下/u.test(decision.selected.text)) {
       settings.thinking = 'low'
     }
-    return { settings, others, session }
+    return { settings, inDiscussion, session }
   }
 
   private commit(request: ReplyRequest, settlement: ReplySettlement, said: string, window: Pick<Window, 'markReplied'>): void {
     const { turn, context, output: { text } } = request
     const { decision } = turn
-    const { settings, others } = context
+    const { settings, inDiscussion } = context
     const { ok, ending, delivery, skip } = settlement
     const { traces } = this.deps.metrics
     // A backup failure must not retire an unrelated Astra warmup.
@@ -71,7 +71,7 @@ export class LiveReply {
           ending,
         },
         !decision.proactive && ok && decision.selected.tags.includes('chat') ? decision.selected.uid : null,
-        others ? { settings, others } : undefined
+        inDiscussion ? { settings, others: decision.others } : undefined
       )
       traces.note(decision.id, 'committed', { memory: delivery })
     }

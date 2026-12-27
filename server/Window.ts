@@ -29,7 +29,26 @@ export function mergeGiftEvent(prev: WorldEvent, next: WorldEvent): WorldEvent |
   }
 }
 
-export type WindowCandidate = WorldEvent & { sameTextIds?: readonly string[] }
+export type WindowCandidate = WorldEvent & { sameText?: readonly WorldEvent[] }
+
+function candidate([first, ...sameText]: WorldEvent[]): WindowCandidate {
+  return sameText.length ? { ...first, sameText } : first
+}
+
+// Keep the window's order and the surviving viewer's own identity when a representative is revoked.
+export function livePeers(others: readonly WindowCandidate[], isRevoked: (id: string) => boolean): WindowCandidate[] {
+  return others.flatMap(peer => {
+    if (!peer.sameText) return isRevoked(peer.id) ? [] : [peer]
+    const { sameText, ...first } = peer
+    const kept = [first, ...sameText].filter(event => !isRevoked(event.id))
+    return kept.length ? [candidate(kept)] : []
+  })
+}
+
+export function revokePeers(decision: Decision, ids: ReadonlySet<string>): void {
+  decision.others = livePeers(decision.others, id => ids.has(normalizeEventId(id)))
+}
+
 export interface Decision {
   id: string
   selected: WorldEvent
@@ -303,7 +322,7 @@ export class Window {
     this.decide({
       id: this.id,
       selected: winner[0],
-      others: others.map(([first, ...same]) => same.length ? { ...first, sameTextIds: same.map(e => e.id) } : first),
+      others: others.map(candidate),
       arrived: this.arrived,
       decidedAt: now,
       priority: priority(winner[0]),

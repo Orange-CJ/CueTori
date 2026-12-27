@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { OperatorStatus, WorldEvent } from '../contracts/index'
 import { budgetMs, initial, replyLimits } from '../contracts/index'
-import { Window, priority } from '../server/Window'
+import { Window, priority, type WindowCandidate } from '../server/Window'
 import { ReplyQueue } from '../server/ReplyQueue'
 import { TurnCoordinator } from '../server/TurnCoordinator'
 import { PlaybackSession } from '../server/PlaybackSession'
@@ -48,7 +48,7 @@ test('Window deduplicates IDs, enforces priority ordering, and compresses duplic
 
 test('a viewer changing their message or sending SC does not erase another viewer asking the same question', () => {
   for (const uid of ['a', 'b']) for (const paid of [false, true]) {
-    const result: { id: string; sameTextIds?: readonly string[] }[] = []
+    const result: WindowCandidate[] = []
     const win = new Window(new Metrics(), d => result.push(d.selected, ...d.others), () => false)
     win.accept(makeEvent({ uid: 'host', id: 'mention', tags: ['mention'], text: '@主播 你好' }))
     for (const viewer of ['a', 'b'])
@@ -57,7 +57,7 @@ test('a viewer changing their message or sending SC does not erase another viewe
     win.flush()
     assert.equal(result[0].id, paid ? 'next' : 'mention')
     assert.deepEqual(result.map(row => row.id).sort(), [uid === 'a' ? 'b' : 'a', 'mention', 'next'])
-    assert.ok(result.every(row => !row.sameTextIds?.length))
+    assert.ok(result.every(row => !row.sameText?.length))
     win.close()
   }
 })
@@ -66,7 +66,12 @@ test('repeated questions retain one source per known viewer and discard counts e
   const removed: string[] = []
   const win = new Window(new Metrics(), d => {
     assert.equal(d.selected.id, 'mention')
-    assert.deepEqual(d.others.map(e => [e.id, e.sameTextIds]), [['preferred', ['peer']]])
+    assert.deepEqual(d.others.map(e => [e.id, e.sameText?.map(peer => peer.id)]), [['preferred', ['peer']]])
+    const queue = new ReplyQueue(new Metrics())
+    queue.enqueue(d)
+    queue.revoke(new Set(['preferred']))
+    assert.equal(queue.head?.selected.id, 'mention')
+    assert.deepEqual(queue.head?.others.map(peer => peer.id), ['peer'])
   }, () => false)
   win.onActivity(() => false, undefined, (e, reason) => {
     assert.equal(reason, 'cancelled')

@@ -13,6 +13,82 @@ import { writeDelta, finishStream } from './fixtures/sse'
 import { setupCoordinator } from './fixtures/coordinator'
 import { firstSentence, setupTurn } from './fixtures/turn'
 
+for (const phase of ['queued', 'references', 'references with eviction', 'retry', 'unchanged',
+  'memory only', 'memory only with plugins']) {
+  test('SC prompt and retry retain only live peers: ' + phase, async t => {
+    const memoryOnly = phase.startsWith('memory')
+    const prompts: { selected: { nickname: string }; otherViewers: { nickname: string; text: string }[] }[] = []
+    const revoke = () => turn.coordinator.revokeEvents(['A', phase === 'retry' ? 'Y' : 'X'])
+    const unrelatedIds = () => Array.from({ length: turn.context.getCounts().revokedLimit }, (_, i) => 'other-' + i)
+    const turn = await setupTurn(t, async (req, res) => {
+      let body = ''
+      for await (const chunk of req) body += chunk
+      prompts.push(JSON.parse(JSON.parse(body).messages.at(-1).content))
+      if (prompts.length === 1) {
+        // Bypass coordinator notifications to isolate the checks at requeue and prompt assembly.
+        if (memoryOnly) turn.context.revoke(new Set(['A']))
+        res.writeHead(429, { 'Retry-After': '1' }).end()
+        return
+      }
+      writeDelta(res, firstSentence)
+      finishStream(res)
+    }, {
+      plugins: phase.startsWith('references') || phase === 'memory only with plugins' ? {
+        async references() {
+          await Promise.resolve()
+          if (memoryOnly || prompts.length) return []
+          if (phase === 'references with eviction') {
+            // A was already revoked at admission. Revoke X in flight, then evict both markers.
+            turn.coordinator.revokeEvents(['X'])
+            turn.coordinator.revokeEvents(unrelatedIds())
+          } else revoke()
+          return []
+        },
+        modelTools: () => [],
+      } : undefined,
+    })
+    const { coordinator, window } = turn
+    if (phase === 'references with eviction') turn.context.importState({ schemaVersion: 1, revokedEventIds: ['A'] })
+    let now = 100_000
+    t.mock.method(performance, 'now', () => now)
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const done = () => once(turn.notices, 'speak_done', { signal: AbortSignal.timeout(2500) })
+    await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'pause' })
+    for (const [id, text] of [['A', '独有问题？'], ['Y', '同问？'], ['X', '同问？'], ['C', '路过']]) {
+      window.accept(makeEvent({ id, uid: id, nickname: id, text }))
+    }
+    window.accept(makeEvent({ id: 'B', uid: 'B', nickname: 'B', tags: ['sc'] }))
+    window.flush()
+    if (phase === 'queued') revoke()
+    const first = done()
+    await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'resume', requestId: 'resume' })
+    const [failed] = await first
+    assert.equal(failed.ok, false)
+    if (phase === 'retry') revoke()
+    if (memoryOnly) {
+      // Requeue must already have dropped A. Only the next prompt check can see X's revocation.
+      turn.context.revoke(new Set([...unrelatedIds(), 'X']))
+      assert.equal(turn.context.isEventRevoked('A'), false)
+    }
+    const retry = done()
+    now += 1000
+    t.mock.timers.tick(1000)
+    const [success] = await retry
+    assert.ok(success.ok)
+    assert.notEqual(success.id, failed.id)
+    assert.deepEqual(prompts.map(p => p.selected.nickname), ['B', 'B'])
+    const all = [['A', '独有问题？'], ['X', '同问？'], ['C', '路过']]
+    const live = [[phase === 'retry' ? 'X' : 'Y', '同问？'], ['C', '路过']]
+    const firstPeers = memoryOnly || phase === 'retry' || phase === 'unchanged' ? all : live
+    assert.deepEqual(prompts.map(p => p.otherViewers.map(e => [e.nickname, e.text])),
+      [firstPeers, phase === 'unchanged' ? all : live])
+    const idle = turn.context.assemble(makeEvent(), [], coordinator.currentSettings, { proactiveTopic: '暖场' })
+    assert.deepEqual(JSON.parse(idle.at(-1)!.content).unselectedQuestions, phase === 'unchanged'
+      ? [{ text: '同问？', occurrences: 2 }, { text: '独有问题？', occurrences: 1 }]
+      : [{ text: '同问？', occurrences: 1 }])
+  })
+}
+
 for (const phase of ['headers', 'first text', 'device end', 'unrelated']) {
   test('revocation tracks SC prompt sources through ' + phase, async t => {
     const revoke = () => turn.coordinator.revokeEvents([phase === 'unrelated' ? 'other' : 'old-sc'])

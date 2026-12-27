@@ -21,7 +21,7 @@ import { LiveReply } from './turn/LiveReply'
 import { LocalSpeech } from './turn/LocalSpeech'
 import type { ActiveTurn, CoordinatorDeps, PlaybackHost } from './turn/types'
 import { PlaybackSession } from './PlaybackSession'
-import { priority, type Decision, type Window } from './Window'
+import { livePeers, priority, revokePeers, type Decision, type Window } from './Window'
 import { ReplyQueue } from './ReplyQueue'
 import type { StandaloneWSServer } from './StandaloneWSServer'
 import { normalizeEventId } from './types'
@@ -112,6 +112,7 @@ export class TurnCoordinator {
         if (!key && !this.deps.replyProvider) this.deps.metrics.faults.add('llm_http')
         return key
       },
+      refreshPeers: decision => this.refreshPeers(decision),
       authFailed: turn => {
         this.httpAuthBlocked = true
         if (this.llmAuthBlocked) {
@@ -458,6 +459,12 @@ export class TurnCoordinator {
     return true
   }
 
+  // Persist removals on the decision so an evicted revocation cannot resurface on retry or in idle questions.
+  private refreshPeers(decision: Decision) {
+    if (decision.others.length) decision.others = livePeers(decision.others, this.deps.context.isEventRevoked)
+    return decision.others
+  }
+
   schedule = (decision: Decision): void => {
     if (this.shuttingDown) {
       this.stopFiller(decision.id, 'operator')
@@ -478,8 +485,9 @@ export class TurnCoordinator {
       return
     }
     const paidOthers = decision.others.filter(event => priority(event) >= 3)
-    if (paidOthers.length > 0) {
+    if (decision.others.length) {
       decision = { ...decision, others: decision.others.filter(event => priority(event) < 3) }
+      this.refreshPeers(decision)
     }
     const enqueuePaidOthers = () => {
       for (const paidEvent of paidOthers) {
@@ -578,6 +586,7 @@ export class TurnCoordinator {
     const matches = (decision: Decision) => idSet.has(normalizeEventId(decision.selected.id))
     const windowRemoved = this.window?.revoke?.(rawIds, id => this.stopFiller(id, 'operator')) ?? 0
     const queueRemoved = this.queue.revoke(idSet)
+    if (this.active) revokePeers(this.active.decision, idSet)
     const historyRemoved = this.deps.context.revoke(idSet)
     this.deps.replyProvider?.invalidate()
     let activeRemoved = 0
@@ -671,10 +680,8 @@ export class TurnCoordinator {
     this.lastActivityAt = performance.now()
     if (requeue) {
       this.deps.metrics.traces.note(decision.id, 'retry')
-      this.queue.requeue({
-        ...decision, id: randomUUID(),
-        others: decision.others.filter(event => !this.deps.context.isEventRevoked(event.id)),
-      }, this.lastActivityAt)
+      this.refreshPeers(decision)
+      this.queue.requeue({ ...decision, id: randomUUID() }, this.lastActivityAt)
     } else if (!turn.revoked) this.queue.settle(decision.selected, paidOutcome)
     this.scheduleNextPending()
   }
