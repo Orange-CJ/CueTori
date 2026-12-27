@@ -244,6 +244,7 @@ test('one SC joins both attempts and its receipt, including 429 backoff but no r
   assert.equal(trace.steps.find(s => s.code === 'cooldown')?.delayMs, 1000)
   assert.deepEqual(trace.steps.flatMap(s => s.memory ?? []), ['retry', 'spoken'])
   const codes = trace.steps.map(s => s.code)
+  assert.equal(codes.filter(code => code === 'selected').length, 1)
   for (const code of ['retry', 'queued', 'dequeued', 'synthesis', 'raw_pcm', 'submit', 'accepted', 'ended'] as const)
     assert.ok(codes.includes(code), code)
   assert.equal(codes.includes('playout'), false) // the test device did not report a start
@@ -329,6 +330,7 @@ test('window and queue gift merges preserve the first trace through plugin clone
   const links = trace.steps.filter(s => s.code === 'gift_merge')
   const recap = metrics.recap.page().sessions[0]
   assert.equal(recap.counts.gift, 3)
+  assert.equal(recap.counts.selected, 1)
   assert.equal(recap.counts.merged, 2)
   assert.equal(recap.paid.expired, 1)
   assert.equal(recap.counts.skipped, 1)
@@ -339,6 +341,20 @@ test('window and queue gift merges preserve the first trace through plugin clone
     assert.equal(other.steps.at(-1)?.relatedTraceId, first)
   }
   window.close()
+})
+
+for (const first of [63, 64]) test('only the two retained gift groups count as selected at ' + first, async t => {
+  const metrics = new Metrics()
+  await openRecap(t, metrics)
+  const { queue, window } = waitingWindow(metrics)
+  t.after(() => window.close())
+  for (let i = 1; i <= 65; i++) {
+    window.accept(makeEvent({ tags: ['gift'], text: '送出 测试 ×1' }))
+    if (i === first || i === 65) window.flush()
+  }
+  assert.equal(queue.count, 2)
+  const { counts } = metrics.recap.page().sessions[0]
+  assert.deepEqual([counts.selected, counts.merged], [2, 63])
 })
 
 test('clear finishes every peer transferred between unlaunched windows', async t => {

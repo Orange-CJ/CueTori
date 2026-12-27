@@ -105,7 +105,6 @@ export class InputRegistry {
     for (const part of parts.slice(0, room)) this.traces.merge(queued, part.event, filled)
     this.provisional.delete(incoming)
     this.traces.adopt(rest[0].event, remainder)
-    this.traces.note(remainder, 'selected')
     return { merged: filled, remainder, firstRemaining: rest[0], lastMerged: parts[room - 1].received }
   }
 }

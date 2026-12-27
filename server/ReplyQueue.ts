@@ -189,12 +189,6 @@ export class ReplyQueue {
     return candidates.events.length > 0
   }
 
-  private pick(item: ChatReply, score: Selection['automatic']): ChatReply | null {
-    const next = item.candidates.pick(item.id, score)
-    if (next && next.selected !== item.selected) this.metrics.traces.note(next.selected, 'selected')
-    return next
-  }
-
   // Rank-only changes keep the waiting identity and its trace. A replacement
   // cannot inherit an operator pin or an id already visible to the operator.
   private update(item: ChatReply, next: ChatReply): ChatReply {
@@ -204,7 +198,7 @@ export class ReplyQueue {
     }
     this.take(item)
     const replacement = { ...next, id: randomUUID() }
-    this.insert(replacement)
+    this.insert(replacement, 'candidate')
     return replacement
   }
 
@@ -229,7 +223,7 @@ export class ReplyQueue {
       item.rank = selection.rank(item.selected)
       return
     }
-    const next = this.pick(item, selection.rank)
+    const next = item.candidates.pick(item.id, selection.rank)
     if (next) this.update(item, next)
     else this.take(item)
   }
@@ -264,10 +258,7 @@ export class ReplyQueue {
         continue
       }
       let next = item
-      if (isChat(item) && isChat(ready) && ready.selected !== item.selected) {
-        this.metrics.traces.note(ready.selected, 'selected')
-        next = this.update(item, ready)
-      }
+      if (isChat(item) && isChat(ready) && ready.selected !== item.selected) next = this.update(item, ready)
       this.metrics.traces.note(next.selected, 'dequeued')
       this.take(next)
       return next
@@ -275,7 +266,9 @@ export class ReplyQueue {
     return null
   }
 
-  private insert(item: PendingReply): void {
+  private insert(item: PendingReply, origin: 'candidate' | 'retry'): void {
+    // Window ranking and gift splits are provisional. A retry keeps its original selection.
+    if (origin === 'candidate') this.metrics.traces.note(item.selected, 'selected')
     this.metrics.traces.link(item.selected, item.id)
     this.metrics.traces.note(item.selected, 'queued')
     if (this.paused) this.metrics.traces.note(item.selected, 'paused')
@@ -368,7 +361,7 @@ export class ReplyQueue {
     })
     if (winner) {
       this.transfer(candidates.events, item, selection, winner.selected)
-      return this.pick(item, selection.rank)
+      return candidates.pick(item.id, selection.rank)
     }
 
     const reserves = candidates.events.filter(protectedQuestion)
@@ -379,7 +372,7 @@ export class ReplyQueue {
     return null
   }
 
-  private enqueue(item: PendingReply, selection: Selection): boolean {
+  private enqueue(item: PendingReply, selection: Selection, origin: 'candidate' | 'retry'): boolean {
     let admitted: PendingReply | null
     if (isChat(item)) {
       admitted = this.mergeChat(item, selection)
@@ -389,7 +382,7 @@ export class ReplyQueue {
       admitted = this.mergePaid(item)
       if (!admitted) return true
     }
-    this.insert(admitted)
+    this.insert(admitted, origin)
     if (this.items.length <= replyLimits.pending && this.items.filter(isChat).length <= replyLimits.chats) return true
     const last = this.items[this.items.length - 1]
     this.discard(last, isChat(item) && last !== admitted ? 'pending_replaced' : 'pending_lower_priority')
@@ -401,7 +394,7 @@ export class ReplyQueue {
     for (const item of batch) {
       if (!this.prune(item, selection.now, this.revoked)) continue
       if (!isChat(item)) this.finishPeers(item.peers, item.selected)
-      live.push(isChat(item) ? this.pick(item, selection.rank)! : item)
+      live.push(isChat(item) ? item.candidates.pick(item.id, selection.rank)! : item)
     }
     return live
   }
@@ -417,15 +410,16 @@ export class ReplyQueue {
 
     const direct = mode === 'start' ? live.shift() : undefined
     const ready = direct ? this.automatic(direct, selection) : null
-    if (direct && !ready) this.recordDiscard(direct, 'recent_viewer')
-    if (ready && ready.selected !== direct?.selected) this.metrics.traces.note(ready.selected, 'selected')
+    if (ready) this.metrics.traces.note(ready.selected, 'selected')
+    else if (direct) this.recordDiscard(direct, 'recent_viewer')
     let admitted = false
-    for (const item of live) if (this.enqueue(item, selection)) admitted = true
+    for (const item of live) if (this.enqueue(item, selection, 'candidate')) admitted = true
     return { ready, admitted }
   }
 
   requeue(decision: Decision, selection: Selection): void {
     if (decision.kind !== 'paid') throw new Error('Only unplayed paid replies can retry')
-    if (this.prune(decision, selection.now, this.revoked)) this.enqueue({ ...decision, id: randomUUID() }, selection)
+    if (this.prune(decision, selection.now, this.revoked))
+      this.enqueue({ ...decision, id: randomUUID() }, selection, 'retry')
   }
 }

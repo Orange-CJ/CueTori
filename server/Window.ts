@@ -255,22 +255,17 @@ export class Window {
     this.metrics.sample('arrivalToDecision', now - this.arrived)
     if (!paid.length) {
       const candidates = new ChatCandidates(slots, this.received, this.arrived, now)
-      const item = candidates.pick(this.id, rank)!
-      this.metrics.traces.note(item.selected, 'selected')
-      this.decide(item, [])
+      this.decide(candidates.pick(this.id, rank)!, [])
       return
     }
 
     // Every paid member leaves with its own FIFO and expiry. Only the primary
     // carries the window's chat peers and the device's provisional filler ID.
     const peers = rankedGroups(slots.filter(([event]) => priority(event) < 3), rank)
-    const [first, ...rest] = rankedGroups(paid, rank).map(([selected], i): PaidReply => {
-      this.metrics.traces.note(selected, 'selected')
-      return {
-        kind: 'paid', id: i === 0 ? this.id : randomUUID(), selected, priority: priority(selected), rank: rank(selected),
-        peers: i === 0 ? peers : [], arrived: this.arrived, decidedAt: now, ...this.inputs.timing(selected),
-      }
-    })
+    const [first, ...rest] = rankedGroups(paid, rank).map(([selected], i): PaidReply => ({
+      kind: 'paid', id: i === 0 ? this.id : randomUUID(), selected, priority: priority(selected), rank: rank(selected),
+      peers: i === 0 ? peers : [], arrived: this.arrived, decidedAt: now, ...this.inputs.timing(selected),
+    }))
     this.decide(first, rest)
   }
   isCoolingDown(uid: string | null, now = performance.now()): boolean {

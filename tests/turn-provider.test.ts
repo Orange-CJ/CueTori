@@ -633,6 +633,7 @@ test('auto reply rechecks viewer cooldown after SSE tail at ' + delay + ' ms: ' 
     const b = traces.read(ids.get('B')!)!
     assert.equal(b.outcome, 'replied')
     assert.equal(b.attempts, 1)
+    assert.equal(a.steps.some(s => s.code === 'selected'), false)
     assert.equal(traces.read(pairs[1].id)?.traceId, b.traceId)
     for (const code of ['selected', 'started', 'request', 'committed']) assert.ok(b.steps.some(s => s.code === code))
     return
