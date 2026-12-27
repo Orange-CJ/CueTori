@@ -138,16 +138,16 @@ export class LiveReply {
       request = this.model.prepare(turn, context, output, window)
       const audio = output.start(request.watchdog)
       try {
-        await this.model.stream(request, audio.tail)
+        await this.model.stream(request, audio.finish)
       } finally {
         // A provider can still fail after playback. Settle only after both paths have finished.
-        const deviceOk = await audio.finish(request.complete)
+        const audioOk = await audio.finish()
         const { text } = output
         if (text.clamped) this.deps.metrics.traces.note(decision.id, 'clamped')
         if (playback.stopped) await playback.cutoff()
         const said = playback.confirmedText(audio.pipeline)
         settlement = decideReply(turn, text, {
-          complete: request.complete, audioOk: deviceOk && !audio.failed,
+          finishAccepted: request.finishAccepted, audioOk,
           said, hasSentenceFailure: audio.pipeline.hasSentenceFailure,
           retryIfUndelivered: request.retryIfUndelivered, canRetryPaid: this.host.canRetryPaid(),
         })

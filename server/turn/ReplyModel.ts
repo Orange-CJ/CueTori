@@ -7,13 +7,16 @@ import { viewerKind } from '../types'
 import type { ReplyOutput } from './ReplyOutput'
 import type { ActiveTurn, ReplyContext, ReplyDeps, ReplyHost } from './types'
 
+// Allow a separate finish frame after the local cap, without waiting indefinitely for more prose.
+const cappedFinishGraceMs = 500
+
 // The per-turn result remains available if a provider throws after streaming partial text.
 export interface ReplyRequest {
   turn: ActiveTurn
   context: ReplyContext
   output: ReplyOutput
   watchdog: TurnWatchdog
-  complete: boolean
+  finishAccepted: boolean
   usedFallback: boolean
   retryIfUndelivered: boolean
   usage: TurnMetrics['usage']
@@ -57,7 +60,7 @@ export class ReplyModel {
         this.deps.observe('llm', { type: 'watchdog_abort', id: decision.id, reason, elapsedMs })
       },
     })
-    return { turn, context, output, watchdog, complete: false, usedFallback: false, retryIfUndelivered: false, usage: null }
+    return { turn, context, output, watchdog, finishAccepted: false, usedFallback: false, retryIfUndelivered: false, usage: null }
   }
 
   private traceFor({ turn, output, watchdog }: ReplyRequest, hasTools: boolean) {
@@ -84,12 +87,17 @@ export class ReplyModel {
     }
   }
 
-  async stream(request: ReplyRequest, tail: (reason: string) => void): Promise<void> {
+  async stream(request: ReplyRequest, finishContent: (reason: string) => void): Promise<void> {
     const { turn, context, output, watchdog } = request
     const { decision } = turn
     const { session, settings: snapshot } = context
     const { traces, recap } = this.deps.metrics
     const { modelAbort, text } = output
+    let capTimer: ReturnType<typeof setTimeout> | undefined
+    const onTail = (reason: string) => {
+      clearTimeout(capTimer)
+      finishContent(reason)
+    }
     try {
       const key = this.host.requestKey()
       const { replyProvider } = this.deps
@@ -126,10 +134,11 @@ export class ReplyModel {
           // A ready provider declined this input. Requeueing would immediately pick the same route.
           else yield { type: 'error', status: null, code: 'fallback_unavailable', message: 'no HTTP fallback', retriable: false }
         },
-      }, tail) : worker!.stream(prompt, tail)
+      }, onTail) : worker!.stream(prompt, onTail)
       for await (const event of stream) {
         if (modelAbort.signal.aborted) break
         if (event.type === 'text' || event.type === 'reasoning') {
+          if (text.clamped) continue
           if (watchdog.firstToken === null) {
             traces.note(decision.id, 'first_token')
             this.requestPhase = 'receiving'
@@ -150,13 +159,25 @@ export class ReplyModel {
             } finally {
               watchdog.endAppend()
             }
+            if (text.clamped) {
+              // Close output immediately. Only the transport may continue, for status and usage.
+              finishContent('length')
+              capTimer = setTimeout(() => {
+                if (modelAbort.signal.aborted) return
+                // Only our own deadline can accept a capped answer without a provider stop.
+                request.finishAccepted = true
+                modelAbort.abort()
+              }, cappedFinishGraceMs)
+            }
           }
         } else if (event.type === 'done') {
-          this.llmFailure = event.finishReason === 'stop' ? null : 'error'
+          // Providers without an early content boundary finish here.
+          onTail(event.finishReason)
+          request.finishAccepted = event.finishReason === 'stop'
+          this.llmFailure = request.finishAccepted ? null : 'error'
           request.usage = event.usage ?? null
           this.deps.metrics.faults.delete('llm_http')
-          if (event.finishReason === 'stop') {
-            request.complete = !text.clamped
+          if (request.finishAccepted) {
             this.deps.metrics.faults.delete('llm_cut')
           } else {
             this.deps.metrics.faults.add('llm_cut')
@@ -165,18 +186,20 @@ export class ReplyModel {
             this.deps.observe('llm', { type: 'incomplete', id: decision.id, finishReason: event.finishReason })
           }
         } else {
-          await this.handleError(event, request)
+          clearTimeout(capTimer)
+          this.handleError(event, request)
           break
         }
       }
     } finally {
+      clearTimeout(capTimer)
       this.requestPhase = 'idle'
       turn.promptSealed = true
       watchdog.stop()
     }
   }
 
-  private async handleError(event: Extract<StreamEvent, { type: 'error' }>, request: ReplyRequest): Promise<void> {
+  private handleError(event: Extract<StreamEvent, { type: 'error' }>, request: ReplyRequest): void {
     const { turn, context: { session } } = request
     const { decision } = turn
     const { traces, recap } = this.deps.metrics
@@ -191,8 +214,7 @@ export class ReplyModel {
     // Only a fallback auth error has another route. Never replay a completed stream or spin on a zero delay.
     request.retryIfUndelivered = !turn.tailAbort && (auth ? request.usedFallback : limited && event.retryAfterMs !== 0)
     if (auth) {
-      const cutoff = this.host.authFailed(turn)
-      if (cutoff) await cutoff
+      this.host.authFailed()
     } else if (limited) {
       const delayMs = event.retryAfterMs ?? timing.llmRateLimitBackoffMs
       this.host.backoff(performance.now() + delayMs)

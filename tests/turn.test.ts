@@ -50,6 +50,40 @@ for (const preempt of [false, true]) test('failed initial control releases the p
   if (!preempt) assert.equal((await turn.start(makeEvent({ uid: '2002' }))).ok, true)
 })
 
+for (const split of [false, true]) for (const limited of [false, true]) {
+  test('a trailing marker and a late provider error settle independently, split=' + split + ', 429=' + limited, async t => {
+    const finish = t.mock.method(TurnTextStream.prototype, 'finish')
+    const submitted = deferred()
+    const drained = deferred()
+    const stop = 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+    const tail = (limited ? 'data: {"status":429,"error":{"code":429}}\n\n' : '') + 'data: [DONE]\n\n'
+    const turn = await setupTurn(t, async (req, res) => {
+      req.resume()
+      writeDelta(res, longSentence + '[emotion')
+      await submitted.promise
+      if (!split) return res.end(stop + tail)
+      res.write(stop)
+      await drained.promise
+      res.end(tail)
+    }, { blockedWords: ['emotion'] })
+    turn.notices.once('submit', submitted.resolve)
+    turn.notices.once('end', drained.resolve)
+    turn.notices.once('BARGE_IN', drained.resolve)
+    const done = await turn.start(makeEvent({ tags: ['sc'] }))
+    await turn.coordinator.waitForActiveTurn()
+    assert.deepEqual(finish.mock.calls.map(call => call.arguments), [[true]])
+    assert.equal(done.ok, !limited)
+    assert.deepEqual(turn.context.getMemorySnapshot().pairs.map(p => [p.said, p.ending]),
+      [[longSentence, limited ? 'truncated' : 'done']])
+    assert.equal(turn.events.flatMap(e => e.type === 'control' ? e.text_chunk ?? '' : []).join(''), longSentence)
+    assert.equal(turn.sentences.map(s => s.text).join(''), longSentence)
+    assert.deepEqual(turn.deviceCalls, ['submit', 'end', 'speak_done'])
+    assert.deepEqual(turn.coordinator.operatorStatus.recentPaid.map(p => p.outcome), [limited ? 'failed' : 'replied'])
+    assert.equal(turn.coordinator.llmState === 'cooldown', limited)
+    assert.equal(turn.coordinator.pendingCount, 0)
+  })
+}
+
 for (const split of [false, true]) for (const future of [false, true]) {
   test('drain failure settles the SC once, split=' + split + ', future=' + future, async t => {
     const second = deferred()
@@ -117,10 +151,6 @@ test('a failed final caption cancels synthesis before late PCM can reach the dev
     finishStream(res)
   }, {
     blockedWords: ['不会匹配'],
-    observe(source, event) {
-      if (source === 'hub' && event.type === 'control' && event.text_chunk && ++captions === 2)
-        throw new Error('synthetic final caption failure')
-    },
     async *synthesize(_, abort) {
       signal = abort
       started.resolve()
@@ -128,10 +158,18 @@ test('a failed final caption cancels synthesis before late PCM can reach the dev
       yield { samples, sampleRate: audioFormat.sampleRate }
     },
   })
-  const done = await turn.start().finally(release.resolve)
-  assert.equal(done.ok, false)
-  assert.equal(signal.aborted, true)
+  turn.notices.on('control', event => {
+    if (event.text_chunk && ++captions === 2) throw Error('synthetic final caption failure')
+  })
+  const completion = turn.start()
+  await Promise.race([started.promise, completion])
+  if (!signal.aborted) await once(signal, 'abort', { signal: AbortSignal.timeout(2000) })
   await new Promise<void>(resolve => setImmediate(resolve))
+  const beforeRelease = { busy: turn.coordinator.operatorStatus.busy, calls: turn.deviceCalls.slice() }
+  release.resolve()
+  assert.equal((await completion).ok, false)
+  assert.equal(signal.aborted, true)
+  assert.deepEqual(beforeRelease, { busy: true, calls: [] })
   assert.deepEqual(turn.deviceCalls, ['speak_done'])
 })
 

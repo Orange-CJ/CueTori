@@ -114,7 +114,7 @@ export class TurnCoordinator {
         return key
       },
       refreshPeers: decision => this.queue.refreshPeers(decision),
-      authFailed: turn => {
+      authFailed: () => {
         this.httpAuthBlocked = true
         if (this.llmAuthBlocked) {
           this.queue.clear('llm_auth')
@@ -123,9 +123,6 @@ export class TurnCoordinator {
             this.pendingTimer = null
           }
         }
-        if (this.lastFillerId !== turn.decision.id) return null
-        this.lastFillerId = null
-        return turn.playback.cutoff()
       },
       backoff: until => { this.mutedUntil = until },
       canRetryPaid: () => !this.shuttingDown && !this.llmAuthBlocked,

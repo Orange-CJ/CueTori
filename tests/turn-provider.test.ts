@@ -749,6 +749,31 @@ for (const tail of ['done', '401', '429', 'idle']) test('priority waits for the 
   }
 })
 
+for (const late of [false, true]) test('auth failure never cuts off speech that took over a filler, late=' + late, async t => {
+  let response!: ServerResponse
+  const calls: string[] = []
+  const turn = await setupTurn(t, (req, res) => {
+    req.resume()
+    response = res
+    res.write('data: {"choices":[{"delta":{"content":"已播完。"},"finish_reason":"stop"}]}\n\n')
+    if (!late) failAuth()
+  }, {
+    device: {
+      ready: true, pid: 1, filler() { calls.push('filler'); return true },
+      async submit() { calls.push('submit') },
+      async end() { calls.push('end'); if (late) setImmediate(failAuth) },
+      async cutoff() { calls.push('cutoff') },
+    },
+  })
+  function failAuth() { response.end('data: {"status":401,"error":{"code":401}}\n\ndata: [DONE]\n\n') }
+  const result = await turn.start(makeEvent({ tags: ['sc'] }))
+  assert.equal(result.ok, false)
+  assert.equal(turn.coordinator.llmState, 'auth_failed')
+  assert.deepEqual(calls, ['filler', 'submit', 'end'])
+  assert.equal(turn.context.getMemorySnapshot().pairs[0].said, '已播完。')
+  assert.equal(turn.coordinator.operatorStatus.recentPaid[0].outcome, 'failed')
+})
+
 test('an interrupt during the SSE tail cancels settlement even after device end', async t => {
   const turn = await setupTurn(t, (req, res) => {
     req.resume()

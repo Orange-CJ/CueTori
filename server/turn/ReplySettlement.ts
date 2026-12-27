@@ -3,7 +3,7 @@ import type { TurnTextStream } from '../TurnTextStream'
 import type { ActiveTurn } from './types'
 
 interface ReplyResult {
-  complete: boolean
+  finishAccepted: boolean
   audioOk: boolean
   said: string
   hasSentenceFailure: boolean
@@ -25,13 +25,11 @@ export function decideReply(turn: ActiveTurn, text: TurnTextStream, result: Repl
   const { said } = result
   const aborted = turn.abort.signal.aborted
   const hasCaption = !!caption.trim()
-  let ending: MemoryChatPair['ending'] = result.complete && !clamped ? 'done' : 'truncated'
-  if (aborted) ending = midTurnBlocked ? 'truncated' : 'interrupted'
-  else if (blocked && !midTurnBlocked && caption) ending = 'done'
-  // A locally capped answer can count as played while remaining truncated in history.
-  const ok = (ending === 'done' || clamped) && !playback.stopped && !midTurnBlocked && result.audioOk
-  if (!ok && ending === 'done') ending = 'truncated'
-  const cancelled = ending === 'interrupted'
+  // A local cap shortens the recorded answer. It cannot overrule a provider error.
+  const answered = result.finishAccepted || (blocked && hasCaption)
+  const ok = answered && !aborted && !playback.stopped && !midTurnBlocked && result.audioOk
+  const cancelled = aborted && !midTurnBlocked
+  const ending: MemoryChatPair['ending'] = cancelled ? 'interrupted' : ok && !clamped ? 'done' : 'truncated'
   const paidOutcome: PaidOutcome = blocked ? 'filtered' : ok ? 'replied' : cancelled ? 'interrupted' : 'failed'
   const captionOnly = !ok && !aborted && playback.firstAccepted === null && !blocked && hasCaption
   const retryRequested = turn.retryUnplayedPaid || (result.retryIfUndelivered && !aborted && !hasCaption)

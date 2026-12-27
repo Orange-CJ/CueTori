@@ -624,6 +624,12 @@ export class LLMStreamWorker implements StreamEngine {
                   yield event
                   if (event.type === 'error') return
                 }
+                // The last delta (including a direct tool answer) has now been consumed.
+                // A later frame in this same chunk can already contain an error.
+                if (!this.signal.aborted && finishReason !== undefined && !tailTimer && policy.kind === 'turn') {
+                  if (!(round && finishReason === 'tool_calls')) policy.onTailWait?.(finishReason)
+                  tailTimer = setTimeout(destroyResponse, timing.llmAbortMs)
+                }
                 data = []
                 dataLength = 0
                 if (doneMarker || this.signal.aborted) break
@@ -637,13 +643,6 @@ export class LLMStreamWorker implements StreamEngine {
           }
           if (doneMarker || this.signal.aborted) break
           if (buffer.length > 1048576) throw new Error('SSE line exceeds limit')
-          // The final delta may have blocked on TTS. Start the tail budget only after
-          // delivering it. Summaries must wait for EOF/[DONE] or their own abort.
-          if (finishReason !== undefined && !tailTimer && policy.kind === 'turn') {
-            const intermediate = round && finishReason === 'tool_calls'
-            if (!intermediate) policy.onTailWait?.(finishReason)
-            tailTimer = setTimeout(destroyResponse, timing.llmAbortMs)
-          }
         }
         buffer += decoder.decode()
         // EOF is not an event boundary for native streams. A partial terminal

@@ -481,6 +481,38 @@ for (const blockedReply of ['', '也包含违禁词']) {
   })
 }
 
+for (const tail of [401, 429, 'usage', 'content_filter'] as const) for (const split of [false, true]) {
+  for (const filter of [false, true]) test(`local cap retains ${tail} with split=${split}, filter=${filter}`, async t => {
+    const ended = deferred()
+    const turn = await setupTurn(t, async (req, res) => {
+      req.resume()
+      writeDelta(res, '甲'.repeat(initial.maxReplyChars + 1))
+      const reason = tail === 'content_filter' ? tail : 'stop'
+      const stop = 'data: ' + JSON.stringify({ choices: [{ finish_reason: reason }] }) + '\n\n'
+      const last = typeof tail === 'string' ? { choices: [], usage: { completion_tokens: 5 } } : { status: tail, error: { code: tail } }
+      if (split) {
+        res.write(stop)
+        await ended.promise
+      }
+      res.end((split ? '' : stop) + 'data: ' + JSON.stringify(last) + '\n\ndata: [DONE]\n\n')
+    }, { blockedWords: filter ? ['不会匹配的词'] : [] })
+    turn.notices.once('end', ended.resolve)
+    const done = await turn.start(makeEvent({ uid: 'cap', tags: ['sc'] }))
+    const ok = tail === 'usage'
+    const { llm, failures, recentPaid } = turn.coordinator.operatorStatus
+    assert.equal(llm, tail === 401 ? 'auth_failed' : tail === 429 ? 'cooldown' : ok ? 'idle' : 'error')
+    assert.equal(done.ok, ok)
+    assert.equal(failures, ok ? 0 : 1)
+    assert.equal(turn.window.isCoolingDown('cap'), ok)
+    assert.deepEqual(recentPaid.map(row => row.outcome), [ok ? 'replied' : 'failed'])
+    if (tail === 'usage') assert.deepEqual(turn.events.find(e => e.type === 'metrics')?.usage, { completion_tokens: 5 })
+    const pair = turn.context.getMemorySnapshot().pairs[0]
+    assert.equal(pair.ending, 'truncated')
+    assert.equal(pair.delivery, 'spoken')
+    assert.equal(turn.deviceCalls.filter(call => call === 'speak_done').length, 1)
+  })
+}
+
 test('M25 safety tail clamped after stop remains truncated in memory', async t => {
   const turn = await setupTurn(t, (request, response) => {
     request.resume()

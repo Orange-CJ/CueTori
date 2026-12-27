@@ -41,7 +41,9 @@ export class ReplyOutput {
     this.text = new TurnTextStream(emotion, {
       sentences: this.sentences,
       signal: turn.abort.signal,
-      modelAbort,
+      modelSignal: modelAbort.signal,
+      // A safety cutoff during the final flush must not discard the provider's tail.
+      stopContent: () => { if (!turn.tailAbort) modelAbort.abort() },
       safety: this.safety,
       blockedReply: this.deps.config.blockedReply,
       emitText: visible => this.host.emit({ type: 'control', ...this.control(), text_chunk: visible }),
@@ -49,7 +51,6 @@ export class ReplyOutput {
         this.deps.metrics.traces.note(decision.id, 'blocked')
         this.deps.metrics.count('safety.blocked')
         this.deps.observe('safety', { type: 'blocked', id: decision.id })
-        if (!turn.tailAbort) modelAbort.abort()
       },
       onCutoff: () => {
         turn.abort.abort()
@@ -118,12 +119,12 @@ export class ReplyOutput {
       traces,
     )
 
-    let failed = false
+    let failure: { cause: unknown } | undefined
     const failAudio = (error: unknown) => {
-      if (failed) return
+      if (failure) return
+      failure = { cause: error }
       traces.note(decision.id, 'audio_error')
       recap.alert('audioError', session)
-      failed = true
       console.error('audio.pipeline', String(error))
       if (playback.firstPcm !== null || this.host.hasFiller(decision.id)) void turn.playback.cutoff()
       sentences.cancel()
@@ -137,38 +138,33 @@ export class ReplyOutput {
 
     let finishing: Promise<boolean> | undefined
     const drain = async (complete: boolean) => {
-      try {
-        this.endThinking()
-        if (!turn.abort.signal.aborted) {
-          await text.finish(complete)
-          // No caption after the final safety check means no fallback was queued for synthesis.
-          turn.filteredWithoutReply = text.blocked && !text.caption
-        }
-        if (playback.stopped || failed) sentences.cancel()
-        else await sentences.end()
-      } catch (error) {
-        // A prior device failure already triggered cutoff, but a separate drain error is still actionable.
-        if (failed && error !== pipeline.failure.reason) console.error('audio.drain', String(error))
-        pipeline.fail(error)
-        throw error
+      this.endThinking()
+      if (!turn.abort.signal.aborted) {
+        await text.finish(complete)
+        // No caption after the final safety check means no fallback was queued for synthesis.
+        turn.filteredWithoutReply = text.blocked && !text.caption
       }
+      if (playback.stopped || failure) sentences.cancel()
+      else await sentences.end()
       await audio
+      // Only a filler with no subsequent speech still needs an explicit stop.
+      if (playback.firstPcm === null && this.host.hasFiller(decision.id)) await playback.cutoff()
       const finished = await playback.finish(pipeline)
       if (!playback.ended && !playback.stopped && playback.firstPcm !== null &&
-          !pipeline.playbackSignal.aborted && !failed) recap.alert('audioError', session)
-      return finished
+          !pipeline.playbackSignal.aborted && !failure) recap.alert('audioError', session)
+      return finished && !failure
     }
 
-    // A single SSE chunk can contain both finish_reason and [DONE], skipping tail().
-    const finish = (complete: boolean) => finishing ??= drain(complete).catch(error => {
+    // Only the first content boundary starts the drain. A provider error or
+    // cancellation without a boundary reaches the same operation without a reason.
+    const finish = (reason?: string) => finishing ??= drain(reason === 'stop').catch(async error => {
+      if (failure && error !== failure.cause) console.error('audio.drain', String(error))
       failAudio(error)
+      // Cancellation requests cleanup. Do not release this turn while synthesis or submit still owns it.
+      pipeline.fail(error)
+      await audio
       return false
     })
-    return {
-      pipeline,
-      get failed() { return failed },
-      tail: (reason: string) => { void finish(reason === 'stop') },
-      finish,
-    }
+    return { pipeline, finish }
   }
 }

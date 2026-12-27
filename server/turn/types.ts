@@ -64,7 +64,7 @@ export interface ActiveTurn {
 export interface ReplyHost extends PlaybackHost {
   requestKey(): string | undefined
   refreshPeers(decision: Decision): readonly WorldEvent[]
-  authFailed(turn: ActiveTurn): Promise<void> | null
+  authFailed(): void
   backoff(until: number): void
   canRetryPaid(): boolean
   hasFiller(id: string): boolean
