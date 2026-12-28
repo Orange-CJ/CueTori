@@ -39,7 +39,9 @@
 2. **也可以用[官方样声](https://tyc.rei-yumesaki.net/material/voice/sample-voice/)。** 选择 02 平静的「名乗り＆セリフ」完整版，约 7.55 秒。逐字填写实际录音里的日文，不翻译，不把说话指令填进原文。无法确认原文时建议用有台本的 002。
 3. 按[从 WAV 制作音色](#从-wav-制作音色)完成本机提取。建议先用「普通话引导」试读，检查口音、漏字和换气。单独的 `Make-Voice.cmd` 只制作文件，不会替你修改说话方式。
 
-**自动播报。** 仅将互动、读弹幕等作为节目播出时，适用[官方第②类](https://tyc.rei-yumesaki.net/material/corpus/#terms2)与[角色许可](https://tyc.rei-yumesaki.net/about/terms/)。不得用该声音批评、攻击他人，或号召支持或反对特定政治立场、宗教或思想。开播前请检查弹幕和 AI 回复的过滤规则，无法把关时请关闭自动播报。
+**自动播报。** 仅将互动、读弹幕等作为节目播出时，适用[官方第②类](https://tyc.rei-yumesaki.net/material/corpus/#terms2)与[角色许可](https://tyc.rei-yumesaki.net/about/terms/)。请勿用该声音批评、攻击现实人物、团体或商品，或号召支持或反对特定政治立场、宗教或思想。
+
+作者在[第③类条款](https://tyc.rei-yumesaki.net/material/corpus/#terms3)中特别提到，AI 有时会失言，直播时也可能误读捣乱弹幕。作者理解这类意外，仍禁止故意将声音用于上述目的。遇到误播请及时打断，反复出现时先暂停接话、检查人设和输入来源。不要把这段说明当作无人值守的许可。
 
 **直播署名。** 请在直播间说明等可见位置标明实际来源。用 Corpus 002 时可参考以下写法。
 

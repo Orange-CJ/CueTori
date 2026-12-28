@@ -37,7 +37,8 @@ function VoiceSource({ busy, open }: { busy: boolean; open: (action: keyof typeo
       ? '解压 Vol.1，在 01 WAV 里选 VOICEACTRESS100_002.wav。打开 04 台本 → ★台本テキスト → 01，复制同编号冒号后的日文原文。'
       : '选 02 平静的「名乗り＆セリフ」完整版，逐字填写日文原文。无法确认原文时请用带台本的语料库。'}</p>
     <button className="file-link" disabled={busy} onClick={() => open(source)}>查看官网条款和下载页<ExternalLink /></button>
-    <p>中文直播建议先听「普通话引导」。自动读弹幕或回复时，请过滤针对他人的批评、攻击，以及号召支持或反对特定政治立场、宗教或思想的内容。</p>
+    <p>中文直播建议先听「普通话引导」。请勿用该声音批评、攻击现实人物、团体或商品，或号召支持或反对特定政治立场、宗教或思想。</p>
+    <p>作者考虑到了 AI 偶发失言和误读恶意弹幕，仍禁止故意用于上述目的。「队列」可选基础词表，无法保证拦下所有内容，建议有人值守。</p>
     <p>仅播出节目时，请在直播间简介等处署名。允许他人复用声音前请另查语料库第③类条款。</p>
     <label>本项音源的署名示例（点选后复制）
       <textarea rows={4} readOnly value={credit} onClick={e => e.currentTarget.select()} />
