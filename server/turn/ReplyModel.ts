@@ -89,6 +89,8 @@ export class ReplyModel {
     let localTimer: ReturnType<typeof setTimeout> | undefined
     const waitForFinish = () => {
       if (modelAbort.signal.aborted || request.providerFinish !== undefined || localTimer) return
+      // Only the local grace period applies once we stop consuming generated text.
+      watchdog.stop()
       localTimer = setTimeout(() => {
         if (modelAbort.signal.aborted) return
         // A cap can complete locally. A safety block never authorizes the provider's answer.

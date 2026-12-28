@@ -48,7 +48,7 @@ export class ReplyOutput {
       emitText: visible => this.host.emit({ type: 'control', ...this.control(), text_chunk: visible }),
       onBlocked: () => {
         notifyTrace(this.deps.metrics.traces, decision.id, 'blocked')
-        this.deps.metrics.count('safety.blocked')
+        notify('safety.blocked', () => this.deps.metrics.count('safety.blocked'))
         this.deps.observe('safety', { type: 'blocked', id: decision.id })
       },
       onCutoff: () => {

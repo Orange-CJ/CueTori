@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { type ServerResponse } from 'node:http'
-import { initial, type Payload, type Sentence, type ServerPayloads } from '../contracts/index'
+import { initial, timing, type Payload, type Sentence, type ServerPayloads } from '../contracts/index'
 import { Metrics } from '../server/Metrics'
 import { CosyEngine } from '../server/CosyEngine'
 import { WorkerProcess } from '../server/WorkerProcess'
@@ -419,6 +419,65 @@ for (const status of [401, 429]) test('safety keeps the next SSE finish and erro
   assert.ok(!turn.events.some(e => e.type === 'control' && e.text_chunk))
 })
 
+test('a failed safety counter cannot prevent cutoff or hide the final SSE error', async t => {
+  let response!: ServerResponse
+  const turn = await setupTurn(t, (req, res) => {
+    req.resume()
+    response = res
+    writeDelta(res, secondSentence.repeat(4))
+  }, { blockedWords: ['违禁词'] })
+  const errors = t.mock.method(console, 'error', () => {})
+  const count = turn.metrics.count.bind(turn.metrics)
+  turn.metrics.count = (name, amount) => {
+    if (name === 'safety.blocked') throw new Error('counter failed')
+    count(name, amount)
+  }
+  turn.metrics.traces.requestObserver = () => event => {
+    if (event.type === 'content_finished') throw new Error('observer failed')
+  }
+  const submitted = once(turn.notices, 'submit', { signal: AbortSignal.timeout(2500) })
+  const done = turn.start(makeEvent({ tags: ['sc'] }))
+  await submitted
+  response.end('data: {"choices":[{"delta":{"content":"违禁词"},"finish_reason":"stop"}]}\n\n' +
+    'data: {"error":{"code":401}}\n\ndata: [DONE]\n\n')
+  await done
+  assert.equal(turn.deviceCalls.filter(call => call === 'cutoff').length, 1)
+  assert.deepEqual(turn.events.filter(e => e.type === 'BARGE_IN').map(e => e.reason), ['safety'])
+  assert.equal(turn.coordinator.llmState, 'auth_failed')
+  assert.deepEqual(turn.coordinator.operatorStatus.recentPaid.map(p => p.outcome), ['filtered'])
+  assert.equal(turn.context.getMemorySnapshot().pairs.length, 0)
+  for (const message of ['counter failed', 'observer failed'])
+    assert.ok(errors.mock.calls.some(call => call.arguments.join(' ').includes(message)))
+})
+
+test('speech safety takes over from the idle clock while waiting for the provider tail', async t => {
+  let now = 1000
+  t.mock.method(performance, 'now', () => now)
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] })
+  let response!: ServerResponse
+  const turn = await setupTurn(t, (req, res) => {
+    req.resume()
+    response = res
+    writeDelta(res, '本轮是3号选手。'.repeat(4))
+  }, {
+    blockedWords: ['三号选手'],
+    async *synthesize(sentence, _signal, _failure, _fatal, allowSpeech) {
+      now += timing.llmAbortMs - 200
+      allowSpeech?.(sentence.text.replaceAll('3', '三'))
+    },
+  })
+  const cutoff = once(turn.notices, 'BARGE_IN', { signal: AbortSignal.timeout(2500) })
+  const done = turn.start(makeEvent({ tags: ['sc'] }))
+  await cutoff
+  now += 300
+  t.mock.timers.tick(300)
+  response.end('data: {"choices":[{"finish_reason":"stop"}]}\n\ndata: {"error":{"code":429}}\n\ndata: [DONE]\n\n')
+  await done
+  assert.equal(turn.coordinator.llmState, 'cooldown')
+  assert.equal(turn.metrics.faults.has('llm_cut'), false)
+  assert.deepEqual(turn.coordinator.operatorStatus.recentPaid.map(p => p.outcome), ['filtered'])
+})
+
 for (const tail of [401, 429, 'usage', 'interrupt', 'shutdown'] as const) {
   test('speech safety cuts audio but keeps the bounded SSE tail for ' + tail, async t => {
     let response!: ServerResponse
@@ -527,6 +586,47 @@ for (const tail of [401, 429, 'usage', 'content_filter'] as const) for (const sp
     assert.equal(pair.ending, 'truncated')
     assert.equal(pair.delivery, 'spoken')
     assert.equal(turn.deviceCalls.filter(call => call === 'speak_done').length, 1)
+  })
+}
+
+for (const [stopAt, errorAt] of [[50, 50], [0, 700], [700, 700]] as const) {
+  test('local cap near the turn deadline, stop/error at ' + stopAt + '/' + errorAt + ' ms', async t => {
+    let now = 1000
+    t.mock.method(performance, 'now', () => now)
+    t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] })
+    const tick = (ms: number) => { now += ms; t.mock.timers.tick(ms) }
+    const finished = deferred()
+    let response!: ServerResponse
+    const turn = await setupTurn(t, (req, res) => {
+      req.resume()
+      response = res
+      now += timing.llmTurnDeadlineMs - 200
+      writeDelta(res, '甲'.repeat(initial.maxReplyChars + 1))
+    }, { observe(source, event) { if (source === 'llm' && event.type === 'content_finished') finished.resolve() } })
+    const ended = once(turn.notices, 'end', { signal: AbortSignal.timeout(2500) })
+    const done = turn.start(makeEvent({ tags: ['sc'] }))
+    await ended
+    const local = stopAt > 500
+    if (local) {
+      const closed = once(response, 'close', { signal: AbortSignal.timeout(2500) })
+      tick(499)
+      await new Promise<void>(resolve => setImmediate(resolve))
+      assert.equal(turn.coordinator.operatorStatus.busy, true)
+      tick(1)
+      await closed
+      tick(stopAt - 500)
+    } else {
+      tick(stopAt)
+      response.write('data: {"choices":[{"finish_reason":"stop"}]}\n\n')
+      await Promise.race([finished.promise, done])
+      tick(errorAt - stopAt)
+      response.end('data: {"error":{"code":429}}\n\ndata: [DONE]\n\n')
+    }
+    assert.equal((await done).ok, local)
+    assert.equal(turn.coordinator.llmState, local ? 'idle' : 'cooldown')
+    assert.equal(turn.coordinator.operatorStatus.recentPaid[0].outcome, local ? 'replied' : 'failed')
+    assert.equal(turn.context.getMemorySnapshot().pairs[0].ending, 'truncated')
+    assert.equal(turn.metrics.faults.has('llm_cut'), false)
   })
 }
 
