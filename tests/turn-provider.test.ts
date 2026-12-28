@@ -15,6 +15,40 @@ import { makeEvent } from './fixtures'
 import { writeDelta, finishStream } from './fixtures/sse'
 import { firstSentence, secondSentence, setupTurn } from './fixtures/turn'
 
+test('a provider notification cannot replay a rate-limited interruption on a usable route', async t => {
+  let now = 100_000, ready = false
+  const turn = await setupTurn(t, (req, res) => { req.resume(); writeDelta(res, firstSentence); finishStream(res) }, {
+    replyProvider: {
+      firstClauseChars: 7, get ready() { return ready }, recover: () => Infinity, invalidate() {},
+      async *stream(prompt, _selected, _signal, _trace, fallback, tail) { yield* fallback.stream(prompt, tail) },
+    },
+  })
+  t.mock.method(performance, 'now', () => now)
+  const { coordinator, window } = turn
+  const send = (uid: string, tag: 'chat' | 'sc') => {
+    window.accept(makeEvent({ uid, text: uid, tags: [tag] }))
+    window.flush()
+  }
+  send('first', 'chat')
+  send('paid', 'sc')
+  await coordinator.waitForActiveTurn()
+  await coordinator.waitForActiveTurn()
+  assert.equal(turn.deviceCalls.filter(call => call === 'cutoff').length, 1)
+  now += 6000
+  send('current', 'chat')
+  now += 1850
+  send('waiting', 'sc')
+  assert.equal(turn.metrics.counters.get('priority.interrupt_rate_limited'), 1)
+  now += 180
+  coordinator.providerChanged()
+  ready = true
+  coordinator.providerChanged()
+  await coordinator.waitForActiveTurn()
+  await coordinator.waitForActiveTurn()
+  assert.equal(turn.deviceCalls.filter(call => call === 'cutoff').length, 1)
+  assert.deepEqual(turn.context.getMemorySnapshot().pairs.map(p => p.kind), ['sc', 'chat', 'sc'])
+})
+
 test('Astra routes chat, current game UI and changes separately', () => {
   assert.deepEqual(['午饭吃什么', '刚才说的暗号呢', '右上角有多少金币', 'ＮＰＣ 在哪', '画面有什么变化'].map(text => gameRoute(text)),
     [0, 0, 1, 1, 2])
@@ -715,7 +749,7 @@ test('soft ranking uses original topic order after an SSE tail: ' + tail + ', wa
   assert.deepEqual(context.getMemorySnapshot().pairs.map(p => p.eventId), ['first', ...answers])
 })
 
-for (const tail of ['done', '401', '429', 'idle']) test('priority waits for the SSE tail after playback ends: ' + tail, async t => {
+for (const tail of ['done', '401', '429', 'idle', 'idle resume']) test('priority waits for the SSE tail after playback ends: ' + tail, async t => {
   let response!: ServerResponse
   let requests = 0
   const turn = await setupTurn(t, (req, res) => {
@@ -730,7 +764,7 @@ for (const tail of ['done', '401', '429', 'idle']) test('priority waits for the 
   })
   const ended = once(turn.notices, 'end', { signal: AbortSignal.timeout(1500) })
   const settled = once(turn.notices, 'speak_done', { signal: AbortSignal.timeout(3000) })
-  const proactive = tail === 'idle'
+  const proactive = tail === 'idle' || tail === 'idle resume'
   if (proactive) {
     t.mock.timers.enable({ apis: ['setTimeout'] })
     turn.coordinator.currentSettings.idleTalkEnabled = true
@@ -743,8 +777,14 @@ for (const tail of ['done', '401', '429', 'idle']) test('priority waits for the 
   }
   await ended
   await new Promise<void>(resolve => setImmediate(resolve))
+  if (tail === 'idle resume') await turn.coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
   turn.window.accept(makeEvent({ id: 'next', tags: proactive ? ['chat'] : ['sc'], uid: '2002' }))
   turn.window.flush()
+  if (tail === 'idle resume') {
+    await turn.coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'resume', requestId: 'r' })
+    assert.equal(turn.coordinator.pendingCount, 1)
+    assert.equal(requests, 1)
+  }
   const success = tail === 'done' || proactive
   const error = success ? '' : 'data: ' + JSON.stringify({ status: Number(tail), error: { code: tail } }) + '\n\n'
   response.end(error + 'data: [DONE]\n\n')

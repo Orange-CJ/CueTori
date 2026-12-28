@@ -49,7 +49,7 @@ export class TurnCoordinator {
   private lastFillerId: string | null = null
   private pausedBeforeModelChange?: boolean
   private pendingCutoff: Promise<boolean> | null = null
-  private pendingTimer: ReturnType<typeof setTimeout> | null = null
+  private pendingWake?: { timer: ReturnType<typeof setTimeout>; backoff: boolean }
   private idleTimer: ReturnType<typeof setTimeout> | null = null
   private closed = false
   private lastActivityAt = performance.now()
@@ -122,10 +122,7 @@ export class TurnCoordinator {
         this.httpAuthBlocked = true
         if (this.llmAuthBlocked) {
           this.queue.clear('llm_auth')
-          if (this.pendingTimer !== null) {
-            clearTimeout(this.pendingTimer)
-            this.pendingTimer = null
-          }
+          this.clearPendingTimer()
         }
       },
       backoff: until => { this.mutedUntil = until },
@@ -148,24 +145,31 @@ export class TurnCoordinator {
     })
   }
 
-  // Only the SSE tail remains after device acknowledgement or filtering without a fallback.
-  // Keep automatic preemption separate from explicit cancellation and SC revocation.
-  private get preemptibleTurn(): ActiveTurn | null {
+  // A viewer can stop idle talk at admission. Regular replies need a committed queue head.
+  private considerPreemption(now: number, head?: PendingReply): void {
     const turn = this.active
-    return turn && !turn.abort.signal.aborted && !turn.playback.ended && !turn.filteredWithoutReply ? turn : null
-  }
-
-  private preemptIdle(now: number): void {
-    const turn = this.preemptibleTurn
-    if (turn?.decision.kind !== 'idle' || this.shuttingDown || this.llmAuthBlocked || this.queue.paused || now < this.resumeAt) return
-    this.deps.metrics.count('idle.preempted')
+    if (!turn || turn.abort.signal.aborted || !turn.playback.canCutoff || turn.filteredWithoutReply) return
+    if (turn.decision.kind === 'idle') {
+      this.interrupt('priority')
+      notify('idle.preempted', () => this.deps.metrics.count('idle.preempted'))
+      return
+    }
+    if (!head || head.priority <= turn.decision.priority || now - turn.started >= 4000 ||
+        (turn.decision.priority >= 3 && turn.playback.firstAccepted !== null)) return
+    if (!this.allowPriorityInterrupt(head.selected.uid, now)) {
+      this.deps.metrics.count('priority.interrupt_rate_limited')
+      return
+    }
+    turn.retryUnplayedPaid = true
     this.interrupt('priority')
+    notify('turn.preempt', () => this.deps.metrics.traces.preempt(turn.decision.selected, head.selected))
   }
 
   noteViewerActivity = (): boolean => {
     this.lastActivityAt = performance.now()
     this.clearIdleTimer()
-    this.preemptIdle(this.lastActivityAt)
+    if (this.active?.decision.kind === 'idle' && this.admission('pending', this.lastActivityAt) === 'occupied')
+      this.considerPreemption(this.lastActivityAt)
     return !this.pendingCutoff && this.admission('window', this.lastActivityAt) === 'start'
   }
 
@@ -201,7 +205,8 @@ export class TurnCoordinator {
   providerChanged(): void {
     const now = performance.now()
     if (this.deps.replyProvider && this.admission('pending', now) === 'start') this.window?.changed?.()
-    this.scheduleNextPending(undefined, now)
+    // A provider status change is a resume only for a queue waiting on the route.
+    this.scheduleNextPending(this.pendingWake?.backoff ? 'resume' : undefined, now)
   }
 
   get llmState(): OperatorDiagnostics['llm'] {
@@ -371,13 +376,15 @@ export class TurnCoordinator {
   private admission(trigger: 'window' | 'pending' | 'manual' | 'idle' | 'filler', now: number, fillerId?: string) {
     if (this.shuttingDown) return 'shutdown'
     if (this.llmAuthBlocked) return 'llm_auth'
-    if (this.local.busy || (this.active && (trigger !== 'filler' || this.active.decision.id !== fillerId))) return 'busy'
+    // Pending work still needs the pause and route checks before it can challenge a live turn.
+    if (this.local.busy || (this.active && trigger !== 'pending' &&
+        (trigger !== 'filler' || this.active.decision.id !== fillerId))) return 'busy'
     if (this.pausedBeforeModelChange !== undefined || (this.queue.paused && trigger !== 'manual')) return 'paused'
     if (trigger !== 'pending' && trigger !== 'manual' && this.pending) return 'pending'
     if (trigger === 'idle' && (!this.hub || !this.window || this.window.hasCandidates)) return 'viewer'
     if (trigger !== 'pending' && trigger !== 'window' && !this.hasReplySource) return 'no_key'
     if (now < this.resumeAt) return 'backoff'
-    return 'start'
+    return trigger === 'pending' && this.active ? 'occupied' : 'start'
   }
 
   private controlQueue(action: QueueAction): string | null {
@@ -385,14 +392,15 @@ export class TurnCoordinator {
       return '换模期间已暂停播报，请先在 VTS 页恢复原档案或完成换模。'
     if (!('id' in action)) {
       const paused = action.op === 'pause'
-      if (paused !== this.queue.paused) this.window?.changed?.()
+      if (paused === this.queue.paused) return null
+      this.window?.changed?.()
       this.queue.setPaused(paused)
       if (this.queue.paused) {
         this.clearIdleTimer()
         if (!this.active && !this.local.busy) this.interrupt('operator')
       }
       this.lastActivityAt = performance.now()
-      this.scheduleNextPending()
+      this.scheduleNextPending(paused ? undefined : 'resume', this.lastActivityAt)
       return null
     }
     const now = performance.now()
@@ -506,30 +514,13 @@ export class TurnCoordinator {
       const { ready, admitted, removed } = plan.commit()
       if (mode === 'shutdown') return removed
       if (plan.direct && !ready) this.stopFiller(batch.id, 'priority')
-      if (!ready && admitted) this.preemptForPending(now)
-      this.finishScheduling(ready, selection, gate === 'backoff')
+      this.finishScheduling(ready, selection, gate, admitted ? this.pending : null)
       return removed
     } }
   }
 
-  private preemptForPending(now: number): void {
-    const head = this.pending
-    const turn = this.preemptibleTurn
-    if (!head || !turn || this.queue.paused || now < this.resumeAt) return
-    if (turn.decision.kind === 'idle') return this.preemptIdle(now)
-    if (head.priority <= turn.decision.priority || now - turn.started >= 4000 ||
-        (turn.decision.priority >= 3 && turn.playback.firstAccepted !== null)) return
-    if (!this.allowPriorityInterrupt(head.selected.uid, now)) {
-      this.deps.metrics.count('priority.interrupt_rate_limited')
-      return
-    }
-    this.deps.metrics.traces.preempt(turn.decision.selected, head.selected)
-    turn.retryUnplayedPaid = true
-    this.interrupt('priority')
-  }
-
   private startReply(item: Decision, selection: Selection): void {
-    if (this.pendingTimer !== null) { clearTimeout(this.pendingTimer); this.pendingTimer = null }
+    this.clearPendingTimer()
     this.lastActivityAt = selection.now
     this.clearIdleTimer()
     this.startRun(item)
@@ -616,13 +607,20 @@ export class TurnCoordinator {
     if (counted > 0) this.deps.observe('danmaku', { type: 'revoked', ids: rawIds, removed: counted })
   }
 
-  private armPendingTimer(at: number): void {
-    if (this.pendingTimer !== null) clearTimeout(this.pendingTimer)
-    this.pendingTimer = setTimeout(() => this.scheduleNextPending(), Math.ceil(at - performance.now()))
-    this.pendingTimer.unref()
+  private clearPendingTimer(): void {
+    clearTimeout(this.pendingWake?.timer)
+    this.pendingWake = undefined
   }
 
-  private scheduleNextPending(change?: QueueChange, now = performance.now()) {
+  private armPendingTimer(at: number, backoff = false): void {
+    this.clearPendingTimer()
+    const timer = setTimeout(() => this.scheduleNextPending(backoff ? 'resume' : undefined), Math.ceil(at - performance.now()))
+    timer.unref()
+    this.pendingWake = { timer, backoff }
+  }
+
+  private scheduleNextPending(wake?: QueueChange | 'resume', now = performance.now()) {
+    const change = wake === 'resume' ? undefined : wake
     if (this.shuttingDown && !change) return
     const gate = this.admission('pending', now)
     if (!this.pending && (!change || change.op === 'revoke')) {
@@ -634,12 +632,17 @@ export class TurnCoordinator {
     // Occupancy and gate changes notify at their source. An empty refresh
     // must not spend a mixed-window check on an unchanged queue.
     if (result.changed) this.window?.changed?.()
-    if (result.applied) this.finishScheduling(result.ready, selection, gate === 'backoff')
+    if (result.applied) this.finishScheduling(result.ready, selection, gate, wake === 'resume' ? this.pending : null)
     return result
   }
 
-  private finishScheduling(ready: Decision | null, selection: Selection, backoff: boolean) {
-    if (!ready) return this.finishWaiting(backoff)
+  private finishScheduling(
+    ready: Decision | null, selection: Selection, gate: ReturnType<TurnCoordinator['admission']>, challenger: PendingReply | null
+  ) {
+    if (!ready) {
+      if (gate === 'occupied' && challenger) this.considerPreemption(selection.now, challenger)
+      return this.finishWaiting(gate === 'backoff')
+    }
     this.startReply(ready, selection)
     this.publishOperatorStatus()
   }
@@ -647,12 +650,12 @@ export class TurnCoordinator {
   // A committed window or command has already resolved the next speaker.
   // Timers and status updates must not start another election.
   private finishWaiting(backoff: boolean): void {
-    if (this.pendingTimer !== null) { clearTimeout(this.pendingTimer); this.pendingTimer = null }
-    if (this.shuttingDown) return
+    if (this.shuttingDown) return this.clearPendingTimer()
     if (this.pending) {
-      const retryAt = backoff ? this.deps.replyProvider?.recover(this.currentSettings.persona) ?? Infinity : Infinity
-      this.armPendingTimer(Math.min(backoff ? this.resumeAt : Infinity, retryAt, this.queue.nextExpiry))
-    }
+      const retryAt = backoff && !this.active ? this.deps.replyProvider?.recover(this.currentSettings.persona) ?? Infinity : Infinity
+      const resume = Math.min(backoff ? this.resumeAt : Infinity, retryAt)
+      this.armPendingTimer(Math.min(resume, this.queue.nextExpiry), backoff)
+    } else this.clearPendingTimer()
     this.resetIdleTimer()
     this.publishOperatorStatus()
   }
@@ -763,8 +766,7 @@ export class TurnCoordinator {
 
   close(): void {
     this.closed = true
-    if (this.pendingTimer !== null) clearTimeout(this.pendingTimer)
-    this.pendingTimer = null
+    this.clearPendingTimer()
     this.clearIdleTimer()
     this.queue?.clear('operator')
     this.window?.discard?.()
