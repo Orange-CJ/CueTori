@@ -27,6 +27,37 @@ const pair = (id: string): ChatPair => ({ id, eventId: id, ask: id, said: `回�
 const sc = (id: string, uid: string) => makeEvent({ id, uid, tags: ['sc'], text: id })
 const longIdPrefix = '醒'.repeat(199) + '🐟'
 
+test('legacy room keys restore before revocation checks without joining sources or turn IDs', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'cuetori-source-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const a = 'external:one:123:m', b = 'external:two:123:m', plugin = 'plugin:one:123:m'
+  const make = () => new ContextManager(null, undefined, contextOptions)
+  const profile = (id: string) => ({ hitCount: 2, lastSeen: Date.now(), traits: ['我喜欢茶'], traitEventIds: [id] })
+  const cm = make()
+  cm.importState({
+    ...emptyMemory, history: [pair(a), pair(b), pair(plugin)], pendingSummary: [pair(a), pair(b)],
+    profiles: { 'external:one:v': profile(a), 'external:two:v': profile(b), 'plugin:one:v': profile(plugin) },
+    summary: '旧摘要', summarizedEventIds: [a], revokedEventIds: [a, 'external:one:456:m', 'external:one:invalid:m'],
+  })
+  const saved = cm.exportState()
+  assert.deepEqual(saved.profiles['external:one:v'].traits, [])
+  assert.deepEqual(saved.profiles['external:two:v'].traitEventIds, ['external:two::m'])
+  assert.deepEqual(saved.history?.map(p => [p.id, p.eventId]), [[b, 'external:two::m'], [plugin, 'plugin:one::m']])
+  assert.deepEqual(saved.pendingSummary?.map(p => p.eventId), ['external:two::m'])
+  assert.equal(saved.summary, '')
+  assert.deepEqual(saved.revokedEventIds, ['external:one::m', 'external:one:invalid:m'])
+  await saveMemory(saved, dir)
+  const restored = make()
+  restored.importState((await loadMemory(dir)).state)
+  restored.revoke(['external:two::m'])
+  await saveMemory(restored.exportState(), dir)
+  const final = make()
+  final.importState((await loadMemory(dir)).state)
+  assert.ok(final.isEventRevoked('external:one::m') && final.isEventRevoked('external:two::m'))
+  assert.deepEqual(final.exportState().history?.map(p => p.eventId), ['plugin:one::m'])
+  assert.deepEqual(final.exportState().profiles['plugin:one:v'].traits, ['我喜欢茶'])
+})
+
 test('runtime ownership excludes a second writer until release and allows independent directories', async t => {
   const root = await mkdtemp(join(tmpdir(), 'vtuber-runtime-lock-'))
   t.after(() => rm(root, { recursive: true, force: true }))

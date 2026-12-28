@@ -108,14 +108,29 @@ class Handler(blivedm.BaseHandler):
             client.waiting_since = 0.0
             emit({'type': 'heartbeatReply', 'ts': time.time() * 1000})
             return
-        # JS parses JSON numbers as doubles. Preserve large SC keys on both sides of a delete.
+        # JS parses JSON numbers as doubles. Preserve large viewer, product and event keys before IPC.
         cmd = command.get('cmd')
         kind = cmd.split(':', 1)[0] if isinstance(cmd, str) else ''
         data = command.get('data')
         revoke = False
-        if isinstance(data, dict):
-            if kind == 'SUPER_CHAT_MESSAGE' and isinstance(data.get('id'), int) and abs(data['id']) >= 2**53:
-                command = {**command, 'data': {**data, 'id': str(data['id'])}}
+        info = command.get('info')
+        if kind == 'DANMU_MSG' and isinstance(info, list):
+            # Legacy message ID and viewer UID live in separate rows.
+            for row, col in ((0, 5), (2, 0)):
+                if len(info) <= row or not isinstance(info[row], list) or len(info[row]) <= col:
+                    continue
+                key = info[row][col]
+                if isinstance(key, int) and abs(key) >= 2**53:
+                    info = info.copy()
+                    info[row] = info[row].copy()
+                    info[row][col] = str(key)
+            command = {**command, 'info': info}
+        elif isinstance(data, dict):
+            if kind in ('SUPER_CHAT_MESSAGE', 'SEND_GIFT', 'GUARD_BUY'):
+                keys = {k: str(data[k]) for k in ('uid', 'id', 'tid', 'giftId', 'gift_id')
+                        if isinstance(data.get(k), int) and abs(data[k]) >= 2**53}
+                if keys:
+                    command = {**command, 'data': {**data, **keys}}
             elif kind == 'SUPER_CHAT_MESSAGE_DELETE' and isinstance(data.get('ids'), list):
                 ids = [str(i) if isinstance(i, int) and abs(i) >= 2**53 else i for i in data['ids']]
                 command = {**command, 'data': {**data, 'ids': ids}}

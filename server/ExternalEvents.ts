@@ -2,7 +2,7 @@ import { timingSafeEqual } from 'node:crypto'
 import type { WorldEvent } from '../contracts/index'
 import { pluginIdPattern } from '../contracts/plugin'
 import type { Config } from './config'
-import { decodePluginChat, normalizePluginChat } from './DanmakuClient'
+import { decodePluginChat, normalizePluginChat } from './input/published'
 
 const record = (x: unknown): x is Record<string, unknown> =>
   typeof x === 'object' && x !== null && !Array.isArray(x)
@@ -26,7 +26,7 @@ export function externalTokens(value: string | undefined): Map<string, Buffer> {
 export class ExternalEvents {
   constructor(
     private readonly tokens: ReadonlyMap<string, Buffer>,
-    private readonly config: Pick<Config, 'room' | 'mentions' | 'keywords'>,
+    private readonly config: Pick<Config, 'mentions' | 'keywords'>,
     private readonly accept: (event: WorldEvent) => void,
   ) {}
 

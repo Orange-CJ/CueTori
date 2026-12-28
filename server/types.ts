@@ -136,8 +136,3 @@ export class Channel<T> implements AsyncIterable<T> {
     }
   }
 }
-export const blivechatSource = 'blivechat-open'
-export const blivechatViewerPrefix = `${blivechatSource}:`
-export const numericViewerIdPattern = /^[1-9]\d{0,127}$/u
-export const openIdPattern = /^[A-Za-z0-9_.-]{1,128}$/u
-

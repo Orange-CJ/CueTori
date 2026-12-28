@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { ContextManager, type PromptSources } from '../server/ContextManager'
-import { normalizeWorld } from '../server/DanmakuClient'
+import { normalizeWorld } from '../server/input/bilibili'
 import { DEFAULT_PERSONA } from '../server/config'
 import { initial } from '../contracts/index'
 import { formatSummary } from '../contracts/summary'

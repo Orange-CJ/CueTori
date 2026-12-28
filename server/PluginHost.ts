@@ -7,7 +7,8 @@ import type {
   PluginStageEvent, PluginStageFrame, PluginStatus,
 } from '../contracts/plugin'
 import type { Config } from './config'
-import { decodePluginChat, rewriteChat } from './DanmakuClient'
+import { decodePluginChat } from './input/published'
+import { rewriteChat } from './input/chat'
 import { PluginRPC } from './PluginRPC'
 import {
   loadPluginSettings, supervisorError, supervisorPython,

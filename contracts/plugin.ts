@@ -1,3 +1,4 @@
+import { pluginIdentifierPattern } from './chatIdentity'
 import type { EmotionTag, ExternalChatEvent, WorldEvent } from './wire'
 
 export const pluginApiVersion = 1
@@ -5,12 +6,7 @@ export const pluginCapabilities = [
   'stage.read', 'chat.publish', 'event.read', 'event.filter', 'context.provide', 'tool.provide', 'admin.provide',
 ] as const
 export type PluginCapability = typeof pluginCapabilities[number]
-const pluginId = '[a-z0-9][a-z0-9_-]{0,47}'
-const identifier = '[A-Za-z0-9_.-]{1,96}'
-export const pluginIdPattern = new RegExp(`^${pluginId}$`, 'u')
-export const pluginIdentifierPattern = new RegExp(`^${identifier}$`, 'u')
-export const pluginViewerIdPattern = new RegExp(`^plugin:${pluginId}:${identifier}$`, 'u')
-export const externalViewerIdPattern = new RegExp(`^external:${pluginId}:${identifier}$`, 'u')
+export { pluginIdPattern, pluginIdentifierPattern, pluginViewerIdPattern, externalViewerIdPattern } from './chatIdentity'
 
 export interface PluginAdminInfo {
   ui?: string

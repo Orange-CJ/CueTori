@@ -6,10 +6,11 @@ import { WebSocketServer, type RawData } from 'ws'
 import type { WorldEvent } from '../contracts/index'
 import type { Config } from './config'
 import { defaultBlivechatPort, parseConfigJson } from './config-source.mjs'
-import { normalizeRevocations, normalizeWorld, type Recorder } from './DanmakuClient'
+import type { Recorder } from './DanmakuClient'
+import { decodeFrame, digest } from './input/bilibili'
 import type { Metrics } from './Metrics'
-import { blivechatSource, Channel } from './types'
-import { digest } from './Window'
+import { Channel, notify } from './types'
+import { blivechatSource } from '../contracts/chatIdentity'
 
 export interface BliveChatBridgeConfig { port: number; token: string; room: string }
 
@@ -61,11 +62,15 @@ export class BliveChatInput {
   constructor(
     private readonly config: Config,
     private readonly metrics: Metrics,
-    private readonly observe: (source: string, raw: Record<string, unknown>) => void,
+    private readonly observer: (source: string, raw: Record<string, unknown>) => void,
     private readonly bridge: BliveChatBridgeConfig,
     private readonly recorder: Recorder | null,
     private readonly onRevoke: (ids: readonly string[]) => void = () => {}
   ) {}
+
+  private observe(source: string, data: Record<string, unknown>): void {
+    notify('blivechat.observe', () => this.observer(source, data))
+  }
 
   private syncRoomFault(): void {
     if (!this.active || this.stopped) return
@@ -98,11 +103,12 @@ export class BliveChatInput {
       ws.handleUpgrade(req, wire, head, client => {
         const connection = ++serial
         this.roomReady = false
-        let closing = false
+        let closing: 'deletes' | 'closed' | undefined
         let closeTimer: ReturnType<typeof setTimeout> | null = null
         const rejectClient = (code: number) => {
-          if (closing) return
-          closing = true
+          // On overload the socket may still deliver the rest of an authenticated batch.
+          closing = code === 1013 ? 'deletes' : 'closed'
+          if (closeTimer !== null) return
           this.roomReady = false
           this.syncRoomFault()
           client.close(code)
@@ -112,7 +118,7 @@ export class BliveChatInput {
         this.observe('blivechat', { type: 'connected', connection })
         client.on('error', () => client.terminate())
         client.on('close', () => {
-          closing = true
+          closing = 'closed'
           this.roomReady = false
           if (closeTimer !== null) {
             clearTimeout(closeTimer)
@@ -122,37 +128,41 @@ export class BliveChatInput {
           this.observe('blivechat', { type: 'disconnected', connection })
         })
         client.on('message', (bytes: RawData, isBinary: boolean) => {
-          if (closing || this.stopped) return
+          if (closing === 'closed' || this.stopped) return
           if (isBinary) { rejectClient(1003); return }
           let frame: Record<string, unknown>
           try { frame = JSON.parse(bytes.toString()) } catch { rejectClient(1007); return }
           if (frame === null || typeof frame !== 'object' || frame.room !== this.bridge.room) return
           if (frame.type === 'room_ready' || frame.type === 'room_closed') {
+            if (closing) {
+              if (frame.type === 'room_closed') closing = 'closed'
+              return
+            }
             this.roomReady = frame.type === 'room_ready'
             this.syncRoomFault()
             this.observe('blivechat', { type: frame.type, connection, room: this.bridge.room })
             return
           }
           // listen() reserves the port before the old source finishes draining.
-          if (!this.active || !this.roomReady || frame.type !== 'event') return
+          if (!this.active || (!this.roomReady && closing !== 'deletes') || frame.type !== 'event') return
           const receivedAt = Date.now()
-          if (frame.raw !== undefined) this.recorder?.record(frame.raw, receivedAt, blivechatSource, this.bridge.room)
-          const revoked = normalizeRevocations(frame.raw, blivechatSource, this.bridge.room)
-          if (revoked.length > 0) {
-            this.observe('blivechat', { type: 'revoked', connection, ids: revoked })
-            this.onRevoke(revoked)
-            return
-          }
-          const event = normalizeWorld(frame.raw, receivedAt, blivechatSource, this.bridge.room, this.config)
-          if (event === null) { this.metrics.count('input.filtered'); return }
-          if (this.queue.length === this.queue.maxCapacity) {
+          const { revoked, event } = decodeFrame(frame.raw, receivedAt, blivechatSource, this.bridge.room, this.config)
+          if (closing && !revoked.length) return
+          if (event && this.queue.length === this.queue.maxCapacity) {
             this.metrics.count('input.blivechat_backpressure')
             rejectClient(1013)
             return
           }
-          this.observe('blivechat', { type: 'received', connection, id: event.id,
-            viewer: digest(event.uid!), tags: event.tags, kind: event.tags[0] })
+          if (frame.raw !== undefined) this.recorder?.record(frame.raw, receivedAt, blivechatSource, this.bridge.room)
+          if (revoked.length > 0) {
+            this.onRevoke(revoked)
+            this.observe('blivechat', { type: 'revoked', connection, ids: revoked })
+            return
+          }
+          if (event === null) { this.metrics.count('input.filtered'); return }
           void this.queue.push(event)
+          this.observe('blivechat', { type: 'received', connection, id: event.id,
+            viewer: digest(event.uid!), tags: [...event.tags], kind: event.tags[0] })
         })
       })
     })

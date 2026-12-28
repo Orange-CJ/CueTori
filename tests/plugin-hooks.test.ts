@@ -15,7 +15,8 @@ import { PluginRPC } from '../server/PluginRPC'
 import { manifestTools, ToolRound } from '../server/PluginTools'
 import { StandaloneWSServer } from '../server/StandaloneWSServer'
 import { sanitizeChildEnv } from '../server/types'
-import { isRecognizedViewer } from '../server/ContextManager'
+import { observedWindow } from './fixtures/turn'
+import { isRecognizedViewer } from '../contracts/chatIdentity'
 import { baseSettings, makeDummyConfig, makeEvent } from './fixtures'
 
 test('admin grants require a valid manifest and can only narrow its actions', async t => {
@@ -387,10 +388,15 @@ test('external event input binds tokens to sources, only accepts normalized chat
   const token = 'a'.repeat(40)
   const other = 'b'.repeat(40)
   assert.throws(() => externalTokens(JSON.stringify({ one: token, two: token })))
+  assert.throws(() => externalTokens(JSON.stringify({ 'Bad:Id': token })))
   assert.throws(() => externalTokens('{"one":"short"}'))
   assert.deepEqual(sanitizeChildEnv({ Vtuber_Event_Tokens: token, Vtuber_Plugin_Data_Dir: 'old', SAME: 'ok' }), { SAME: 'ok' })
+  const config = makeDummyConfig()
+  const metrics = new Metrics()
+  const window = observedWindow(metrics, () => {}, () => false)
+  t.after(() => window.close())
   const ingress = new ExternalEvents(externalTokens(JSON.stringify({ one: token, two: other })),
-    makeDummyConfig(), e => received.push(e))
+    config, e => { received.push(e); window.accept(e) })
   const server = new StandaloneWSServer({
     settings: baseSettings, token: 'boot', metrics: new Metrics(), onCommand: async () => {},
     voices: [], modelUrl: '', externalEvents: ingress,
@@ -421,13 +427,23 @@ test('external event input binds tokens to sources, only accepts normalized chat
   assert.equal(received.length, 0)
   assert.equal(await post(data), 202)
   assert.deepEqual(received, [{
-    source: 'external:one', id: 'external:one:12345:m1', uid: 'external:one:v1', nickname: 'Name',
+    source: 'external:one', id: 'external:one::m1', uid: 'external:one:v1', nickname: 'Name',
     text: 'A @主播', tags: ['chat', 'mention'], ts: data.ts, intensity: 0.2,
   }])
   assert.ok(isRecognizedViewer(received[0].uid!))
+  const second = { ...data, source: 'two' }
+  assert.equal(await post(second, other), 202)
+  assert.equal(received[1].uid, 'external:two:v1')
+  assert.equal(received[1].id, 'external:two::m1')
+  assert.equal(metrics.counters.get('drop.duplicate_id'), undefined)
+  config.room = '98765'
+  assert.equal(await post(data), 202)
+  assert.equal(await post({ ...second, payload: { ...payload, text: '另一条' } }, other), 202)
+  assert.deepEqual(received.slice(2).map(e => [e.uid, e.id]), received.slice(0, 2).map(e => [e.uid, e.id]))
+  assert.equal(metrics.counters.get('drop.duplicate_id'), 2)
   server.beginShutdown()
   assert.equal(await post(data), 503)
-  assert.equal(received.length, 1)
+  assert.equal(received.length, 4)
 })
 
 test('explicit wiki lookup scans titles inside the original phrase without loosening automatic matching', async () => {

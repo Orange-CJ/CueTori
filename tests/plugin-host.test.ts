@@ -12,7 +12,7 @@ import { WebSocket } from 'ws'
 import type { Payload, ServerPayloads } from '../contracts/index'
 import type { PluginCapability, PluginHostFrame } from '../contracts/plugin'
 import { buildManagedKernelArgs, parseDesktopArgs } from '../desktop/cli.mjs'
-import { normalizePluginChat } from '../server/DanmakuClient'
+import { normalizePluginChat } from '../server/input/published'
 import { Metrics } from '../server/Metrics'
 import { loadPluginConfig, PluginHost } from '../server/PluginHost'
 import { StandaloneWSServer } from '../server/StandaloneWSServer'
@@ -821,7 +821,7 @@ test('PluginHost replies to invalid chat and replay without losing the worker, a
     { type: 'chat.result', requestId: 'replay', ok: false, error: 'replay_read_only' },
     { type: 'chat.result', requestId: 'request', ok: true },
   ])
-  assert.deepEqual(admitted, ['plugin:fixture:test:message'])
+  assert.deepEqual(admitted, ['plugin:fixture::message'])
   audioReady = true
   host.publishStage(health)
   host.publishStage(health)

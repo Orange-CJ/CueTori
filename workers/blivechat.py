@@ -42,6 +42,7 @@ def event_from_command(command, data):
     if command == GIFT:
         # BliveChat already separates gold from free coins for authorized rooms.
         return {
+            **({'giftId': str(data['giftId'])} if type(data.get('giftId')) in (str, int) else {}),
             **common, 'kind': 'gift', 'giftName': data.get('giftName'), 'count': data.get('num'),
             'totalCoin': data.get('totalCoin', 0), 'totalFreeCoin': data.get('totalFreeCoin', 0),
         }

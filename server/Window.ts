@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { budgetMs, initial, type WorldEvent } from '../contracts/index'
 import type { TurnDiagnostics } from './turn/diagnostics'
 import { InputRegistry } from './InputRegistry'
@@ -419,4 +419,3 @@ export class Window {
     this.discard()
   }
 }
-export const digest = (text: string): string => createHash('sha256').update(text).digest('hex')

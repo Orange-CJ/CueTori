@@ -136,7 +136,18 @@ export function normalizeChunk(raw: unknown, onProviderUsage?: (usage: object) =
   return events
 }
 
+export interface Gift {
+  room: string
+  id?: string
+  name: string
+  count: number
+}
+export const giftText = (gift: Gift): string => '送出 ' + (gift.name || '礼物') + ' ×' + gift.count
+
 export interface WorldEvent {
+  gift?: Gift
+  membership?: { name: string; months?: number }
+  paidMessage?: { text: string; price?: number }
   source: string
   id: string
   ts: number

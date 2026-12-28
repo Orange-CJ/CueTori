@@ -1,3 +1,4 @@
+import { restoreEventId } from '../contracts/chatIdentity'
 import { initial } from '../contracts/index'
 import type {
   MemoryChatPair,
@@ -17,7 +18,6 @@ import { assemblePrompt, replyForModel, type LiveTurn, type PromptOptions, type 
 import { ViewerProfiles, type PersistedProfile } from './memory/ViewerProfiles'
 
 export type { PromptSources } from './memory/prompt'
-export { isRecognizedViewer } from './memory/ViewerProfiles'
 
 function restoreSummary(text: string): string {
   const parts = parseSummary(text.trimStart().replaceAll('\r\n', '\n'))
@@ -296,7 +296,7 @@ export class ContextManager {
     this.hasUnattributedSummary = Boolean(this.summary)
     if (!this.summary || !Array.isArray(raw) || raw.length === 0 || raw.length > maxSummaryEventIds) return
     if (!raw.every((id): id is string => typeof id === 'string' && id.length > 0)) return
-    this.summarizedEventIds = new Set(raw.map(normalizeEventId))
+    this.summarizedEventIds = new Set(raw.map(id => normalizeEventId(restoreEventId(id))))
     this.hasUnattributedSummary = false
   }
   private restorePairs(rows: unknown[], limit: number): ChatPair[] {
@@ -322,7 +322,7 @@ export class ContextManager {
         if (row.ending === 'done' && delivery !== 'spoken') continue
         if (delivery === 'spoken' || delivery === 'partial' ? !row.said.trim() : row.said !== '') continue
       }
-      const eventId = typeof row.eventId === 'string' && row.eventId ? normalizeEventId(row.eventId) : undefined
+      const eventId = typeof row.eventId === 'string' && row.eventId ? normalizeEventId(restoreEventId(row.eventId)) : undefined
       if (eventId && this.isEventRevoked(eventId)) continue
       restored.push({
         id: row.id,
@@ -350,7 +350,7 @@ export class ContextManager {
       for (let i = data.revokedEventIds.length - 1; i >= 0 && restored.size < available; i--) {
         const rawId = data.revokedEventIds[i]
         if (typeof rawId !== 'string' || !rawId) continue
-        const id = normalizeEventId(rawId)
+        const id = normalizeEventId(restoreEventId(rawId))
         if (!this.revocations.has(id)) restored.add(id)
       }
       for (const id of [...restored].reverse()) this.revocations.set(id, { saved: true })

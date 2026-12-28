@@ -77,6 +77,16 @@ class BiliShutdownTest(unittest.TestCase):
             self.assertEqual(output.get_nowait()['raw']['data']['ids'], [str(key)])
             self.assertEqual(output.get_nowait()['raw']['data']['ids'], [None, '\ufeff123'])
 
+    def test_large_chat_viewer_message_and_product_ids_reach_ipc_as_strings(self):
+        handler = Handler()
+        with patch('workers.bili.output', queue.Queue()) as output:
+            for key in (2**53, 2**53 + 1):
+                handler.handle(None, {'cmd': 'DANMU_MSG:1', 'info': [[0] * 5 + [key], 'hi', [key, 'name']]})
+                info = output.get_nowait()['raw']['info']
+                self.assertEqual((info[0][5], info[2][0]), (str(key), str(key)))
+                handler.handle(None, {'cmd': 'SEND_GIFT', 'data': {'uid': key, 'tid': key, 'giftId': key}})
+                self.assertEqual(set(output.get_nowait()['raw']['data'].values()), {str(key)})
+
     def test_writer_preserves_sc_identity_and_survives_bad_unicode(self):
         handler = Handler()
         ids = [2**53, 2**53 + 1]

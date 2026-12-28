@@ -15,7 +15,8 @@ import { PlaybackSession } from '../server/PlaybackSession'
 import { Metrics } from '../server/Metrics'
 import { WorkerProcess } from '../server/WorkerProcess'
 import { ContextManager } from '../server/ContextManager'
-import { DanmakuClient, normalizeRevocations, normalizeWorld, Recorder, ReplayInput } from '../server/DanmakuClient'
+import { DanmakuClient, Recorder, ReplayInput } from '../server/DanmakuClient'
+import { normalizeRevocations, normalizeWorld } from '../server/input/bilibili'
 import { baseSettings, makeDummyConfig, makeEvent } from './fixtures'
 
 function windowClock(t: TestContext) {
