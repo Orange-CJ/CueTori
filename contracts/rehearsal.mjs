@@ -9,6 +9,16 @@ export const cues = /** @type {const} */ ([
   { user: '云朵邮差', text: '再寄你一盒，记得签收！', reply: '好耶！这次我们一人一半！', emotion: 'happy' },
 ])
 
+export const voicePreviewText = '欢迎回来！刚才是谁说的，最后一局就下播？'
+
+/** @param {unknown} value */
+export function isVoiceChoice(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const { device, mode, ...extra } = /** @type {Record<string, unknown>} */ (value)
+  return Object.keys(extra).length === 0 && (mode === 'original' || mode === 'mandarin') &&
+    (device === null || (typeof device === 'number' && Number.isSafeInteger(device) && device >= 0))
+}
+
 /** @param {string} raw */
 export function voiceTranscript(raw) {
   const text = raw.trim().replace(/\s+/gu, ' ')

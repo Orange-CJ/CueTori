@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url'
 import { buildManagedKernelArgs, buildRelaunchArgs, desktopAppArgs, parseDesktopArgs, vtsCheckMessage } from '../desktop/cli.mjs'
 import { checkSetup, probe } from '../desktop/setupCheck.mjs'
 import { runVoiceProcess } from '../desktop/voiceProcess.mjs'
-import { voiceTranscript } from '../contracts/rehearsal.mjs'
+import { isVoiceChoice, voicePreviewText, voiceTranscript } from '../contracts/rehearsal.mjs'
 import { loadConfig } from '../server/config'
 import { readNativeStage } from '../server/nativeStage'
 import { fixtureDir } from './fixtures/workspace'
@@ -164,6 +164,13 @@ test('voice creation counts normalized Unicode characters and rejects control ta
   assert.equal(voiceTranscript('<|instruct|>'), '')
 })
 
+test('voice choice IPC only accepts the device and a predefined mode', () => {
+  assert.ok(isVoiceChoice({ device: null, mode: 'mandarin' }))
+  assert.ok(isVoiceChoice({ device: 0, mode: 'original' }))
+  for (const bad of [null, 1, {}, { mode: 'original', device: -1 }, { mode: 'custom', device: null }, { device: 0.2, mode: 'original' },
+    { device: null, mode: 'mandarin', instruction: 'arbitrary' }]) assert.equal(isVoiceChoice(bad), false)
+})
+
 function wave(format: number, seconds = 3, extensible = false) {
   const frame = format === 3 ? 4 : 2
   const size = seconds * 8000 * frame
@@ -207,10 +214,12 @@ test('portable voice wizard without hardware or downloads', async t => {
     import { readFile } from 'node:fs/promises'
     export { removeDraft } from '${pathToFileURL(resolve('desktop/voiceProcess.mjs')).href}'
     export const runVoiceProcess = async () => '[]'
+    export let preview
     export let failure
     export function failWith(value) { failure = value }
     export async function voiceCommand(args) {
       const config = JSON.parse(await readFile(args[args.indexOf('--config') + 1], 'utf8'))
+      if (!args.includes('doctor')) preview = { config, text: args[args.indexOf('--text') + 1] }
       if (config.modelUrl !== 'builtin:cuetori') throw Error('preview must not require Live2D')
       if (!args.includes('doctor') && failure === 'timer') throw new DOMException('expired', 'TimeoutError')
       return args.includes('doctor')
@@ -453,49 +462,63 @@ test('portable voice wizard without hardware or downloads', async t => {
       header.writeBigUInt64LE(4n, 8)
       header.writeBigUInt64LE(1n, 16)
       for (const name of ['CosyVoice3-2512_F16.gguf', 'reference.gguf']) await writeFile(join(assets, name), header)
-      const { failWith } = await import(pathToFileURL(join(app, 'desktop/voiceProcess.mjs')).href)
+      const processStub = await import(pathToFileURL(join(app, 'desktop/voiceProcess.mjs')).href)
+      const { failWith } = processStub
+      const choice = { device: null, mode: 'mandarin' }
       const stale = make()
       await stale.request('scan')
       await rm(omp)
-      assert.equal((await stale.request('verify', null)).checks.vc.state, 'missing')
+      assert.equal((await stale.request('verify', choice)).checks.vc.state, 'missing')
       await writeFile(omp, pe)
       await stale.request('scan')
-      assert.equal((await stale.request('verify', null)).verified, 'test')
+      assert.equal((await stale.request('verify', choice)).verified, 'test')
       await rm(omp)
       assert.equal((await stale.request('preview')).checks.vc.state, 'missing')
       await writeFile(omp, pe)
       assert.match((await stale.request('preview')).error, /请先检查/)
-      assert.match((await stale.request('save')).error, /请先完成/)
+      assert.match((await stale.request('save', choice)).error, /请先完成/)
       assert.equal(await readFile(file, 'utf8'), original)
       const retry = make()
       await retry.request('scan')
       for (const [failure, message] of [['model', '语音权重'], ['voice', '参考音色'], ['worker', '语音引擎'],
         ['device', '播放设备'], ['timeout', '超时'], ['timer', '试听超时'], ['other', '播放不完整']]) {
         failWith(failure)
-        await retry.request('verify', null)
+        await retry.request('verify', choice)
         assert.ok((await retry.request('preview')).error.includes(message))
-        assert.match((await retry.request('save')).error, /请先完成/)
+        assert.match((await retry.request('save', choice)).error, /请先完成/)
       }
       failWith(undefined)
+      const other = { device: null, mode: 'original' }
+      for (const changed of [other, { ...choice, device: 2 }]) {
+        await retry.request('verify', choice)
+        assert.equal((await retry.request('preview')).played, true)
+        assert.match((await retry.request('save', changed)).error, /请先完成/)
+        assert.match((await retry.request('save', choice)).error, /请先完成/)
+        assert.equal(await readFile(file, 'utf8'), original)
+      }
       for (const first of ['model', 'voice']) {
+        const selected = first === 'model' ? choice : other
         const wizard = make()
         await wizard.request('scan')
-        assert.equal((await wizard.request('verify', null)).verified, 'test')
+        assert.equal((await wizard.request('verify', selected)).verified, 'test')
         assert.equal((await wizard.request('preview')).played, true)
         if (first === 'model') {
           await mkdir(lock)
-          assert.match((await wizard.request('save')).error, /模型导入/)
+          assert.match((await wizard.request('save', selected)).error, /模型导入/)
           await rmdir(lock)
           const changed = JSON.stringify({ modelUrl: '/models/other/b.model3.json' })
           await writeFile(file, changed)
-          assert.match((await wizard.request('save')).error, /不会覆盖/)
+          assert.match((await wizard.request('save', selected)).error, /不会覆盖/)
           assert.equal(await readFile(file, 'utf8'), changed)
           await writeFile(file, original)
         }
-        assert.equal((await wizard.request('save')).saved, true)
+        assert.equal((await wizard.request('save', selected)).saved, true)
         if (first === 'voice') await importModel()
         const saved = JSON.parse(await readFile(file, 'utf8'))
         assert.equal(saved.modelUrl, modelUrl)
+        assert.equal(processStub.preview.text, voicePreviewText)
+        assert.equal(processStub.preview.config.cosyPromptMode, selected.mode)
+        assert.equal(saved.cosyPromptMode, selected.mode)
         assert.match(saved.cosyPrompt, /reference\.gguf$/)
         assert.equal(voiceSetupBase(), undefined)
         await rm(file)
@@ -505,7 +528,7 @@ test('portable voice wizard without hardware or downloads', async t => {
     await t.test('a config created mid-session is preserved', async () => {
       const file = join(data, 'config.local.json')
       await writeFile(file, '{"port":17777}')
-      assert.match((await setup.request('save')).error, /不会覆盖/)
+      assert.match((await setup.request('save', { device: null, mode: 'original' })).error, /不会覆盖/)
       assert.equal(await readFile(file, 'utf8'), '{"port":17777}')
     })
   } finally {

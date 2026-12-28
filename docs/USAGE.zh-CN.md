@@ -197,6 +197,8 @@ powershell -NoProfile -File tools/start.ps1
 
 TTS worker 按 `LIVE2D_CUDA_BIN` 环境变量、`cudaBin` 配置项、项目内 `dependencies/cuda-12.8/bin` 的顺序选择 CUDA DLL 目录。三者均不存在时，Windows 依次检查 `CUDA_PATH_V12_8`、`ProgramFiles` 下的 NVIDIA CUDA 12.8 默认安装位置和 `CUDA_PATH` 的 `bin` 子目录。空白路径会跳过。便携版和离线检查只接受本地实际目录，源码版直接启动的内核仍支持开发环境中的 CUDA 目录联接。`NODE_EXE` 可指定桌面托管内核和 `tools/start.ps1` 使用的 Node 可执行文件。
 
+基础音色 `cosyPrompt` 的说话方式由 `cosyPromptMode` 控制。源码示例和旧配置缺省使用 `"original"`，不附加语言指令。用外语参考音播中文时可选 `"mandarin"`，重启后试听。便携版首次向导预选普通话引导，保存时写入实际试听的模式。该设置不覆盖 `cosyVoices` 的音色或情绪指令。
+
 `config.example.json` 用 `danmakuSource: "web"` 启动 Web 弹幕输入，使用身份码时改为 `"blivechat"` 并设置 `blivechatConfig`。`ttsEmotionGainDb` 按情绪覆盖默认增益，允许 −12 到 +12 dB。`cosyVoices` 默认留空，添加音色时可填写 `{"id":"custom","prompt":"assets/voices/custom/prompt.gguf","instruction":"请用自然口语说话。"}`。每个 ID 须唯一且与 `voiceId` 不同，`prompt` 指向本地参考文件。
 
 ### 运行数据与回放

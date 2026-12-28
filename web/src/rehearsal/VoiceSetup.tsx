@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
-import { voiceTranscript } from '../../../contracts/rehearsal.mjs'
+import { voicePreviewText, voiceTranscript } from '../../../contracts/rehearsal.mjs'
 import { ArrowRight, Check, ChevronLeft, ExternalLink, FolderOpen, LoaderCircle, RefreshCw, Volume2, X } from 'lucide-react'
 
+type VoiceMode = 'mandarin' | 'original'
+type VoiceChoice = { device: number | null; mode: VoiceMode }
 type Action = 'scan' | 'cuda' | 'model' | 'voice' | 'downloadCuda' | 'downloadVc' | 'downloadModel' | 'verify' | 'preview' | 'cancel' | 'save'
   | 'maker' | 'recheckMaker' | 'wav' | 'extract' | 'importTools' | 'downloadTools' | 'modelPage' | 'reveal'
 type Item = 'python' | 'worker' | 'vc' | 'cuda' | 'model' | 'voice'
@@ -13,7 +15,7 @@ type Scan = {
 type Wav = { name: string; seconds: string }
 type Result = Partial<Scan> & { error?: string; verified?: string; played?: boolean; saved?: boolean
   prepared?: boolean; unavailable?: boolean; vcHelp?: boolean; wav?: Wav | null }
-export type SetupRequest = (action: Action, value?: number | string | null) => Promise<Result>
+export type SetupRequest = (action: Action, value?: VoiceChoice | string) => Promise<Result>
 const labels = { python: 'Python 音频组件', worker: 'Cosy 语音组件', vc: 'VC++ 运行库 · x64', cuda: 'CUDA 12.8', model: '语音权重', voice: '参考音色' }
 const pages = ['检查环境', '准备音色', '试听并保存']
 const files: Item[][] = [['python', 'worker', 'vc', 'cuda'], ['model', 'voice']]
@@ -32,6 +34,7 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
   const [step, setStep] = useState(0)
   const [scan, setScan] = useState<Scan>()
   const created = making ? standaloneVoice : scan?.created
+  const [mode, setMode] = useState<VoiceMode>('mandarin')
   const [device, setDevice] = useState<number | null>(null)
   const [busy, setBusy] = useState<Action | 'studio'>()
   const [error, setError] = useState('')
@@ -74,7 +77,8 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
     setError('')
     if (action !== 'save') setPlayed(false)
     try {
-      let result = await request(action, action === 'verify' ? device : action === 'extract' ? transcript : undefined)
+      const value = action === 'verify' || action === 'save' ? { device, mode } : action === 'extract' ? transcript : undefined
+      let result = await request(action, value)
       if (result.prepared !== undefined) {
         setPrepared(result.prepared)
         setUnavailable(result.unavailable ? { detail: result.error || '无法使用音色提取工具。', vc: result.vcHelp } : undefined)
@@ -192,7 +196,7 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
         </footer>
       </> : saved ? <>
         <div className="guide-body">
-          <p>下次双击 CueTori 就能直接进入控制台。请保留刚才选用的权重和音色文件。</p>
+          <p>基础音色已保存为「{mode === 'mandarin' ? '普通话引导' : '跟随参考音'}」。下次双击 CueTori 可直接进入控制台。请保留权重和音色文件。</p>
           <p className="extra">在「路由 → 采样参数」可以再次试听。自动回复还需配置模型接口和直播间。</p>
         </div>
         <footer><button className="secondary" disabled={!!busy} onClick={() => close(true)}>返回试播</button>
@@ -235,7 +239,19 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
                 {scan?.outputs.map(d => <option value={d.index} key={d.index}>{d.name}{d.default ? '（默认）' : ''}</option>)}
               </select>
             </label>
-            <div className="try-voice"><Volume2 /><strong>你好，这是当前音色的试听。</strong>
+            <fieldset className="voice-mode" disabled={!!busy}>
+              <legend>基础音色的说话方式</legend>
+              {(['mandarin', 'original'] as const).map(id => <label key={id}>
+                <input type="radio" name="voiceMode" checked={mode === id} onChange={() => {
+                  setMode(id)
+                  setPlayed(false)
+                  setError('')
+                }} />
+                {id === 'mandarin' ? '普通话引导（推荐）' : '跟随参考音'}
+              </label>)}
+              <p>{mode === 'mandarin' ? '适合用外语录音播中文，语气可能改变。' : '不加语言指令。中文原声或其他语言可试这一档。'}切换后请重新试听。</p>
+            </fieldset>
+            <div className="try-voice"><Volume2 /><strong>{voicePreviewText}</strong>
               <p>{busy === 'preview' || played ? output : '声音将从上方设备播放。选了虚拟声卡时，耳机可能听不到。'}</p>
               {auditioning ? <button className="secondary" onClick={() => {
                 cancelled.current = true

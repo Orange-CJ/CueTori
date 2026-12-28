@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url'
 import { portableDataDir } from '../server/config-source.mjs'
 import { checkSetup } from './setupCheck.mjs'
 import { renderRehearsalVoice } from './rehearsalSpeech.mjs'
+import { isVoiceChoice } from '../contracts/rehearsal.mjs'
 import { createVoiceSetup } from './voiceSetup.mjs'
 
 export async function openRehearsal(cli, { firstVisit, makerOnly, studioArgs, onShutdown }) {
@@ -78,8 +79,8 @@ export async function openRehearsal(cli, { firstVisit, makerOnly, studioArgs, on
       progress: percent => { if (!pending.signal.aborted) view.send('rehearsal:progress', percent) },
     })
     handle('setup', async (action, value) => {
-      if (typeof action !== 'string' || (action === 'extract' ? typeof value !== 'string' || value.length > 600
-        : value !== undefined && value !== null && !Number.isSafeInteger(value)))
+      if (typeof action !== 'string' || (action === 'verify' || action === 'save' ? !isVoiceChoice(value)
+        : action === 'extract' ? typeof value !== 'string' || value.length > 600 : value !== undefined))
         throw Error('Invalid setup request')
       if (action === 'reveal' && setup.created) {
         shell.showItemInFolder(resolve(portableDataDir, 'voices', setup.created))

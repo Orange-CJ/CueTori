@@ -3,6 +3,7 @@ import { constants, renameSync } from 'node:fs'
 import { copyFile, mkdir, open, rmdir } from 'node:fs/promises'
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { removeDraft, runVoiceProcess, voiceCommand } from './voiceProcess.mjs'
+import { voicePreviewText } from '../contracts/rehearsal.mjs'
 import { BIRD_MODEL } from '../contracts/modelAssets.mjs'
 import { defaultConfigPath, modelImportLock, portableDataDir } from '../server/config-source.mjs'
 import { locateCuda, checkFile, checkVcRuntime, probe, voiceSetupBase } from './setupCheck.mjs'
@@ -140,7 +141,10 @@ export function createVoiceSetup(openDialog, signal, { makerOnly = false, fetchM
     }
     if (makerOnly) throw Error('Voice creation only')
     if (action === 'save') {
-      if (!played) return { error: '请先完成一次试听。' }
+      if (!played || played.device !== value.device || played.cosyPromptMode !== value.mode) {
+        played = undefined
+        return { error: '请先完成当前设备和说话方式的试听。' }
+      }
       // Doctor and preview use the built-in bird so installing Live2D is never a voice prerequisite.
       const config = { ...played, modelUrl: base.modelUrl ?? played.modelUrl }
       return withDraft(config, async file => {
@@ -173,7 +177,7 @@ export function createVoiceSetup(openDialog, signal, { makerOnly = false, fetchM
       const config = verified
       verified = undefined
       const report = await withDraft(config, file => voiceCommand(
-        ['tools/speak.ts', '--config', file, '--text', '你好，这是当前音色的试听。'], childOptions(active, 150000)))
+        ['tools/speak.ts', '--config', file, '--text', voicePreviewText], childOptions(active, 150000)))
       active.throwIfAborted()
       if (report.case === 'tts-speak' && report.status === 'INCOMPLETE') {
         switch (report.failure) {
@@ -191,11 +195,11 @@ export function createVoiceSetup(openDialog, signal, { makerOnly = false, fetchM
 
     verified = played = undefined
     if (action === 'verify') {
-      const device = value
+      const { device, mode } = value
       if (!ready) return { error: '请先补齐组件和语音文件，再重新检查。' }
       if (device !== null && !outputs.some(d => d.index === device)) return { error: '请刷新并选择有效的输出设备。' }
       // Use the kernel's pinned F16 digest. Never bless a picked file by hashing it into the config.
-      const config = { ttsModel: files.model, cosyPrompt: files.voice, cudaBin, device, modelUrl: BIRD_MODEL }
+      const config = { ttsModel: files.model, cosyPrompt: files.voice, cosyPromptMode: mode, cudaBin, device, modelUrl: BIRD_MODEL }
       const report = await withDraft(config, file => voiceCommand(
         ['tools/run-acceptance.ts', 'doctor', '--config', file], childOptions(active, 60000)))
       active.throwIfAborted()

@@ -24,6 +24,8 @@ For local CosyVoice3 synthesis, you’ll need an AVX2 CPU, the x64 Visual C++ ru
 2. Choose an authorized CosyVoice3 GGUF voice or click **从 WAV 制作音色** to make one. Use 5–12 seconds of clear speech from one speaker and enter the exact transcript. Use your own recording or get permission for voice synthesis. First-time extraction requires about 253 MB of additional models.
 3. Pick headphones or speakers and click **检查并试听** (check and play). The first preview may take tens of seconds. Once you hear the whole line, click **听到了，保存配置** (save), then **进入控制台** (open console). Keep the selected files in place.
 
+In builds from the current source, first-time setup defaults to **普通话引导** (Mandarin guidance). Try **跟随参考音** (no language instruction) for Mandarin recordings or other languages. Preview again after switching. The published beta.5 package predates this option.
+
 ## Go live
 
 Configure your [model service and Bilibili room](docs/PORTABLE.zh-CN.md#配置和资源) before enabling live replies.
