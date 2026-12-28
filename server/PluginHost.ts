@@ -6,7 +6,7 @@ import type {
   PluginAction, PluginAdminResult, PluginCapability, PluginChat, PluginEvent, PluginHostFrame, PluginSnapshot,
   PluginStageEvent, PluginStageFrame, PluginStatus,
 } from '../contracts/plugin'
-import type { Config } from './config'
+import type { ChatRules } from './input/chat'
 import { decodePluginChat } from './input/published'
 import { rewriteChat } from './input/chat'
 import { PluginRPC } from './PluginRPC'
@@ -16,7 +16,7 @@ import {
 } from './plugins/config'
 import type { ModelTool } from './ModelTools'
 import { WorkerProcess } from './WorkerProcess'
-import { isRecord, normalizeEventId } from './types'
+import { isRecord, normalizeEventId, notify } from './types'
 
 export { loadPluginConfig } from './plugins/config'
 
@@ -60,6 +60,7 @@ interface PluginRun {
   ready: boolean
   eof: boolean
   audioReadySent: boolean
+  inputRevision: number
   pendingVoicePlayback?: boolean
   pendingVisionPause?: boolean
   voiceStartPending?: boolean
@@ -90,7 +91,6 @@ interface PluginHostOptions extends PluginConfigOptions {
 }
 
 export class PluginHost {
-  private visionRevision = 0
   private visionPaused = true
   private readonly plugins: PluginInstance[]
   private started = false
@@ -98,7 +98,8 @@ export class PluginHost {
   private seq = 0
   private pending: { id: string; done: Promise<void> } | null = null
 
-  static async load(path: string | undefined, runtime: string, options: PluginHostOptions): Promise<PluginHost> {
+  static async load(path: string | undefined, runtime: string, bindings: PluginHostOptions): Promise<PluginHost> {
+    const options: PluginHostOptions = { ...bindings, count: name => notify(name, () => bindings.count(name)) }
     let { definitions, preferences } = await loadPluginSettings(path, runtime, options)
     let jobPython: string | undefined
     if (process.platform === 'win32' && definitions.some(p => !(p.builtinTools || p.builtinInput) || !preferences.disabled.has(p.id))) {
@@ -145,12 +146,18 @@ export class PluginHost {
     if (plugin.events.length > 8) plugin.events.pop()
   }
 
+  private authorized(plugin: PluginInstance, run: PluginRun | null, capability: PluginCapability): run is PluginRun {
+    return !this.closed && !!run?.ready && plugin.run === run && plugin.granted.includes(capability)
+  }
+
   // Internal read only. Never grant this action to operator RPC or model tools.
   async gameFrames(pair: boolean, signal: AbortSignal) {
     const plugin = this.plugins.find(p => p.builtinInput === 'vision')
-    const run = plugin?.run
-    if (!this.options.astraEnabled || this.closed || !plugin || !run?.ready) return null
-    const revision = this.visionRevision
+    if (!this.options.astraEnabled || !plugin) return null
+    const { run } = plugin
+    const permitted = () => this.authorized(plugin, run, 'admin.provide') && plugin.granted.includes('context.provide')
+    if (!run || !permitted() || signal.aborted) return null
+    const revision = run.inputRevision
     const started = performance.now()
     const result = await run.rpc.request({ type: 'admin.call', action: 'astraFrames', payload: pair }, signal)
     if (result?.type !== 'admin.result' || !result.ok || !isRecord(result.data)) return null
@@ -159,8 +166,8 @@ export class PluginHost {
         typeof age !== 'number' || !Number.isSafeInteger(age) || age < 0 ||
         !Array.isArray(images) || !images.length || images.length > (pair ? 2 : 1) ||
         images.some(s => typeof s !== 'string' || s.length > 600000 || !/^\/9j\/[A-Za-z0-9+/]+=*$/.test(s))) return null
-    const valid = () => !this.closed && !signal.aborted && plugin.run === run && run.ready &&
-      revision === this.visionRevision && performance.now() - started + age < 750
+    const valid = () => permitted() && !signal.aborted &&
+      revision === run.inputRevision && performance.now() - started + age < 750
     return valid() ? { images, scene, valid } : null
   }
 
@@ -168,18 +175,21 @@ export class PluginHost {
     if (this.closed) return { status: 'closed' }
     const plugin = this.plugins.find(p => p.id === id)
     if (!plugin) return { status: 'unknown' }
-    if (!plugin.admin?.actions.includes(action)) return { status: 'forbidden' }
+    const permitted = () => plugin.granted.includes('admin.provide') && plugin.admin?.actions.includes(action)
+    if (!permitted()) return { status: 'forbidden' }
     const { run } = plugin
     if (!run?.ready || this.pending?.id === id) return { status: 'not_ready' }
-    if (plugin.builtinInput === 'vision' && (action === 'begin' || action === 'stop')) {
-      if (action === 'begin' && isRecord(payload) && payload.backend === 'astra' && !this.options.astraEnabled)
-        return { status: 'ok', reply: { ok: false, error: '请先启用实验性 Astra 并配置模型和独立登录目录。' } }
-      this.visionRevision++
-    }
+    if (plugin.builtinInput === 'vision' && action === 'begin' && isRecord(payload) &&
+        payload.backend === 'astra' && !this.options.astraEnabled)
+      return { status: 'ok', reply: { ok: false, error: '请先启用实验性 Astra 并配置模型和独立登录目录。' } }
+    // Live reads can overtake a queued admin write. Invalidate reads on both sides of the change.
+    const changesInput = plugin.builtinInput && ['begin', 'stop', 'cancel', 'finish'].includes(action)
+    if (changesInput) run.inputRevision++
     const result = await run.rpc.request({ type: 'admin.call', action, payload }, signal)
+    if (changesInput && result?.type === 'admin.result' && result.ok) run.inputRevision++
     if (this.closed) return { status: 'closed' }
     if (result?.type === 'admin.busy') return { status: 'busy' }
-    if (result?.type !== 'admin.result' || plugin.run !== run || !run.ready) return { status: 'timeout' }
+    if (result?.type !== 'admin.result' || plugin.run !== run || !run.ready || !permitted()) return { status: 'timeout' }
     const { type, ...reply } = result
     if (plugin.builtinInput === 'vision' && action === 'status' && reply.ok) {
       const backends = this.options.astraEnabled ? ['cpu', 'gpu', 'astra'] : ['cpu', 'gpu']
@@ -277,7 +287,7 @@ export class PluginHost {
       },
     )
     const run: PluginRun = {
-      worker, handshake: null, stability: null, ready: false, eof: false, audioReadySent: false,
+      worker, handshake: null, stability: null, ready: false, eof: false, audioReadySent: false, inputRevision: 0,
       stageQueue: [], replyQueue: [], eventQueue: [], writing: false,
       rpc: new PluginRPC(
         () => void this.flushWrites(plugin, run),
@@ -361,9 +371,10 @@ export class PluginHost {
 
   // Observers and filters see the same original input. The scheduler owns arrival order.
   beforeEvent(
-    input: WorldEvent, config: Pick<Config, 'mentions' | 'keywords'>, replay = false, signal?: AbortSignal,
-  ): Promise<WorldEvent | null> | undefined {
-    if (this.closed) return
+    input: WorldEvent, config: ChatRules, replay = false, signal?: AbortSignal,
+    allowRewrite?: (tags: WorldEvent['tags']) => boolean,
+  ): Promise<() => WorldEvent | null> | undefined {
+    if (this.closed || signal?.aborted) return
     const { source, id, ts, nickname, text, tags, intensity } = input
     // A Web SC may use an upstream token as its fallback business ID.
     const publicId = tags.includes('sc') ? createHash('sha256').update(id).digest('hex') : normalizeEventId(id)
@@ -379,22 +390,23 @@ export class PluginHost {
           void this.flushWrites(plugin, run)
         }
       }
-      if (!replay && granted.includes('event.filter')) {
-        filters.push(run.rpc.request({ type: 'event.filter', event }, signal).then(result => ({ id: plugin.id, result })))
+      if (!replay && this.authorized(plugin, run, 'event.filter')) {
+        filters.push(run.rpc.request({ type: 'event.filter', event }, signal).then(result => ({ plugin, run, result })))
       }
     }
     if (!filters.length) return
-    return Promise.all(filters).then(results => {
+    return Promise.all(filters).then(results => () => {
       if (signal?.aborted) return null
       let replacement: WorldEvent | null = null
       let dropped = false
-      for (const { id, result } of results) {
-        if (result?.type !== 'event.result') continue
+      for (const { plugin, run, result } of results) {
+        if (result?.type !== 'event.result' || !this.authorized(plugin, run, 'event.filter')) continue
         if (result.action === 'drop') dropped = true
         if (result.action === 'replace') {
           const rewritten = rewriteChat(input, result.text, config)
-          if (!rewritten) this.options.count('plugin.' + id + '.event.filter.ignored')
-          replacement ??= rewritten
+          if (!rewritten || (allowRewrite && !allowRewrite(rewritten.tags)))
+            this.options.count('plugin.' + plugin.id + '.event.filter.ignored')
+          else replacement ??= rewritten
         }
       }
       if (dropped) {
@@ -409,26 +421,28 @@ export class PluginHost {
     const lookups = []
     for (const plugin of this.plugins) {
       const { run } = plugin
-      if (!run?.ready || !plugin.granted.includes('context.provide')) continue
+      if (!this.authorized(plugin, run, 'context.provide') || signal.aborted) continue
       // Both input plugins read only their short-lived caches, without viewer data.
       if (plugin.builtinInput === 'voice' && input.source === 'plugin:' + plugin.id) continue
+      const revision = run.inputRevision
       lookups.push(run.rpc.request({ type: 'context.request', text: plugin.builtinInput ? '' : input.text,
         tags: plugin.builtinInput ? [] : input.tags }, signal)
-        .then(result => {
-          if (result?.type !== 'context.result' || plugin.run !== run) return []
-          if (result.entries.length) plugin.context.hits++
-          else plugin.context.misses++
-          this.options.count(`plugin.${plugin.id}.context.${result.entries.length ? 'hit' : 'miss'}`)
-          return plugin.builtinInput ? { kind: plugin.builtinInput, text: result.entries[0] ?? '' } : result.entries
-        }))
+        .then(result => ({ plugin, run, result, revision })))
     }
     if (!lookups.length) return undefined
+    const results = await Promise.all(lookups)
+    if (signal.aborted) return []
     const entries: string[] = []
     let voice = '', vision = ''
-    for (const result of await Promise.all(lookups)) {
-      if (Array.isArray(result)) entries.push(...result)
-      else if (result.kind === 'voice') voice = result.text
-      else vision = result.text
+    for (const { plugin, run, result, revision } of results) {
+      if (result?.type !== 'context.result' || !this.authorized(plugin, run, 'context.provide')) continue
+      if (revision !== run.inputRevision) continue
+      if (result.entries.length) plugin.context.hits++
+      else plugin.context.misses++
+      this.options.count(`plugin.${plugin.id}.context.${result.entries.length ? 'hit' : 'miss'}`)
+      if (plugin.builtinInput === 'voice') voice = result.entries[0] ?? ''
+      else if (plugin.builtinInput === 'vision') vision = result.entries[0] ?? ''
+      else entries.push(...result.entries)
     }
     if (vision) {
       const screen = Array.from(vision).slice(0, 70)
@@ -450,14 +464,15 @@ export class PluginHost {
     const tools: ModelTool[] = []
     for (const plugin of this.plugins) {
       const { run } = plugin
-      if (!run?.ready || !plugin.tools) continue
+      if (!this.authorized(plugin, run, 'tool.provide') || !plugin.tools) continue
+      const available = () => this.authorized(plugin, run, 'tool.provide')
       for (const tool of plugin.tools) {
         tools.push({
-          ...tool, name: plugin.id + '__' + tool.name,
+          ...tool, name: plugin.id + '__' + tool.name, available,
           invoke: async (args, signal) => {
-            if (plugin.run !== run || !run.ready || this.closed) return null
+            if (!available() || signal.aborted) return null
             const reply = await run.rpc.request({ type: 'tool.call', name: tool.name, arguments: args }, signal)
-            return reply?.type === 'tool.result' ? reply.text : null
+            return reply?.type === 'tool.result' && !signal.aborted && available() ? reply.text : null
           },
         })
         if (tools.length === 16) return tools

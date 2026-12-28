@@ -317,11 +317,63 @@ test('only a real gate change wakes a full mixed window with no waiting replies'
   await coordinator.waitForActiveTurn()
 })
 
-for (const recover of [false, true]) test('released filter shares the SC deletion batch, recovery=' + recover, async t => {
+test('a nested input cannot close a due window before its SC is admitted', async t => {
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  const winners: string[] = []
+  const window: Window = observedWindow(new Metrics(), item => winners.push(item.selected.id), () => false,
+    undefined, event => event.id === 'paid' ? Promise.resolve(() => {
+      window.accept(chat('next', 'B', 'B'))
+      return event
+    }) : undefined)
+  window.accept(chat('seed', 'A', 'A'))
+  window.accept(makeEvent({ id: 'paid', tags: ['sc'] }))
+  now += budgetMs.arrivalToDecision
+  await Promise.resolve()
+  assert.deepEqual(winners, ['paid'])
+  window.flush()
+  assert.deepEqual(winners, ['paid', 'next'])
+})
+
+test('a nested input at the filter limit cannot overwrite an SC rejection', async () => {
+  const window: Window = observedWindow(new Metrics(), () => assert.fail('filtered input admitted'), () => false,
+    undefined, async event => {
+      if (event.id !== 'paid') return null
+      return () => {
+        window.accept(chat('next', 'B', 'B'))
+        return null
+      }
+    })
+  window.accept(makeEvent({ id: 'paid', tags: ['sc'] }))
+  for (let i = 1; i < 64; i++) window.accept(chat('q' + i, 'A', 'A'))
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(window.hasCandidates, false)
+})
+
+test('nested overflow preserves an SC rejection ready behind the pending head', async t => {
+  const metrics = new Metrics()
+  const winners: string[] = []
+  const pending = new Promise<never>(() => {})
+  const window = observedWindow(metrics, item => winners.push(item.selected.id), () => false,
+    undefined, event => event.id === 'paid' ? Promise.resolve(null) : pending)
+  t.after(() => window.close())
+  window.onActivity(() => window.accept(chat('nested', 'B', 'B')))
+  window.accept(chat('held', 'A', 'A'))
+  window.accept(makeEvent({ id: 'paid', tags: ['sc'] }))
+  for (let i = 2; i < 64; i++) window.accept(chat('q' + i, 'C', 'C'))
+  await Promise.resolve() // The SC rejection is ready while the head still waits.
+  window.accept(chat('overflow', 'D', 'D'))
+  window.flush()
+  assert.deepEqual(winners, ['held'])
+  assert.equal(metrics.counters.get('plugin.filter.overflow'), 1)
+})
+
+for (const recover of [false, true]) for (const trailing of [false, true])
+test(`released filter shares the SC deletion batch, recovery=${recover}, trailing=${trailing}`, async t => {
   const { coordinator, window, metrics, context } = await setupTurn(t, (req, res) => {
     assert.ok(recover)
     req.resume(); writeDelta(res, firstSentence); finishStream(res)
-  }, { beforeEvent: event => event.id === 'held' ? new Promise(() => {}) : Promise.resolve(event) })
+  }, { beforeEvent: event => event.id === 'held' || event.id === 'later' ? new Promise(() => {}) : Promise.resolve(event) })
   let now = 100_000
   t.mock.method(performance, 'now', () => now)
   await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
@@ -342,9 +394,13 @@ for (const recover of [false, true]) test('released filter shares the SC deletio
   window.accept(sc('held'))
   window.accept(sc('new'))
   for (let i = 1; i < initial.windowSize; i++) window.accept(chat('q' + i, 'u' + i, 'Q' + i))
+  if (trailing) window.accept(chat('later', 'later', 'later'))
   await new Promise<void>(resolve => setImmediate(resolve))
   now += 1_000
+  const advance = t.mock.method(coordinator['queue'], 'advance')
   coordinator.revokeEvents(['held', 'old0'])
+  assert.equal(advance.mock.callCount(), 0) // The due window must consume the deletion itself.
+  assert.equal(window.hasCandidates, trailing)
   const { waiting, recentPaid, current } = coordinator.operatorStatus
   assert.equal(waiting.length, recover ? 1 : replyLimits.pending)
   assert.equal(waiting.at(-1)?.nickname, recover ? 'A' : 'new')

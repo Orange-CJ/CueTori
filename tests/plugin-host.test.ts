@@ -18,7 +18,7 @@ import { loadPluginConfig, PluginHost } from '../server/PluginHost'
 import { StandaloneWSServer } from '../server/StandaloneWSServer'
 import { WorkerProcess } from '../server/WorkerProcess'
 import { baseSettings, makeDummyConfig, makeEvent } from './fixtures'
-import { observedWindow } from './fixtures/turn'
+import { deferred, observedWindow, waitingWindow } from './fixtures/turn'
 import { isChat, type PendingReply } from '../server/ReplyCandidates'
 import { PluginRPC } from '../server/PluginRPC'
 
@@ -666,14 +666,27 @@ test('vision worker opts in independently, receives Cosy gates and shares one co
     await restored.control('voice-input', 'enable')
     await until(() => restored.status().plugins.some(p => p.id === 'voice-input' && p.state === 'ready'))
     const voice = '🎤'.repeat(160), screen = '画面观察：' + '游'.repeat(64)
-    const replies = [voice, screen]
-    t.mock.method(PluginRPC.prototype, 'request', async (request: unknown) => {
+    const slow = deferred()
+    const stop = deferred()
+    const replies = [voice, screen, slow.promise.then(() => 'new voice'), 'old screen']
+    t.mock.method(PluginRPC.prototype, 'request', async (request: { type: string }) => {
+      if (request.type === 'admin.call') {
+        await stop.promise
+        return { type: 'admin.result', ok: true }
+      }
       assert.deepEqual(request, { type: 'context.request', text: '', tags: [] })
-      return { type: 'context.result', entries: [replies.shift()] }
+      return { type: 'context.result', entries: [await replies.shift()] }
     })
     const refs = await restored.references(makeEvent(), new AbortController().signal)
     assert.deepEqual(refs, ['🎤'.repeat(90) + '｜' + screen])
     assert.equal(Array.from(refs![0]).length, 160)
+    // A live read can pass a queued stop, then wait for another lookup past its acknowledgement.
+    const stopping = restored.adminCall(id, 'stop')
+    const reading = restored.references(makeEvent(), new AbortController().signal)
+    stop.resolve()
+    assert.equal((await stopping).status, 'ok')
+    slow.resolve()
+    assert.deepEqual(await reading, ['new voice'])
     await restored.control(id, 'disable')
     assert.deepEqual(JSON.parse(await readFile(join(runtime, 'plugins-voice.json'), 'utf8')), { enabled: true })
     assert.deepEqual(JSON.parse(await readFile(join(runtime, 'plugins-vision.json'), 'utf8')), { enabled: false })
@@ -1044,14 +1057,14 @@ test('event observers and filters get projected input, never raw UID or mutable 
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const config = makeDummyConfig()
   const chat = makeEvent()
-  assert.deepEqual(await host.beforeEvent(chat, config), {
+  assert.deepEqual((await host.beforeEvent(chat, config))?.(), {
     ...chat, text: '@主播 请问', tags: ['chat', 'mention', 'keyword'],
   })
   for (const tag of ['gift', 'sc', 'guard'] as const) {
     const paid = makeEvent({ tags: [tag], id: 'bilibili:12345:upstream-' + tag })
-    assert.deepEqual(await host.beforeEvent(paid, config), paid)
+    assert.deepEqual((await host.beforeEvent(paid, config))?.(), paid)
   }
-  assert.equal(await host.beforeEvent(makeEvent({ text: 'skip' }), config), null)
+  assert.equal((await host.beforeEvent(makeEvent({ text: 'skip' }), config))?.(), null)
   assert.equal(metrics.counters.get('drop.plugin_filter'), 1)
   assert.equal(metrics.counters.get('plugin.fixture.event.filter.ignored'), 3)
   assert.equal(metrics.counters.has('plugin.fixture.event.filter.timeout'), false)
@@ -1094,7 +1107,7 @@ test('hooks have a bounded wait, reject wrong/late replies and release pending c
   const event = makeEvent()
   const filter = host.beforeEvent(event, config)
   expire('event.filter')
-  assert.deepEqual(await filter, event)
+  assert.deepEqual((await filter)?.(), event)
   const lookup = (text: string) => host.references(makeEvent({ text }), new AbortController().signal)
   assert.deepEqual(await lookup('bad'), [])
   assert.equal(metrics.counters.get('plugin.fixture.context.request.invalid'), 1)
@@ -1138,6 +1151,34 @@ test('RPC backpressure does not accumulate stale requests or let one reply satis
   assert.equal(metrics.counters.get('reply.unmatched'), 1)
   assert.equal(rpc.next(), undefined)
   assert.equal(samples, 1)
+})
+
+test('deliver rewrites only while authorized, including a completed filter waiting in the FIFO', async t => {
+  const { host } = await hostFixture(t, ['event.filter'], [sendReady])
+  host.start()
+  await until(() => host.status().plugins[0].state === 'ready')
+  t.mock.method(PluginRPC.prototype, 'request', async () =>
+    ({ type: 'event.result', action: 'replace', text: '＠主播 hello' }))
+  const config = makeDummyConfig()
+  const original = makeEvent({ id: 'second', text: 'original' })
+  const limited = await host.beforeEvent(original, config, false, undefined, tags => !tags.includes('mention'))
+  assert.equal(limited?.(), original)
+  const rewritten = (await host.beforeEvent(original, config))?.()
+  assert.equal(rewritten?.id, original.id)
+  assert.ok(rewritten?.tags.includes('mention'))
+
+  const hold = deferred()
+  const { window, queue } = waitingWindow(undefined, (event, signal) => event.id === 'first'
+    ? hold.promise.then(() => null) : host.beforeEvent(event, config, false, signal))
+  window.accept(makeEvent({ id: 'first' }))
+  window.accept(original)
+  await delay(0)
+  assert.equal(await host.control('fixture', 'stop'), 'ok')
+  hold.resolve()
+  await delay(0)
+  window.flush()
+  assert.equal(queue.head?.selected, original)
+  assert.equal(queue.count, 1)
 })
 
 test('concurrent filters preserve arrival order and do not undo revocation, dedup or interrupt', async () => {

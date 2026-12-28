@@ -6,7 +6,7 @@ import {
   ViewerHistory, expiryAt, priority,
   strongerMessage, type PaidReply, type ChatCandidates,
 } from './ReplyCandidates'
-import { normalizeEventId, notify, notifyCount, notifyTrace, type BeforeEvent } from './types'
+import { normalizeEventId, notify, notifyCount, notifyTrace, type BeforeEvent, type FilterResult } from './types'
 
 export interface WindowBatch {
   id: string
@@ -30,7 +30,7 @@ interface PendingInput {
   abort?: AbortController
   original: WorldEvent
   arrived: number
-  result?: WorldEvent | null
+  result?: FilterResult | 'admitting'
 }
 
 // A viewer with several texts can contribute at most one. A single-text
@@ -89,6 +89,7 @@ class ChatBuffer {
   }
 }
 
+const filterLimit = 64
 const mixedIntervalMs = 50
 /** 输入已通过清洗边界；此类独占窗口、去重和旁路资格。 */
 export class Window {
@@ -145,16 +146,9 @@ export class Window {
     const slot: PendingInput = { original: event, arrived, abort }
     this.filtering.push(slot)
     notify('window.receive', () => this.metrics.traces.receive(event, paid))
-    if (this.filtering.length > 64) {
-      const oldest = this.filtering[0]
-      oldest.result = oldest.original
-      notifyCount(this.metrics, 'plugin.filter.overflow')
-      notifyTrace(this.metrics.traces, oldest.original, 'filter_overflow')
-      oldest.abort?.abort()
-      this.drainFilters()
-    }
+    if (this.filtering.length > filterLimit) this.drainFilters()
     if (abort?.signal.aborted) return
-    let check: Promise<WorldEvent | null> | undefined
+    let check: ReturnType<BeforeEvent>
     try {
       if (abort) check = this.beforeEvent!(event, abort.signal)
     } catch (error) {
@@ -166,19 +160,21 @@ export class Window {
       return this.drainFilters()
     }
     if (!abort.signal.aborted) notifyTrace(this.metrics.traces, event, 'filter_start')
-    const finish = (result: WorldEvent | null) => {
+    const finish = (result: FilterResult) => {
       if (abort.signal.aborted) return
       slot.result = result
       this.drainFilters()
       if (!this.hasCandidates) this.filtersEmpty?.()
     }
     void check.then(finish, error => {
-      if (!abort.signal.aborted) {
-        notifyTrace(this.metrics.traces, event, 'filter_error')
-        console.error('plugin.filter', String(error))
-      }
-      finish(event)
+      if (!abort.signal.aborted) finish(this.filterFailed(event, error))
     })
+  }
+
+  private filterFailed(event: WorldEvent, error: unknown): WorldEvent {
+    notifyTrace(this.metrics.traces, event, 'filter_error')
+    console.error('plugin.filter', String(error))
+    return event
   }
 
   private finishTrace(...args: Parameters<TurnDiagnostics['traces']['finish']>): void {
@@ -187,42 +183,66 @@ export class Window {
 
   // Withdrawing a held input can synchronously drain the entire filter backlog.
   private drainFilters(prepare = this.prepare): void {
-    while (this.filtering[0]?.result !== undefined) {
+    while (this.filtering.length) {
       const slot = this.filtering[0]
-      const { result, original, arrived } = slot
-      slot.result = undefined // A nested drain must wait for this admission.
-      if (!result) {
-        this.filtering.shift()
-        this.removed([original], 'filtered')
-        continue
+      if (slot.result === 'admitting') return // Only the outer call may close this batch.
+      const overflow = slot.result === undefined && this.filtering.length > filterLimit
+      const decision = overflow ? slot.original : slot.result
+      if (decision === undefined) break // A pending filter must not delay a due window.
+      slot.result = 'admitting'
+      try {
+        this.consumeFilter(slot, decision, overflow, prepare)
+      } finally {
+        slot.result = undefined // Never leave a reentry guard on the FIFO after an exception.
       }
-      if (slot.abort) {
-        this.inputs.adoptTrace(original, result)
-        notifyTrace(this.metrics.traces, result, 'filter_pass')
-      }
-      // A late timer must not extend an earlier window with the next arrival.
-      if (this.buffered && arrived - this.arrived >= budgetMs.arrivalToDecision) this.check('deadline', prepare)
-      if (this.filtering[0] !== slot) continue
-      const now = performance.now()
-      const rank = priority(result)
-      const expired = expiryAt(arrived, rank) <= now
-      const cooling = rank === 0 && this.isCoolingDown(result.uid, now)
-      let idle = false
-      if (!expired && !cooling) notify('window.activity', () => { idle = this.activityListener?.() === true })
-      if (this.filtering[0] !== slot) continue
-      this.filtering.shift()
-      if (expired) {
-        this.removed([result], 'expired')
-        notifyCount(this.metrics, 'drop.pending_expired')
-      } else if (cooling) {
-        this.finishTrace(result, 'recent_viewer')
-        notifyCount(this.metrics, 'drop.recent_viewer')
-      } else this.admit(result, arrived, rank, now, idle, prepare)
     }
     // Coalesce late results with the same original deadline. A later
     // arrival still closes the earlier window before it is admitted.
     if (this.buffered && performance.now() >= this.arrived + budgetMs.arrivalToDecision)
       this.check('deadline', prepare)
+  }
+
+  private consumeFilter(slot: PendingInput, decision: FilterResult, overflow: boolean, prepare: PrepareWindow): void {
+    const { original, arrived } = slot
+    if (overflow) {
+      notifyCount(this.metrics, 'plugin.filter.overflow')
+      notifyTrace(this.metrics.traces, original, 'filter_overflow')
+      slot.abort?.abort()
+    }
+    let result: WorldEvent | null
+    try {
+      result = typeof decision === 'function' ? decision() : decision
+    } catch (error) {
+      result = this.filterFailed(original, error)
+    }
+    if (this.filtering[0] !== slot) return
+    if (!result) {
+      this.filtering.shift()
+      this.removed([original], 'filtered')
+      return
+    }
+    if (slot.abort) {
+      this.inputs.adoptTrace(original, result)
+      notifyTrace(this.metrics.traces, result, 'filter_pass')
+    }
+    // A late timer must not extend an earlier window with the next arrival.
+    if (this.buffered && arrived - this.arrived >= budgetMs.arrivalToDecision) this.check('deadline', prepare)
+    if (this.filtering[0] !== slot) return
+    const now = performance.now()
+    const rank = priority(result)
+    const expired = expiryAt(arrived, rank) <= now
+    const cooling = rank === 0 && this.isCoolingDown(result.uid, now)
+    let idle = false
+    if (!expired && !cooling) notify('window.activity', () => { idle = this.activityListener?.() === true })
+    if (this.filtering[0] !== slot) return
+    this.filtering.shift()
+    if (expired) {
+      this.removed([result], 'expired')
+      notifyCount(this.metrics, 'drop.pending_expired')
+    } else if (cooling) {
+      this.finishTrace(result, 'recent_viewer')
+      notifyCount(this.metrics, 'drop.recent_viewer')
+    } else this.admit(result, arrived, rank, now, idle, prepare)
   }
   // Detach the batch and register all receipts before waking observers or abort listeners.
   private removed(events: WorldEvent[], reason: Removal): void {

@@ -144,6 +144,8 @@ try {
 
 清单中的每个插件项只接受 `manifest`、`grant`、`interpreter`、`tools` 和 `adminActions`。未知字段、重复或未知的工具名或管理操作会导致该项被跳过，插件页显示错误。清单中的 `manifest` 相对清单解析，入口相对插件声明所在目录解析。解释器请用绝对路径或 PATH 命令，内核启动进程时以插件目录为工作目录，解释器不会按清单目录补全。插件须保持 stdout 打开，意外 EOF 会撤下该进程的能力并进入有限重试。
 
+输入过滤在按到达顺序取用时核对授权。资料和模型工具在同批请求完成时核对。停用、重启、撤权或进程退出后，旧结果不参与裁决，仍有效的同批回复继续生效。已发送的内容无法追回。
+
 内核给每个插件进程设置 `VTUBER_PLUGIN_DATA_DIR`，值为 `<运行目录>/plugins/<插件 ID>` 的绝对路径。插件按需创建目录。这个约定不会限制进程的系统权限，仍应只加载可信代码。独立运行梗百科且未指定该变量时只能查询。
 
 Windows 下，内核用配置的 `python` 启动[监督进程](../workers/plugin-job.py)，每代插件各占一个 [Job Object](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)。监督进程只使用标准库。清单中的 `interpreter` 仍决定插件用哪个可执行文件，面板显示该入口进程的 PID。插件直接使用原来的 JSONL 管道。Python 预检失败或无法加入 Job 时，不启动未受监督的插件。

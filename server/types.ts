@@ -3,7 +3,9 @@ import type { TurnDiagnostics, TurnTrace } from './turn/diagnostics'
 
 export type Submit = (event: Payload<ServerPayloads>, audience?: 'stage' | 'operator' | 'all') => void
 export type Prompt = readonly Message[]
-export type BeforeEvent = (event: WorldEvent, signal: AbortSignal) => Promise<WorldEvent | null> | undefined
+// An asynchronous filter can defer its decision until the input reaches the head of the FIFO.
+export type FilterResult = WorldEvent | null | (() => WorldEvent | null)
+export type BeforeEvent = (event: WorldEvent, signal: AbortSignal) => Promise<FilterResult> | undefined
 
 // Call before dispatch with a stable, opaque conversation key. False requires a fresh thread.
 export type AttachProviderSession = (session: object, reused: boolean) => boolean
