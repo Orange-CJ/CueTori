@@ -58,6 +58,32 @@ test('Astra routes chat, current game UI and changes separately', () => {
     [1, 1, 1, 1, 2])
 })
 
+test('SC routing and long-question thinking use the same body as the prompt', async t => {
+  const seen: unknown[] = []
+  const turn = await setupTurn(t, () => assert.fail('unexpected HTTP'), {
+    thinking: 'disabled',
+    replyProvider: {
+      firstClauseChars: 7, ready: true, recover: () => Infinity, invalidate() {},
+      async *stream(prompt, selected) {
+        const { text, price } = JSON.parse(prompt.at(-1)!.content).selected
+        seen.push([text, price, selected, gameRoute(selected!, ['30'])])
+        yield { type: 'text', delta: firstSentence }
+        yield { type: 'done', finishReason: 'stop' }
+      },
+    },
+  })
+  turn.coordinator.currentSettings.longQuestionLow = true
+  const assemble = t.mock.method(turn.context, 'assemble')
+  const bodies = ['为什么' + '啊'.repeat(67), '为什么' + '啊'.repeat(77)]
+  for (const [i, text] of bodies.entries()) {
+    await turn.start(makeEvent({ id: 'sc-' + i, uid: String(i + 1), tags: ['sc'],
+      text: '醒目留言(¥30):' + text, paidMessage: { text, price: 30 } }))
+    await turn.coordinator.waitForActiveTurn()
+  }
+  assert.deepEqual(assemble.mock.calls.map(call => call.arguments[2].thinking), ['disabled', 'low'])
+  assert.deepEqual(seen, bodies.map(body => [body, 30, body, 0]))
+})
+
 test('Astra requires opt-in, an explicit model and literal game keywords', async t => {
   const env = { VTUBER_ASTRA_HOME: await fixtureDir(t), VTUBER_ASTRA_MODEL: 'fixture-vision',
     VTUBER_ASTRA_KEYWORDS: ' 星海，ＭＯＯＮ, a+b, ' }

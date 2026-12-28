@@ -584,7 +584,7 @@ test('equal-time gift overflow uses original member order after packing', async 
   t.mock.method(performance, 'now', () => 100_000)
   for (let i = 0; i < 4; i++) window.accept(makeEvent({ id: 'sc' + i, tags: ['sc'] }))
   window.flush()
-  const gift = (id: string, uid: string) => window.accept({ ...chat(id, uid, '送出 花 ×1'), tags: ['gift'] })
+  const gift = (id: string, uid: string) => window.accept(makeEvent({ id, uid, nickname: uid, text: '送出 花 ×1', tags: ['gift'] }))
   for (let i = 1; i <= 63; i++) gift('a' + i, 'A')
   window.flush()
   gift('a64', 'A')

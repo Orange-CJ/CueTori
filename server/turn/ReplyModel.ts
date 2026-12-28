@@ -3,7 +3,7 @@ import { LLMStreamWorker, type LlmEndpoint } from '../LLMStreamWorker'
 import { llmToolsEnabled } from '../LlmEndpoint'
 import { TurnWatchdog } from '../TurnWatchdog'
 import type { Window } from '../Window'
-import { notify, notifyTrace, readDiagnostic, viewerKind, type RequestProgress } from '../types'
+import { notify, notifyTrace, readDiagnostic, viewerKind, viewerText, type RequestProgress } from '../types'
 import type { ReplyOutput } from './ReplyOutput'
 import type { ActiveTurn, ReplyContext, ReplyDeps, ReplyHost } from './types'
 
@@ -142,7 +142,7 @@ export class ReplyModel {
       const worker = key ? new LLMStreamWorker(key, snapshot, modelAbort.signal, this.llmEndpoint, progress, tools) : null
       this.requestPhase = 'requesting'
       const selectedText = replyProvider && decision.kind !== 'idle' && ['chat', 'sc'].includes(viewerKind(decision.selected))
-        ? decision.selected.text : undefined
+        ? viewerText(decision.selected) : undefined
       notifyTrace(traces, decision.id, replyProvider ? 'astra' : 'http')
       const explicit = turn.promptSources!
       const stream = replyProvider ? replyProvider.stream(prompt, selectedText, modelAbort.signal, progress, {

@@ -1,10 +1,9 @@
-import { initial, type WorldEvent } from '../contracts/index'
+import { giftText, initial, type WorldEvent } from '../contracts/index'
 import type { TurnTrace } from './turn/diagnostics'
 import { ChatCandidates, sameViewer } from './ReplyCandidates'
 import { normalizeEventId, notify } from './types'
 
 const maxGiftMembers = 64
-const giftPattern = /^送出 (.+) ×(\d+)$/u
 type Arrival = { received: number; order: number }
 type Member = Arrival & { event: WorldEvent }
 
@@ -74,13 +73,14 @@ export class InputRegistry {
   private merge(prev: WorldEvent, next: WorldEvent, keys: readonly string[]): WorldEvent | null {
     if (!sameViewer(prev, next) || !prev.tags.includes('gift') || !next.tags.includes('gift')) return null
     if (keys.length > maxGiftMembers) return null
-    const a = prev.text.match(giftPattern)
-    const b = next.text.match(giftPattern)
-    if (!a || !b || a[1] !== b[1]) return null
-    const count = Number(a[2]) + Number(b[2])
-    if (!Number.isSafeInteger(count) || count <= 0) return null
-    const merged = { ...next, tags: [...new Set([...prev.tags, ...next.tags])], text: `送出 ${a[1]} ×${count}` }
-    return merged
+    const a = prev.gift, b = next.gift
+    if (!a || !b || prev.source !== next.source || a.room !== b.room || a.id !== b.id) return null
+    // Older packets may lack a product ID on both sides. Never guess a missing ID.
+    if (a.id === undefined && (!a.name || a.name !== b.name)) return null
+    const count = a.count + b.count
+    if (!Number.isSafeInteger(count)) return null
+    const gift = { ...b, count }
+    return { ...next, gift, tags: [...new Set([...prev.tags, ...next.tags])], text: giftText(gift) }
   }
 
   combine(first: WorldEvent, event: WorldEvent): WorldEvent | null {

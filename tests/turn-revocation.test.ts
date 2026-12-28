@@ -379,7 +379,7 @@ test('P2-4: SuperChat deletion revokes queued and in-window events across Web, B
     await once(turn.notices, 'speak_done', { signal: AbortSignal.timeout(3000) })
   }
   await new Promise(resolve => setTimeout(resolve, 30))
-  assert.deepEqual(seenPrompts, ['正在播的弹幕', '醒目留言(¥100):正常保留的SC'])
+  assert.deepEqual(seenPrompts, ['正在播的弹幕', '正常保留的SC'])
   assert.equal(turn.metrics.counters.get('sc.deleted'), 2)
 
   // ReplayInput triggers onRevoke for recorded delete frames

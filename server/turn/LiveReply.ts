@@ -3,7 +3,7 @@ import type { MemoryChatPair, OperatorDiagnostics, TurnMetrics, TurnTiming } fro
 import { ContentSafetyFilter } from '../ContentSafety'
 import type { TTSPipeline } from '../TTSPipeline'
 import type { Window } from '../Window'
-import { notify, notifyTrace, readDiagnostic, viewerKind } from '../types'
+import { notify, notifyTrace, readDiagnostic, viewerKind, viewerText } from '../types'
 import { ReplyModel, type ReplyRequest } from './ReplyModel'
 import { ReplyOutput } from './ReplyOutput'
 import { decideReply, shouldRetryPaid, type ReplySettlement } from './ReplySettlement'
@@ -55,8 +55,9 @@ export class LiveReply {
     const settings = structuredClone(this.preferences.settings)
     // Answer the selected message even if the queue outlived its discussion.
     const selectedInDiscussion = decision.arrived >= this.preferences.discussionStartedAt
+    const question = viewerText(decision.selected)
     if (settings.longQuestionLow && settings.thinking === 'disabled' &&
-        Array.from(decision.selected.text).length >= 80 && /为什么|推导|算一下/u.test(decision.selected.text)) {
+        Array.from(question).length >= 80 && /为什么|推导|算一下/u.test(question)) {
       settings.thinking = 'low'
     }
     return { settings, selectedInDiscussion, session }
@@ -78,7 +79,7 @@ export class LiveReply {
           id: decision.id,
           eventId: decision.selected.id,
           kind: decision.kind === 'idle' ? 'idle' : viewerKind(decision.selected),
-          ask: decision.kind === 'idle' ? '（直播间安静暖场）' : decision.selected.text,
+          ask: decision.kind === 'idle' ? '（直播间安静暖场）' : viewerText(decision.selected),
           nickname: decision.kind === 'idle' ? '暖场' : decision.selected.nickname,
           said,
           delivery,

@@ -524,6 +524,7 @@ export async function runLatencyAcceptance(options: LatencyAcceptanceOptions = {
             ts: Date.now(),
             intensity: 0.9,
             tags: ['gift'],
+            gift: { room: '1', name: '星愿', count: 1 },
             uid: `pgift-${i}`,
             nickname: '氪金观众',
             text: '送出 星愿 ×1',

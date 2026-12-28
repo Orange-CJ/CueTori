@@ -54,6 +54,7 @@ export const normalizeEventId = (id: string): string => clip(id, 200)
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
+export const viewerText = (event: WorldEvent): string => event.paidMessage?.text ?? event.text
 export function viewerKind(event: WorldEvent): ReplyItem['kind'] {
   return event.tags.includes('sc') ? 'sc' : event.tags.includes('guard') ? 'guard'
     : event.tags.includes('gift') || event.tags.includes('free_gift') ? 'gift' : 'chat'

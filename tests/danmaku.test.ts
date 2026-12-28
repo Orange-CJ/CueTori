@@ -270,6 +270,49 @@ function webGift(id: string, uid: string, coins: object, giftName = '辣条') {
   }, 1, 'bilibili', '123', makeDummyConfig())!
 }
 
+test('Web gift dedup preserves different products and paid status without a transaction ID', () => {
+  const gold = { coin_type: 'gold', total_coin: 100, timestamp: 1, giftId: 1 }
+  const paid = webGift('', '1', gold)
+  const metrics = new Metrics()
+  const { window, queue } = waitingWindow(metrics)
+  window.accept(webGift('', '1', { ...gold, coin_type: 'silver' }))
+  window.accept(paid)
+  window.accept(webGift('', '1', { ...gold, giftId: 2 }))
+  window.accept(webGift('', '1', { ...gold, giftId: undefined }))
+  window.accept(webGift('', '1', { ...gold, tid: undefined }))
+  window.flush()
+  assert.equal(metrics.counters.get('drop.duplicate_id'), 1)
+  assert.equal(queue.count, 3)
+  assert.equal(queue.head?.selected.id, paid.id)
+  window.close()
+  assert.equal(webGift('tx', '1', { ...gold, id: 'other' }).id, 'bilibili:123:tx')
+  for (const tid of ['', '  ']) {
+    assert.equal(webGift(tid, '1', { ...gold, id: 'a' }).id, 'bilibili:123:a')
+    assert.equal(webGift(tid, '1', { ...gold, id: 'b' }).id, 'bilibili:123:b')
+  }
+})
+
+test('paid gifts merge by source, room, viewer and product, independent of display text', () => {
+  const coin = { coin_type: 'gold', total_coin: 100 }
+  const product = { ...coin, giftId: '9007199254740993' }
+  const first = webGift('a', '1', product)
+  const second = webGift('b', '1', product, '新名称')
+  const combine = (a: WorldEvent, b: WorldEvent) => {
+    const inputs = observedWindow(new Metrics(), () => {}, () => false).inputs
+    inputs.accept(a, true, 0)
+    inputs.accept(b, true, 0)
+    return inputs.combine(a, b)
+  }
+  assert.equal(combine(first, { ...second, text: 'custom' })?.gift?.count, 2)
+  assert.equal(combine(first, webGift('c', '1', { ...coin, gift_id: '9007199254740992' })), null)
+  assert.equal(combine(first, webGift('d', '1', coin)), null)
+  assert.equal(combine(first, { ...second, source: 'other' }), null)
+  assert.equal(combine(first, { ...second, gift: { ...second.gift!, room: '456' } }), null)
+  assert.equal(combine(first, { ...second, uid: '2' }), null)
+  assert.equal(combine(first, { ...second, tags: ['free_gift'] }), null)
+  assert.equal(combine(webGift('e', '1', coin), webGift('f', '1', coin))?.gift?.count, 2)
+})
+
 test('an expired filter result does not interrupt idle speech or trigger a filler', async t => {
   let now = 100_000
   t.mock.method(performance, 'now', () => now)
