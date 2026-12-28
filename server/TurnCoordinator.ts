@@ -122,7 +122,11 @@ export class TurnCoordinator {
         if (!key && !this.deps.replyProvider) this.deps.metrics.faults.add('llm_http')
         return key
       },
-      refreshPeers: decision => this.queue.refreshPeers(decision),
+      refreshInputs: turn => {
+        const peers = this.queue.refreshPeers(turn.decision)
+        if (deps.context.isEventRevoked(turn.decision.selected.id)) this.revokeActive(turn)
+        return peers
+      },
       authFailed: () => {
         this.httpAuthBlocked = true
         if (this.llmAuthBlocked) {
@@ -558,40 +562,41 @@ export class TurnCoordinator {
     return true
   }
 
-  revokeEvents = (ids: readonly string[]): void => {
-    const idSet = new Set(ids.filter(Boolean))
-    if (idSet.size === 0) return
-    // A filter release may complete several windows synchronously. Redact
-    // history before inserting new receipts, and publish only the final frame.
+  revokeEvents = (ids: readonly string[]) => {
+    const outer = this.revoking
     this.revoking = true
+    let result
     try {
-      this.applyRevocation(idSet)
+      result = this.deps.context.revoke(ids)
+      if (result.added.size) this.applyRevocation(result.added, result.removed)
     } finally {
-      this.revoking = false
+      this.revoking = outer
     }
-    this.publishOperatorStatus()
+    if (result.added.size) this.publishOperatorStatus()
+    return result
   }
 
-  private applyRevocation(idSet: Set<string>): void {
+  private revokeActive(turn: ActiveTurn): number {
+    // Stopping playback does not acknowledge a deletion. Count it once, even during cutoff.
+    if (turn.revoked) return 0
+    turn.revoked = true
+    this.queue.recordOutcome(turn.decision.selected, 'revoked')
+    this.interrupt('operator')
+    return 1
+  }
+
+  private applyRevocation(idSet: Set<string>, historyRemoved: number): void {
     const rawIds = [...idSet]
-    for (const id of rawIds) idSet.add(normalizeEventId(id))
     const corrected = this.queue.revokeReceipts(idSet)
     const matchesId = (id: string) => idSet.has(normalizeEventId(id))
     const now = performance.now()
     if (this.active) this.queue.refreshPeers(this.active.decision, matchesId)
-    const historyRemoved = this.deps.context.revoke(idSet)
     this.deps.replyProvider?.invalidate()
     let activeRemoved = 0
     const context = this.active?.promptSources
     const stale = context && (context.unattributedSummary || [...idSet].some(id => context.events.has(id)))
     if (this.active !== null && matchesId(this.active.decision.selected.id)) {
-      // Stopping playback does not acknowledge a deletion. Count the first withdrawal, even during cutoff.
-      if (!this.active.revoked) {
-        this.active.revoked = true
-        this.queue.recordOutcome(this.active.decision.selected, 'revoked')
-        activeRemoved = 1
-      }
-      this.interrupt('operator')
+      activeRemoved = this.revokeActive(this.active)
     } else if (this.active !== null && stale) {
       // Even an already interrupted reply can still commit its confirmed, partial audio.
       this.active.sourceRevoked = true

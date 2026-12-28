@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import type { PersistedMemory } from './ContextManager'
 import type { Metrics } from './Metrics'
+import { notify } from './types'
 
 const saveDelayMs = 500
 const maxFailures = 5
@@ -8,7 +9,7 @@ const maxFailures = 5
 export class MemoryWriter {
   private revision = 0
   private saved = 0
-  private pending: PersistedMemory | null = null
+  private pending: { snapshot: PersistedMemory; onSaved?: () => void } | null = null
   private active: { revision: number; done: Promise<boolean> } | null = null
   private queued: Promise<boolean> | null = null
   private timer: ReturnType<typeof setTimeout> | null = null
@@ -22,9 +23,9 @@ export class MemoryWriter {
     return { lastSavedAt: this.lastSavedAt, pending: this.pending !== null, failures: this.failures }
   }
 
-  schedule = (state: PersistedMemory): void => {
+  schedule = (snapshot: PersistedMemory, onSaved?: () => void): void => {
     this.revision++
-    this.pending = state
+    this.pending = { snapshot, onSaved }
     if (this.failures >= maxFailures) this.failures = 0
     this.scheduleTimer()
   }
@@ -58,27 +59,28 @@ export class MemoryWriter {
     const revision = this.revision
     // Attribute the result only to turns actually present in this write, even if
     // a newer snapshot was scheduled while the atomic replacement was in flight.
-    const snapshot = this.pending
+    const { snapshot, onSaved } = this.pending
     const report = (saved: boolean) => {
       for (const pairs of [snapshot.history, snapshot.pendingSummary])
-        for (const pair of pairs ?? []) this.metrics.traces.memoryResult(pair.id, saved)
+        for (const pair of pairs ?? []) notify('memory.trace', () => this.metrics.traces.memoryResult(pair.id, saved))
     }
     const done = this.save(snapshot).then(
       () => {
-        report(true)
         this.saved = revision
         this.lastSavedAt = Date.now()
         if (this.revision === revision) this.pending = null
         this.failures = 0
+        onSaved?.()
         this.metrics.clearFaultSource('config_io', 'memory_save')
         this.metrics.clearFaultSource('config_io', 'memory_load')
+        report(true)
         return true
       },
       error => {
-        report(false)
         this.failures++
         this.metrics.setFaultSource('config_io', 'memory_save')
         console.error('memory.save', String(error))
+        report(false)
         return false
       }
     ).finally(() => {

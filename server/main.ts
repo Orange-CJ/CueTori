@@ -198,8 +198,12 @@ const inputManager = new DanmakuInputManager({
   get recorder() { return recorder },
   onEvent: acceptEvent,
   onRevoke: ids => {
-    coordinator.revokeEvents(ids)
-    void memory.force()
+    const { rejected, needsSave } = coordinator.revokeEvents(ids)
+    if (rejected.size) {
+      metrics.count('sc.revoke_rejected', rejected.size)
+      console.error(JSON.stringify({ type: 'sc.revoke_rejected', reason: 'capacity', count: rejected.size }))
+    }
+    if (needsSave) void memory.force()
   },
   blivechatConfigPath,
   replay,

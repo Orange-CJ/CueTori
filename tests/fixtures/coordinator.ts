@@ -81,7 +81,7 @@ export async function setupCoordinator(
     idleIntervalOverrideMs: options.idleIntervalOverrideMs,
   })
 
-  const window = new Window(metrics, coordinator.schedule, coordinator.canTriggerFiller)
+  const window = new Window(metrics, coordinator.schedule, coordinator.canTriggerFiller, context.isEventRevoked)
   t.after(() => {
     window.close()
     coordinator.close()

@@ -128,7 +128,7 @@ export class Window {
   }
   private get buffered() { return this.chat.size > 0 || this.paid.length > 0 }
   accept(event: WorldEvent): void {
-    if (event.tags.includes('sc') && this.isEventRevoked(event.id)) {
+    if (this.isEventRevoked(event.id)) {
       this.metrics.traces.receive(event, priority(event) >= 3, 'revoked')
       this.metrics.count('drop.revoked')
       return

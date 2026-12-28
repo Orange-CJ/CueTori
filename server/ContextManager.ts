@@ -9,7 +9,7 @@ import type {
   WorldEvent,
 } from '../contracts/index'
 import type { ChatPair, Prompt } from './types'
-import { clip, isRecord, normalizeEventId, SummaryAuthError, SummaryUnavailable, viewerKind } from './types'
+import { clip, isRecord, normalizeEventId, notify, SummaryAuthError, SummaryUnavailable, viewerKind } from './types'
 import { formatSummary, layeredLimit, legacySummaryLimit, parseSummary, summarySections, validSummary } from '../contracts/summary'
 import { SummaryFormatError } from './Summary'
 import { summaryBatch } from './SummaryFilter'
@@ -60,7 +60,7 @@ export class ContextManager {
   private discussionRevision = 0
   private pending: ChatPair[] = []
   private readonly profiles: ViewerProfiles
-  private revokedEventIds = new Set<string>()
+  private readonly revocations = new Map<string, { saved: boolean }>()
   private summary = ''
   private summarizedEventIds = new Set<string>()
   private hasUnattributedSummary = false
@@ -74,7 +74,7 @@ export class ContextManager {
   droppedSummaryPairs = 0
   constructor(
     private readonly summarize: ((old: string, batch: readonly ChatPair[], signal: AbortSignal, compact?: boolean) => Promise<string>) | null,
-    private readonly onDirty: (state: PersistedMemory) => void = () => {},
+    private readonly onDirty: (state: PersistedMemory, onSaved: () => void) => void = () => {},
     private readonly viewerProfiles: ViewerProfileOptions = { enabled: false, ttlDays: initial.viewerProfileTtlDays },
     private readonly shutdownSignal?: AbortSignal,
     private readonly onChange: (dirty: MemoryDirtyPayload) => void = () => {}
@@ -91,11 +91,19 @@ export class ContextManager {
 
   private notifyChange(): void {
     this.memoryVersion++
-    this.onChange(this.getDirtyPayload())
+    notify('memory.dirty', () => this.onChange(this.getDirtyPayload()))
+  }
+
+  private persist(): void {
+    // Confirm only records in this snapshot. A later reuse of the same key has a different record.
+    const pending = [...this.revocations.values()].filter(mark => !mark.saved)
+    this.onDirty(this.exportState(), () => {
+      for (const mark of pending) mark.saved = true
+    })
   }
 
   private persistAndNotify(): void {
-    this.onDirty(this.exportState())
+    this.persist()
     this.notifyChange()
   }
 
@@ -123,7 +131,7 @@ export class ContextManager {
       droppedSummaryPairs: this.droppedSummaryPairs,
       profileCount: this.profiles.count(now),
       profileLimit: initial.profileLimit,
-      revokedCount: this.revokedEventIds.size,
+      revokedCount: this.revocations.size,
       revokedLimit: maxRevokedEventIds,
     }
   }
@@ -217,8 +225,8 @@ export class ContextManager {
         if (this.activeBatch !== null) {
           if (this.activeBatch.some(item => item.id === command.id)) {
             const remaining = this.activeBatch.filter(item => item.id !== command.id)
-            this.invalidateInFlightSummary()
             this.activeBatch = remaining.length > 0 ? remaining : null
+            this.invalidateInFlightSummary()
             this.persistAndNotify()
             void this.drain()
             return { ok: true, message: '已删除压缩批次中的该轮对话' }
@@ -266,7 +274,7 @@ export class ContextManager {
       schemaVersion: 1,
       summary: this.summary,
       ...this.profiles.exportState(),
-      ...(this.revokedEventIds.size > 0 ? { revokedEventIds: [...this.revokedEventIds] } : {}),
+      ...(this.revocations.size > 0 ? { revokedEventIds: [...this.revocations.keys()] } : {}),
       ...(!this.hasUnattributedSummary && this.summarizedEventIds.size > 0
         ? { summarizedEventIds: [...this.summarizedEventIds] }
         : {}),
@@ -335,9 +343,15 @@ export class ContextManager {
     }
     const data = raw
     if (Array.isArray(data.revokedEventIds)) {
-      for (const id of data.revokedEventIds) {
-        if (typeof id === 'string' && id) this.rememberRevoked(id)
+      const restored = new Set<string>()
+      const available = maxRevokedEventIds - this.revocations.size
+      for (let i = data.revokedEventIds.length - 1; i >= 0 && restored.size < available; i--) {
+        const rawId = data.revokedEventIds[i]
+        if (typeof rawId !== 'string' || !rawId) continue
+        const id = normalizeEventId(rawId)
+        if (!this.revocations.has(id)) restored.add(id)
       }
+      for (const id of [...restored].reverse()) this.revocations.set(id, { saved: true })
     }
     if (typeof data.summary === 'string') {
       this.summary = restoreSummary(data.summary)
@@ -394,6 +408,7 @@ export class ContextManager {
   commit(pair: ChatPair, viewerUid: string | null = null,
     live?: { settings: Readonly<Settings>; others: readonly WorldEvent[]; selectedInDiscussion?: boolean }): void {
     if (!pair.said.trim() && pair.delivery !== 'caption_only' && pair.delivery !== 'unconfirmed') return
+    if (pair.eventId && this.isEventRevoked(pair.eventId)) return
     const eventId = pair.eventId ? normalizeEventId(pair.eventId) : null
     const saved = {
       ...pair,
@@ -422,33 +437,57 @@ export class ContextManager {
     }
     const recordViewer = this.viewerProfiles.enabled && pair.ending === 'done' && viewerUid !== null
     if (recordViewer) this.profiles.record(viewerUid, pair.ask, eventId)
-    if (recordViewer || this.viewerProfiles.persistHistory) this.onDirty(this.exportState())
+    if (recordViewer || this.viewerProfiles.persistHistory) this.persist()
     this.notifyChange()
     void this.drain()
   }
 
-  private rememberRevoked(id: string): boolean {
-    const normalizedId = normalizeEventId(id)
-    const existed = this.revokedEventIds.delete(normalizedId)
-    this.revokedEventIds.add(normalizedId)
-    if (this.revokedEventIds.size > maxRevokedEventIds) {
-      this.revokedEventIds.delete(this.revokedEventIds.keys().next().value!)
-    }
-    return !existed
+  revocationStatus(id: string): 'pending' | 'saved' | undefined {
+    const mark = this.revocations.get(normalizeEventId(id))
+    return mark && (mark.saved ? 'saved' : 'pending')
   }
 
-  isEventRevoked = (id: string): boolean => this.revokedEventIds.has(normalizeEventId(id))
+  isEventRevoked = (id: string): boolean => this.revocationStatus(id) !== undefined
 
-  revoke(eventIds: ReadonlySet<string>): number {
-    const normalizedIds = new Set<string>()
-    for (const id of eventIds) {
-      if (id) normalizedIds.add(normalizeEventId(id))
+  revoke(eventIds: Iterable<string>) {
+    const targets = new Set<string>()
+    for (const id of eventIds) if (id) targets.add(normalizeEventId(id))
+
+    // Reserve existing targets for the entire batch. Scan the eviction order at most once.
+    const evictable: string[] = []
+    if (this.revocations.size + targets.size > maxRevokedEventIds) {
+      for (const [id, mark] of this.revocations)
+        if (mark.saved && !targets.has(id)) evictable.push(id)
     }
-    if (normalizedIds.size === 0) return 0
-    let addedRevoked = 0
-    for (const id of normalizedIds) {
-      if (this.rememberRevoked(id)) addedRevoked++
+    let next = 0
+    let needsSave = false
+    const added = new Set<string>()
+    const rejected = new Set<string>()
+    for (const id of targets) {
+      const known = this.revocations.get(id)
+      if (known) {
+        this.revocations.delete(id)
+        this.revocations.set(id, known)
+        needsSave ||= !known.saved
+        continue
+      }
+      if (this.revocations.size === maxRevokedEventIds) {
+        const oldest = evictable[next++]
+        if (oldest === undefined) {
+          rejected.add(id)
+          continue
+        }
+        this.revocations.delete(oldest)
+      }
+      this.revocations.set(id, { saved: false })
+      added.add(id)
+      needsSave = true
     }
+    const removed = added.size ? this.removeRevoked(added) : 0
+    return { added, rejected, needsSave, removed }
+  }
+
+  private removeRevoked(normalizedIds: ReadonlySet<string>): number {
     const keep = (item: ChatPair) => item.eventId === undefined || !normalizedIds.has(item.eventId)
     const before = this.history.length + this.pending.length
     this.history = this.history.filter(keep)
@@ -476,15 +515,16 @@ export class ContextManager {
       const removedFromActive = this.activeBatch.length - cleanBatch.length
       if (removedFromActive > 0 || summaryCleared) {
         removed += removedFromActive
-        this.invalidateInFlightSummary()
         const requeued = [...cleanBatch, ...this.pending]
         this.activeBatch = requeued.length >= initial.summaryBatch ? requeued.splice(0, initial.summaryBatch) : null
         this.pending = requeued
+        // An abort listener can synchronously withdraw another member of this batch.
+        this.invalidateInFlightSummary()
         void this.drain()
       }
     }
 
-    if (addedRevoked > 0 || removed > 0) this.persistAndNotify()
+    this.persistAndNotify()
     return removed
   }
 
@@ -513,6 +553,7 @@ export class ContextManager {
     this.notifyChange()
     let text: string | undefined
     try {
+      request.signal.throwIfAborted()
       const old = this.summary
       let result: string
       try {
@@ -562,28 +603,29 @@ export class ContextManager {
             })
           )
         }
-        if (this.viewerProfiles.persistHistory) this.onDirty(this.exportState())
+        if (this.viewerProfiles.persistHistory) this.persist()
         if (this.activeBatch !== null) return
       }
     } finally {
       this.summaryRequest = null
-      this.notifyChange()
-    }
-    if (text !== undefined && !request.signal.aborted && !this.shutdownSignal?.aborted) {
-      this.activeBatch = null
-      this.activeBatchFailures = 0
-      this.summary = text
-      if (!this.hasUnattributedSummary) {
-        for (const item of forModel) {
-          if (item.eventId) this.summarizedEventIds.add(item.eventId)
-          if (!item.eventId || this.summarizedEventIds.size > maxSummaryEventIds) {
-            this.summarizedEventIds.clear()
-            this.hasUnattributedSummary = true
-            break
+      // A completion observer can revoke a source. Publish only after the batch is settled.
+      if (text !== undefined && !request.signal.aborted && !this.shutdownSignal?.aborted) {
+        this.activeBatch = null
+        this.activeBatchFailures = 0
+        this.summary = text
+        if (!this.hasUnattributedSummary) {
+          for (const item of forModel) {
+            if (item.eventId) this.summarizedEventIds.add(item.eventId)
+            if (!item.eventId || this.summarizedEventIds.size > maxSummaryEventIds) {
+              this.summarizedEventIds.clear()
+              this.hasUnattributedSummary = true
+              break
+            }
           }
         }
+        this.persist()
       }
-      this.persistAndNotify()
+      this.notifyChange()
     }
     void this.drain()
   }

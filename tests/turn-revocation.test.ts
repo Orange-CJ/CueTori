@@ -13,6 +13,20 @@ import { writeDelta, finishStream } from './fixtures/sse'
 import { setupCoordinator } from './fixtures/coordinator'
 import { deferred, firstSentence, setupTurn } from './fixtures/turn'
 
+test('capacity rejection leaves the waiting SC and its receipt untouched', async t => {
+  const { context, window, coordinator, metrics } = await setupTurn(t, () => assert.fail())
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'pause' })
+  window.accept(makeEvent({ id: 'target', tags: ['sc'] }))
+  window.flush()
+  context.revoke(Array.from({ length: context.getCounts().revokedLimit }, (_, i) => String(i)))
+  const { rejected, needsSave } = coordinator.revokeEvents(['target', 'target'])
+  assert.deepEqual([...rejected], ['target'])
+  assert.equal(needsSave, false)
+  assert.equal(coordinator.pendingCount, 1)
+  assert.deepEqual(coordinator.operatorStatus.recentPaid, [])
+  assert.equal(metrics.counters.has('sc.deleted'), false)
+})
+
 test('first SC deletion while an operator stop is pending is audited exactly once', async t => {
   const started = deferred()
   const stop = deferred()
@@ -58,6 +72,8 @@ for (const phase of ['queued', 'references', 'references with eviction', 'retry'
       writeDelta(res, firstSentence)
       finishStream(res)
     }, {
+      // Eviction is legal only after the snapshot containing the old keys was saved.
+      onDirty: memoryOnly || phase === 'references with eviction' ? (_, saved) => saved() : undefined,
       plugins: phase.startsWith('references') || phase === 'memory only with plugins' ? {
         async references() {
           await Promise.resolve()
@@ -92,7 +108,8 @@ for (const phase of ['queued', 'references', 'references with eviction', 'retry'
     if (phase === 'retry') revoke()
     if (memoryOnly) {
       // Requeue must already have dropped A. Only the next prompt check can see X's revocation.
-      turn.context.revoke(new Set([...unrelatedIds(), 'X']))
+      turn.context.revoke(unrelatedIds())
+      turn.context.revoke(['X'])
       assert.equal(turn.context.isEventRevoked('A'), false)
     }
     const retry = done()
@@ -522,7 +539,7 @@ test('R3-P2: Revoked SC cannot poison in-flight or persisted ContextManager summ
     { enabled: true, ttlDays: 30, persistHistory: true }
   )
   restarted.importState(JSON.parse(JSON.stringify(ctx2.exportState())))
-  const removed = restarted.revoke(new Set(['sc-done-revoke']))
+  const { removed } = restarted.revoke(new Set(['sc-done-revoke']))
   assert.ok(removed > 0)
   assert.equal(restarted.exportState().summary, '')
   assert.equal(restarted.exportState().summarizedEventIds, undefined)
@@ -557,7 +574,7 @@ test('R4-P2: Revoking an SC clears legacy or unattributed persisted memory.json 
   )
   ctx.importState(JSON.parse(await readFile(memoryPath, 'utf8')))
 
-  const removed = ctx.revoke(new Set(['sc-legacy-1']))
+  const { removed } = ctx.revoke(new Set(['sc-legacy-1']))
   assert.ok(removed > 0)
   await diskWrites
 
@@ -596,6 +613,6 @@ test('R4-P2: Revoking an SC clears legacy or unattributed persisted memory.json 
   await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(chained.exportState().summary, '合并了 SECRET_LEGACY_SC 与新对话')
   assert.equal(chained.exportState().summarizedEventIds, undefined)
-  assert.ok(chained.revoke(new Set(['sc-legacy-2'])) > 0)
+  assert.ok(chained.revoke(new Set(['sc-legacy-2'])).removed > 0)
   assert.equal(chained.exportState().summary, '')
 })

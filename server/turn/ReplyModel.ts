@@ -124,9 +124,11 @@ export class ReplyModel {
       if (modelAbort.signal.aborted) return
       if (plugins) notifyTrace(traces, decision.id, 'references_done')
       const tools = !replyProvider && plugins && llmToolsEnabled(this.llmEndpoint, snapshot.thinking) ? plugins.modelTools() : []
+      const peers = this.host.refreshInputs(turn)
+      if (modelAbort.signal.aborted) return
       const prompt = this.deps.context.assemble(
         decision.selected,
-        this.host.refreshPeers(decision),
+        peers,
         snapshot,
         {
           proactiveTopic: decision.kind === 'idle' ? decision.selected.text : undefined,

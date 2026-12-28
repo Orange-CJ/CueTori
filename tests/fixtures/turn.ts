@@ -57,6 +57,7 @@ export async function setupTurn(
     plugins?: CoordinatorDeps['plugins']
     replyProvider?: CoordinatorDeps['replyProvider']
     observe?: CoordinatorDeps['observe']
+    onDirty?: ConstructorParameters<typeof ContextManager>[1]
     thinking?: 'disabled' | 'low'
     blockedWords?: string[]
     blockedReply?: string
@@ -65,7 +66,7 @@ export async function setupTurn(
 ) {
   const llmUrl = await llmEndpoint(t, llm)
   const metrics = new Metrics()
-  const context = new ContextManager(async () => '', undefined, { enabled: true, ttlDays: 30 })
+  const context = new ContextManager(async () => '', options.onDirty, { enabled: true, ttlDays: 30 })
   const events: Payload<ServerPayloads>[] = []
   const notices = new EventEmitter()
   const deviceCalls: string[] = []
@@ -119,7 +120,7 @@ export async function setupTurn(
     observe: options.observe ?? (() => {}),
     auditDirectory: null,
   })
-  const window = new Window(metrics, coordinator.schedule, coordinator.canTriggerFiller)
+  const window = new Window(metrics, coordinator.schedule, coordinator.canTriggerFiller, context.isEventRevoked)
   t.after(() => {
     window.close()
     coordinator.close()
