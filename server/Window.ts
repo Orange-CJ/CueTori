@@ -6,7 +6,7 @@ import {
   ViewerHistory, expiryAt, priority,
   strongerMessage, type PaidReply, type ChatCandidates,
 } from './ReplyCandidates'
-import { normalizeEventId } from './types'
+import { normalizeEventId, notify, notifyTrace } from './types'
 
 export interface WindowBatch {
   id: string
@@ -27,7 +27,7 @@ export { priority } from './ReplyCandidates'
 
 type Removal = 'cancelled' | 'revoked' | 'filtered' | 'expired'
 interface PendingInput {
-  abort: AbortController
+  abort?: AbortController
   original: WorldEvent
   arrived: number
   result?: WorldEvent | null
@@ -140,81 +140,103 @@ export class Window {
       this.metrics.count('drop.duplicate_id')
       return
     }
-    this.metrics.traces.receive(event, paid)
-    if (!this.beforeEvent) return this.admit(event, arrived)
-
-    // Dispatch concurrently but admit in input order. Bound the queue even during bursts.
-    if (this.filtering.length >= 64) {
-      this.metrics.count('plugin.filter.overflow')
-      this.metrics.traces.note(this.filtering[0].original, 'filter_overflow')
-      this.filtering[0].abort.abort()
-      this.filtering[0].result = this.filtering[0].original
+    // The input stays visible to clear/revoke until it enters the window or settles.
+    const abort = this.beforeEvent && new AbortController()
+    const slot: PendingInput = { original: event, arrived, abort }
+    this.filtering.push(slot)
+    notify('window.receive', () => this.metrics.traces.receive(event, paid))
+    if (this.filtering.length > 64) {
+      const oldest = this.filtering[0]
+      oldest.result = oldest.original
+      notify('plugin.filter.overflow', () => this.metrics.count('plugin.filter.overflow'))
+      notifyTrace(this.metrics.traces, oldest.original, 'filter_overflow')
+      oldest.abort?.abort()
       this.drainFilters()
     }
-    const abort = new AbortController()
+    if (abort?.signal.aborted) return
     let check: Promise<WorldEvent | null> | undefined
     try {
-      check = this.beforeEvent(event, abort.signal)
+      if (abort) check = this.beforeEvent!(event, abort.signal)
     } catch (error) {
       check = Promise.reject(error)
     }
-    if (!check && this.filtering.length === 0) return this.admit(event, arrived)
-    if (check) this.metrics.traces.note(event, 'filter_start')
-    const slot: PendingInput = { original: event, arrived, abort }
-    this.filtering.push(slot)
+    if (!abort || !check) {
+      slot.abort = undefined
+      slot.result = event
+      return this.drainFilters()
+    }
+    if (!abort.signal.aborted) notifyTrace(this.metrics.traces, event, 'filter_start')
     const finish = (result: WorldEvent | null) => {
       if (abort.signal.aborted) return
       slot.result = result
       this.drainFilters()
       if (!this.hasCandidates) this.filtersEmpty?.()
     }
-    if (check) void check.then(finish, error => {
+    void check.then(finish, error => {
       if (!abort.signal.aborted) {
-        this.metrics.traces.note(event, 'filter_error')
+        notifyTrace(this.metrics.traces, event, 'filter_error')
         console.error('plugin.filter', String(error))
       }
       finish(event)
     })
-    else finish(event)
   }
+
   private drainFilters(prepare = this.prepare): void {
     while (this.filtering[0]?.result !== undefined) {
-      const { result, original, arrived } = this.filtering.shift()!
-      if (result) {
+      const slot = this.filtering[0]
+      const { result, original, arrived } = slot
+      slot.result = undefined // A nested drain must wait for this admission.
+      if (!result) {
+        this.filtering.shift()
+        this.removed([original], 'filtered')
+        continue
+      }
+      if (slot.abort) {
         this.metrics.traces.adopt(original, result)
-        this.metrics.traces.note(result, 'filter_pass')
-        this.admit(result, arrived, prepare)
-      } else this.removed(original, 'filtered')
+        notifyTrace(this.metrics.traces, result, 'filter_pass')
+      }
+      // A late timer must not extend an earlier window with the next arrival.
+      if (this.buffered && arrived - this.arrived >= budgetMs.arrivalToDecision) this.check('deadline', prepare)
+      if (this.filtering[0] !== slot) continue
+      const now = performance.now()
+      const rank = priority(result)
+      const expired = expiryAt(arrived, rank) <= now
+      const cooling = rank === 0 && this.isCoolingDown(result.uid, now)
+      let idle = false
+      if (!expired && !cooling) notify('window.activity', () => { idle = this.activityListener?.() === true })
+      if (this.filtering[0] !== slot) continue
+      this.filtering.shift()
+      if (expired) {
+        this.removed([result], 'expired')
+        this.metrics.count('drop.pending_expired')
+      } else if (cooling) {
+        this.metrics.traces.finish(result, 'recent_viewer')
+        this.metrics.count('drop.recent_viewer')
+      } else this.admit(result, arrived, rank, now, idle, prepare)
     }
     // Coalesce late results with the same original deadline. A later
     // arrival still closes the earlier window before it is admitted.
     if (this.buffered && performance.now() >= this.arrived + budgetMs.arrivalToDecision)
       this.check('deadline', prepare)
   }
-  private removed(event: WorldEvent, reason: Removal): void {
-    this.inputs.seal(event)
-    if (reason === 'cancelled') this.metrics.traces.note(event, 'clear')
-    this.metrics.traces.finish(event, reason)
-    if (priority(event) >= 3) this.inputs.release(event)
-    this.onRemoved?.(event, reason)
+  // Detach the batch and register all receipts before waking observers or abort listeners.
+  private removed(events: WorldEvent[], reason: Removal): void {
+    const reports: (() => void)[] = []
+    for (const event of events) {
+      this.inputs.seal(event, reports)
+      if (priority(event) >= 3) this.inputs.release(event)
+      this.onRemoved?.(event, reason)
+    }
+    for (const report of reports) notify('window.merge', report)
+    for (const event of events) {
+      if (reason === 'cancelled') notifyTrace(this.metrics.traces, event, 'clear')
+      notify('window.removed', () => this.metrics.traces.finish(event, reason))
+    }
+    if (reason === 'cancelled' && events.length)
+      notify('window.cancelled', () => this.metrics.count('drop.window_cancelled', events.length))
   }
-  private admit(event: WorldEvent, arrived: number, prepare = this.prepare): void {
-    // The timer may be late after a blocked event loop. Never extend that window with a new arrival.
-    if (this.buffered && arrived - this.arrived >= budgetMs.arrivalToDecision) this.check('deadline', prepare)
-    const now = performance.now()
-    const eventPrio = priority(event)
-    if (expiryAt(arrived, eventPrio) <= now) {
-      this.metrics.count('drop.pending_expired')
-      this.removed(event, 'expired')
-      return
-    }
-    if (eventPrio === 0 && this.isCoolingDown(event.uid, now)) {
-      this.metrics.traces.finish(event, 'recent_viewer')
-      this.metrics.count('drop.recent_viewer')
-      return
-    }
+  private admit(event: WorldEvent, arrived: number, eventPrio: number, now: number, idle: boolean, prepare: PrepareWindow): void {
     if (eventPrio < 3) this.inputs.recordChat(event, arrived)
-    const idle = this.activityListener?.() === true
     const first = !this.buffered
     if (eventPrio >= 3) {
       let i = 0
@@ -253,38 +275,33 @@ export class Window {
   revoke(ids: readonly string[], onEmptied?: (id: string) => void, prepare = this.prepare): number {
     const idSet = new Set(ids.map(normalizeEventId))
     for (const id of idSet) this.inputs.remember(id)
-    const before = this.filtering.length
-    this.filtering = this.filtering.filter(slot => {
-      if (!idSet.has(normalizeEventId(slot.original.id))) return true
-      slot.abort.abort()
-      this.removed(slot.original, 'revoked')
-      return false
-    })
-    let removed = before - this.filtering.length
+    const matches = (event: WorldEvent) => idSet.has(normalizeEventId(event.id))
+    const cancelled = this.filtering.filter(slot => matches(slot.original))
+    this.filtering = this.filtering.filter(slot => !matches(slot.original))
+    const removed = cancelled.map(slot => slot.original)
     // A filler callback can empty the window before its first timer is armed.
     const wasBuffered = this.buffered
     const kept = new ChatBuffer()
     for (const candidate of this.chat.groups().flat()) {
-      if (idSet.has(normalizeEventId(candidate.id))) {
-        removed++
-        this.removed(candidate, 'revoked')
-      } else kept.collect(candidate)
+      if (matches(candidate)) removed.push(candidate)
+      else kept.collect(candidate)
     }
     this.chat = kept
-    this.paid = this.paid.filter(candidate => {
-      if (!idSet.has(normalizeEventId(candidate.id))) return true
-      removed++
-      this.removed(candidate, 'revoked')
+    this.paid = this.paid.filter(event => {
+      if (!matches(event)) return true
+      removed.push(event)
       return false
     })
-    if (wasBuffered && !this.buffered) {
-      this.resetWindow()
-      onEmptied?.(this.id)
-    } else if (removed) this.changed()
+    const emptied = wasBuffered && !this.buffered ? this.id : null
+    if (emptied) this.resetWindow()
+    else if (removed.length) this.changed()
+    this.removed(removed, 'revoked')
+    for (const slot of cancelled) slot.abort?.abort()
+    if (emptied) onEmptied?.(emptied)
     // Only windows closed synchronously by this drain share the deletion.
     // Future timers and unresolved filters keep the normal preparation.
     this.drainFilters(prepare)
-    return removed
+    return removed.length
   }
   detachFiller(id: string): void {
     // DeviceSink and the stage permanently reject a stopped playback ID.
@@ -377,16 +394,14 @@ export class Window {
     this.changed()
   }
   discard(): string | null {
-    for (const slot of this.filtering) {
-      slot.abort.abort()
-      this.removed(slot.original, 'cancelled')
-    }
-    for (const event of [...this.chat.groups().flat(), ...this.paid]) this.removed(event, 'cancelled')
+    const cancelled = this.filtering
+    const events = [...cancelled.map(slot => slot.original), ...this.chat.groups().flat(), ...this.paid]
+    const discardedId = this.buffered ? this.id : null
     this.filtering = []
-    if (!this.buffered) return null
     this.resetWindow()
-    const discardedId = this.id
     this.id = ''
+    this.removed(events, 'cancelled')
+    for (const slot of cancelled) slot.abort?.abort()
     return discardedId
   }
   close(): void {

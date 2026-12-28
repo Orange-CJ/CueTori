@@ -93,8 +93,7 @@ export class TraceRecorder {
     if (id) this.events.set(replacement, id)
   }
 
-  merge(kept: WorldEvent, incoming: WorldEvent, merged: WorldEvent): void {
-    this.adopt(kept, merged)
+  merge(kept: WorldEvent, incoming: WorldEvent): void {
     this.note(kept, 'gift_merge', { relatedTraceId: this.events.get(incoming) })
     this.finish(incoming, 'merged', kept)
   }

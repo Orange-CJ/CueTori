@@ -767,6 +767,174 @@ for (const at of ['metrics', 'speak_done'] as const) {
   })
 }
 
+for (const [step, action] of [
+  ['retry', 'clear'], ['retry', 'shutdown'], ['retry', 'revoke'], ['failed', 'revoke'], ['revoked', 'revoke'],
+] as const) {
+  test('SC handoff handles ' + action + ' during ' + step + ' notification', async t => {
+    const turn = await setupTurn(t, (req, res) => {
+      req.resume()
+      if (step === 'failed') res.writeHead(401).end()
+      else res.writeHead(429, { 'Retry-After': '60' }).end()
+    })
+    const { coordinator, metrics } = turn
+    if (step === 'revoked') turn.notices.once('speak_done', () => coordinator.revokeEvents(['paid']))
+    const note = metrics.traces.note.bind(metrics.traces)
+    let calls = 0
+    t.mock.method(metrics.traces, 'note', (...args: Parameters<typeof note>) => {
+      note(...args)
+      if (args[1] !== step || ++calls > 1) return
+      if (action === 'clear') void coordinator.handleCommand({ type: 'BARGE_IN', scope: 'all', requestId: 'clear' })
+      else if (action === 'shutdown') coordinator.close()
+      else coordinator.revokeEvents(['paid'])
+    })
+    await turn.start(makeEvent({ id: 'paid', tags: ['sc'] }))
+    await coordinator.waitForActiveTurn()
+    assert.equal(calls, 1)
+    assert.equal(coordinator.pendingCount, 0)
+    const { recentPaid } = coordinator.operatorStatus
+    assert.deepEqual(recentPaid.map(row => row.outcome), [action === 'revoke' ? 'revoked' : 'failed'])
+    if (action === 'revoke') {
+      assert.deepEqual([recentPaid[0].nickname, recentPaid[0].text], ['', ''])
+      assert.equal(metrics.counters.get('sc.deleted'), 1)
+    }
+    assert.equal(turn.context.getMemorySnapshot().pairs.length, 0)
+  })
+}
+
+for (const action of ['revoke', 'pause', 'add'] as const) {
+  test('an expired peer cannot strand a retry during ' + action, async t => {
+    let now = 100_000
+    t.mock.method(performance, 'now', () => now)
+    const first = deferred()
+    let requests = 0
+    const turn = await setupTurn(t, (req, res) => {
+      req.resume()
+      if (++requests === 1) return first.resolve()
+      writeDelta(res, firstSentence)
+      finishStream(res)
+    })
+    const { coordinator: c, context, window, metrics, notices } = turn
+    const sc = (id: string) => window.accept(makeEvent({ id, uid: id, text: id, tags: ['sc'] }))
+    const control = (op: 'pause' | 'resume') => c.handleCommand({ type: 'QUEUE_CONTROL', requestId: op, op })
+    const order: string[] = []
+    notices.on('STATE_THINKING', () => order.push(c.operatorStatus.current!.text))
+    notices.on('speak_done', () => order.push('done'))
+    context.commit({ id: 'old', eventId: 'history', ask: '旧问题', said: '旧回答', ending: 'done' })
+    await control('pause')
+    sc('A')
+    window.accept(chat('peer', 'peer', '问题'))
+    window.flush()
+    now += replyLimits.chatMs - 100
+    await control('resume')
+    await first.promise
+    sc('B')
+    window.flush()
+    const peer = metrics.traces.list('recent').find(row => row.kind === 'chat')!
+    let handled = false
+    metrics.traces.snapshot = () => {
+      if (!handled && metrics.traces.read(peer.traceId)?.outcome === 'pending_expired') {
+        handled = true
+        if (action === 'revoke') c.revokeEvents(['A'])
+        if (action === 'pause') void control('pause')
+        if (action === 'add') { sc('C'); window.flush() }
+      }
+      return { pending: c.pendingCount, llm: 'idle', ttsReady: true, deviceReady: true, bufferedMs: 0, underruns: 0 }
+    }
+    now += 101
+    c.revokeEvents(['history'])
+    await c.waitForActiveTurn()
+    assert.ok(handled)
+    if (action === 'pause') {
+      assert.deepEqual(order, ['A', 'done'])
+      assert.deepEqual(c.operatorStatus.waiting.map(p => p.text), ['A', 'B'])
+      await control('resume')
+    }
+    const expected = { revoke: ['B'], pause: ['A', 'B'], add: ['A', 'B', 'C'] }[action]
+    for (const _ of expected) await c.waitForActiveTurn()
+    assert.deepEqual(order, ['A', 'done', ...expected.flatMap(id => [id, 'done'])])
+    assert.equal(requests, 1 + expected.length)
+    assert.equal(turn.submissions.length, expected.length)
+    assert.deepEqual(context.getMemorySnapshot().pairs.map(p => p.eventId), expected)
+    assert.deepEqual(c.operatorStatus.recentPaid.map(p => p.outcome),
+      action === 'revoke' ? ['replied', 'revoked'] : expected.map(() => 'replied'))
+    assert.equal(c.pendingCount, 0)
+  })
+}
+
+for (const source of ['queue', 'filter'] as const) {
+  test('the first expiry snapshot can redact paid receipts from the ' + source, async t => {
+    let now = 100_000
+    t.mock.method(performance, 'now', () => now)
+    const { coordinator: c, context, metrics } = await setupTurn(t, () => assert.fail('expired SC started'))
+    const window = new Window(metrics, c.schedule, () => false, context.isEventRevoked,
+      source === 'filter' ? async event => event : undefined)
+    t.after(() => window.close())
+    c.attach({ publish() {}, updateSettings() {}, updateStageState() {} }, window)
+    await c.handleCommand({ type: 'QUEUE_CONTROL', requestId: 'pause', op: 'pause' })
+    const ids = source === 'queue' ? ['A', 'B'] : ['A']
+    for (const id of ids) window.accept(makeEvent({ id, uid: id, tags: ['sc'] }))
+    window.flush()
+    let seen = 0
+    metrics.traces.snapshot = () => {
+      if (!seen++) c.revokeEvents(ids)
+      return { pending: c.pendingCount, llm: 'idle', ttsReady: true, deviceReady: true, bufferedMs: 0, underruns: 0 }
+    }
+    now += replyLimits.paidMs
+    await c.handleCommand({ type: 'QUEUE_CONTROL', requestId: 'resume', op: 'resume' })
+    assert.ok(seen)
+    const rows = c.operatorStatus.recentPaid
+    assert.equal(rows.length, ids.length)
+    for (const row of rows) {
+      assert.deepEqual([row.nickname, row.text, row.outcome], ['', '', 'revoked'])
+      assert.equal(metrics.traces.read(row.id)?.last, 'revoked')
+    }
+  })
+}
+
+test('direct launch owns its SC before a merged gift notification clears the batch', async t => {
+  const { coordinator, window, metrics, events } = await setupTurn(t, () => assert.fail('cleared SC reached the model'))
+  const note = metrics.traces.note.bind(metrics.traces)
+  let drained: Promise<void> | undefined
+  t.mock.method(metrics.traces, 'note', (...args: Parameters<typeof note>) => {
+    note(...args)
+    if (args[1] === 'gift_merge') {
+      drained = coordinator.waitForActiveTurn()
+      void coordinator.handleCommand({ type: 'BARGE_IN', scope: 'all', requestId: 'clear' })
+    }
+  })
+  window.accept(makeEvent({ id: 'A', tags: ['sc'] }))
+  for (const id of ['G1', 'G2']) window.accept(makeEvent({ id, uid: 'B', text: '送出 鲜花 ×1', tags: ['gift'] }))
+  window.flush()
+  assert.ok(drained)
+  await drained
+  const done = events.filter(e => e.type === 'speak_done')
+  assert.equal(done.length, 1)
+  assert.equal(metrics.traces.read(String(done[0].id))?.outcome, 'interrupted')
+  assert.deepEqual(coordinator.operatorStatus.recentPaid.map(p => p.outcome), ['interrupted', 'cancelled'])
+  assert.equal(coordinator.pendingCount, 0)
+})
+
+test('aborting an input filter and reporting a clear can withdraw both SCs without duplicate receipts', async t => {
+  const { coordinator: c, metrics, context } = await setupTurn(t, () => assert.fail())
+  const window = new Window(metrics, c.schedule, () => false, context.isEventRevoked, (event, signal) => {
+    if (event.id === 'A') signal.addEventListener('abort', () => c.revokeEvents([event.id]), { once: true })
+    return new Promise(() => {})
+  })
+  t.after(() => window.close())
+  c.attach({ publish() {}, updateSettings() {}, updateStageState() {} }, window)
+  const count = metrics.count.bind(metrics)
+  t.mock.method(metrics, 'count', (name: string, amount?: number) => {
+    count(name, amount)
+    if (name === 'drop.window_cancelled') c.revokeEvents(['B'])
+  })
+  for (const id of ['A', 'B']) window.accept(makeEvent({ id, tags: ['sc'] }))
+  await c.handleCommand({ type: 'BARGE_IN', scope: 'all', requestId: 'clear' })
+  assert.equal(metrics.counters.get('drop.window_cancelled'), 2)
+  assert.deepEqual(c.operatorStatus.recentPaid.map(p => [p.nickname, p.text, p.outcome]),
+    [['', '', 'revoked'], ['', '', 'revoked']])
+  assert.equal(window.hasCandidates, false)
+})
+
 test('an expired SC retry cannot displace a fresh paid reply from a full queue', async t => {
   let now = 100_000
   t.mock.method(performance, 'now', () => now)

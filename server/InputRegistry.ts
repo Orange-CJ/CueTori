@@ -91,11 +91,13 @@ export class InputRegistry {
   }
 
   // Only an unattempted window combo may split across two waiting groups.
-  seal(event: WorldEvent): void {
+  seal(event: WorldEvent, reports: (() => void)[]): void {
     const parts = this.provisional.get(event)
     if (!parts) return
-    for (const part of parts.slice(1)) this.traces.merge(event, part.event, event)
     this.provisional.delete(event)
+    reports.push(() => {
+      for (const part of parts.slice(1)) this.traces.merge(event, part.event)
+    })
   }
 
   // Split only unattempted inputs. The temporary composites and their
@@ -104,6 +106,7 @@ export class InputRegistry {
     const keys = new Map<WorldEvent, readonly string[]>()
     const groups = new Map<WorldEvent, readonly Member[]>()
     const effects: (() => void)[] = []
+    const reports: (() => void)[] = []
     const ids = (e: WorldEvent) => keys.get(e) ?? this.ids(e)
     const merge = (a: WorldEvent, b: WorldEvent) => {
       const members = [...ids(a), ...ids(b)]
@@ -114,9 +117,10 @@ export class InputRegistry {
     // A receiver may itself be an unsealed remainder from an earlier split
     // in this batch. Resolve its original members before replacing its root.
     const absorb = (queued: WorldEvent, incoming: WorldEvent, merged: WorldEvent) => {
-      this.seal(queued)
-      this.seal(incoming)
-      this.traces.merge(queued, incoming, merged)
+      this.seal(queued, reports)
+      this.seal(incoming, reports)
+      this.traces.adopt(queued, merged)
+      reports.push(() => this.traces.merge(queued, incoming))
     }
     const pack = (queued: WorldEvent, incoming: WorldEvent, older: boolean) => {
       const merged = older ? merge(incoming, queued) : merge(queued, incoming)
@@ -148,6 +152,7 @@ export class InputRegistry {
       for (const [event, members] of keys) this.keys.set(event, members)
       for (const [event, members] of groups) this.provisional.set(event, members)
       for (const effect of effects) effect()
+      return reports
     } }
   }
 }

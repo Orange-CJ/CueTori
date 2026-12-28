@@ -23,7 +23,7 @@ import type { ActiveTurn, CoordinatorDeps, PlaybackHost } from './turn/types'
 import { PlaybackSession, prepareDeviceStop } from './PlaybackSession'
 import type { PrepareWindow, Window, WindowBatch } from './Window'
 import { priority, type Decision, type PendingReply, type Selection } from './ReplyCandidates'
-import { ReplyQueue, type QueueChange } from './ReplyQueue'
+import { ReplyQueue, type QueueChange, type QueueHandoff } from './ReplyQueue'
 import type { StandaloneWSServer } from './StandaloneWSServer'
 import { normalizeEventId, notify, notifyTrace } from './types'
 
@@ -144,9 +144,9 @@ export class TurnCoordinator {
     this.window = window
     this.queue = new ReplyQueue(this.deps.metrics, window.inputs, window.viewers, this.deps.context.isEventRevoked)
     this.window.onActivity?.(this.noteViewerActivity, () => this.resetIdleTimer(), (event, reason) => {
-      if (reason === 'cancelled') this.deps.metrics.count('drop.window_cancelled')
-      if (priority(event) >= 3) this.queue.recordOutcome(event, reason, true)
-      if ((reason === 'filtered' || reason === 'expired') && priority(event) >= 3) this.publishOperatorStatus()
+      if (priority(event) < 3) return
+      this.queue.recordReceipt(event, reason)
+      if (reason === 'filtered' || reason === 'expired') this.publishOperatorStatus()
     })
   }
 
@@ -240,7 +240,7 @@ export class TurnCoordinator {
 
   publishOperatorStatus(): void {
     if (this.revoking) return
-    this.hub?.publish({ type: 'operator_status', ...this.operatorStatus }, 'operator')
+    notify('turn.operator_status', () => this.hub?.publish({ type: 'operator_status', ...this.operatorStatus }, 'operator'))
   }
 
   private emitSpeakDone(result: ServerPayloads['speak_done']): void {
@@ -519,24 +519,25 @@ export class TurnCoordinator {
     return { effective: plan.effective, nextChange, commit: () => {
       this.lastActivityAt = now
       this.clearIdleTimer()
-      if (!plan.direct) this.stopFiller(batch.id, mode === 'shutdown' || mode === 'llm_auth' ? 'operator' : 'priority')
-      const { ready, admitted, removed } = plan.commit()
-      if (mode === 'shutdown') return removed
-      if (plan.direct && !ready) this.stopFiller(batch.id, 'priority')
-      this.finishScheduling(ready, selection, gate, admitted ? this.pending : null)
-      return removed
+      const stop = plan.direct ? undefined : this.prepareFillerStop(batch.id,
+        mode === 'shutdown' || mode === 'llm_auth' ? 'operator' : 'priority')
+      try {
+        const result = plan.commit()
+        if (mode !== 'shutdown') this.finishScheduling(result, selection, gate, result.admitted ? this.pending : null)
+        if (plan.direct && !result.take) this.stopFiller(batch.id, 'priority')
+        return result.removed
+      } finally {
+        stop?.()
+      }
     } }
   }
 
-  private startReply(item: Decision, selection: Selection): void {
-    this.clearPendingTimer()
-    this.lastActivityAt = selection.now
-    this.clearIdleTimer()
-    this.startRun(item)
-  }
-
-  private startRun(decision: Decision): void {
-    const run = this.run(decision).catch(error => {
+  private startRun(decision: Decision, onClaim?: () => void): void {
+    // The first notification can synchronously request a drain of this very run.
+    let complete!: () => void
+    const run = new Promise<void>(resolve => { complete = resolve })
+    this.activeRun = run
+    void this.run(decision, onClaim).catch(error => {
       // The queue owns the terminal trace. A failed attempt may already be queued for retry.
       this.deps.metrics.count('turn.error')
       console.error(JSON.stringify({ type: 'turn.error', id: decision.id, message: String(error) }))
@@ -544,8 +545,8 @@ export class TurnCoordinator {
     }).finally(() => {
       // run() can start the next turn before this promise settles.
       if (this.activeRun === run) this.activeRun = null
+      complete()
     })
-    this.activeRun = run
     if (this.queue.count) this.armPendingTimer(this.queue.nextExpiry)
   }
 
@@ -630,25 +631,32 @@ export class TurnCoordinator {
     const gate = this.admission('pending', now)
     if (!this.pending && (!change || change.op === 'revoke')) {
       this.finishWaiting(false)
-      return { applied: false, ready: null, removed: 0, changed: false }
+      return { applied: false, removed: 0, changed: false }
     }
     const selection = this.window.viewers.at(now, this.active?.decision.selected.uid)
     const result = this.queue.advance(selection, gate === 'start', change, this.commands.discussionStartedAt)
     // Occupancy and gate changes notify at their source. An empty refresh
     // must not spend a mixed-window check on an unchanged queue.
     if (result.changed) this.window?.changed?.()
-    if (result.applied) this.finishScheduling(result.ready, selection, gate, wake === 'resume' ? this.pending : null)
+    if (result.applied) this.finishScheduling(result, selection, gate, wake === 'resume' ? this.pending : null)
     return result
   }
 
   private finishScheduling(
-    ready: Decision | null, selection: Selection, gate: ReturnType<TurnCoordinator['admission']>, challenger: PendingReply | null
+    result: QueueHandoff,
+    selection: Selection, gate: ReturnType<TurnCoordinator['admission']>, challenger: PendingReply | null
   ) {
-    if (!ready) {
+    if (!result.current) return
+    if (this.shuttingDown) return this.queue.clear('operator')
+    if (!result.take || this.local.busy) {
       if (gate === 'occupied' && challenger) this.considerPreemption(selection.now, challenger)
       return this.finishWaiting(gate === 'backoff')
     }
-    this.startReply(ready, selection)
+    this.clearPendingTimer()
+    this.lastActivityAt = selection.now
+    this.clearIdleTimer()
+    const { decision, onClaim } = result.take()
+    this.startRun(decision, onClaim)
     this.publishOperatorStatus()
   }
 
@@ -679,7 +687,7 @@ export class TurnCoordinator {
     return this.tryLocal(id, text, voice, emotion, demo) ?? Promise.resolve(false)
   }
 
-  private run(decision: Decision): Promise<void> {
+  private run(decision: Decision, onClaim?: () => void): Promise<void> {
     const abort = new AbortController()
     const playback = new PlaybackSession(decision.id, this.deps.device, this.pendingCutoff, () => {
       // Cutoff suppresses the device's speech_end. Keep captions alive until speak_done.
@@ -691,6 +699,8 @@ export class TurnCoordinator {
       revoked: false,
     }
     this.active = turn
+    onClaim?.()
+    if (this.deps.shutdownSignal.aborted && !this.closed) this.close()
     return this.live.run(turn, this.window)
   }
 
