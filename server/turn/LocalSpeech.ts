@@ -15,8 +15,7 @@ interface LocalPlayback {
 }
 
 interface LocalHost extends PlaybackHost {
-  shuttingDown(): boolean
-  stopFiller(): Promise<boolean> | null
+  takeFiller(): { previousStop: Promise<boolean> | null; stop?: () => void }
   publishStatus(): void
   settled(): void
 }
@@ -96,8 +95,7 @@ export class LocalSpeech {
   }
 
   async play(id: string, text: string, voice: string, emotion: EmotionTag, demo = false): Promise<boolean> {
-    if (this.host.shuttingDown()) return false
-    const previousStop = this.host.stopFiller()
+    const { previousStop, stop } = this.host.takeFiller()
     let settleLocalRun!: () => void
     const turn: LocalPlayback = {
       id,
@@ -115,6 +113,8 @@ export class LocalSpeech {
     let succeeded = false
     this.current = turn
     try {
+      stop?.()
+      if (turn.abort.signal.aborted) return false
       pipeline = this.prepare(turn, text, voice)
       const submitted = await turn.playback.pump(pipeline, input())
       if (!submitted && turn.playback.firstPcm !== null) void turn.playback.cutoff()

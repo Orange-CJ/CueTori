@@ -80,9 +80,7 @@ export class TurnCoordinator {
         if (error !== null) this.publishOperatorStatus()
         return error
       },
-      canPreview: voice => this.pausedBeforeModelChange === undefined && this.active === null && !this.local.busy &&
-        deps.tts.ready && deps.device.ready && deps.voices.includes(voice),
-      preview: voice => this.playLocal(randomUUID(), '你好，这是当前音色的试听。', voice, 'neutral'),
+      preview: voice => this.tryLocal(randomUUID(), '你好，这是当前音色的试听。', voice, 'neutral', false),
       memoryChanged: op => {
         this.deps.replyProvider?.invalidate()
         if (!this.active?.promptSealed && this.active?.promptSources?.invalidatedBy(op)) this.invalidatePrompt()
@@ -100,10 +98,9 @@ export class TurnCoordinator {
     }
     this.local = new LocalSpeech(deps, this.commands, {
       ...playback,
-      shuttingDown: () => this.shuttingDown,
-      stopFiller: () => {
-        if (this.lastFillerId !== null) this.stopFiller(this.lastFillerId, 'operator')
-        return this.pendingCutoff
+      takeFiller: () => {
+        const stop = this.prepareFillerStop(this.lastFillerId, 'operator')
+        return { previousStop: this.pendingCutoff, stop }
       },
       publishStatus: () => this.publishOperatorStatus(),
       settled: () => {
@@ -254,10 +251,16 @@ export class TurnCoordinator {
   }
 
   canTriggerFiller = (id: string): boolean => {
-    const triggered = !this.pendingCutoff && this.admission('filler', performance.now(), id) === 'start' &&
-      this.deps.device.filler(id)
-    if (triggered) this.lastFillerId = id
-    return triggered
+    if (this.lastFillerId !== null || this.pendingCutoff || this.admission('filler', performance.now(), id) !== 'start') return false
+    // DeviceSink publishes FILLER_TRIGGER synchronously. A stop may arrive in that callback.
+    this.lastFillerId = id
+    let triggered = false
+    try {
+      triggered = this.deps.device.filler(id)
+      return triggered
+    } finally {
+      if (!triggered && this.lastFillerId === id) this.lastFillerId = null
+    }
   }
 
   private getMood(priority = 0): Mood {
@@ -658,9 +661,14 @@ export class TurnCoordinator {
     return this.closed || this.deps.shutdownSignal.aborted
   }
 
-  playLocal(id: string, text: string, voice: string, emotion: EmotionTag, demo = false): Promise<boolean> {
-    if (this.pausedBeforeModelChange !== undefined) return Promise.resolve(false)
+  private tryLocal(id: string, text: string, voice: string, emotion: EmotionTag, demo: boolean): Promise<boolean> | null {
+    if (this.shuttingDown || this.pausedBeforeModelChange !== undefined || this.active || this.local.busy ||
+        id === this.lastFillerId || !this.deps.tts.ready || !this.deps.device.ready || !this.deps.voices.includes(voice)) return null
     return this.local.play(id, text, voice, emotion, demo)
+  }
+
+  playLocal(id: string, text: string, voice: string, emotion: EmotionTag, demo = false): Promise<boolean> {
+    return this.tryLocal(id, text, voice, emotion, demo) ?? Promise.resolve(false)
   }
 
   private run(decision: Decision): Promise<void> {
@@ -742,18 +750,11 @@ export class TurnCoordinator {
         this.local.busy || this.active !== null ? '播放中' : '就绪'
       )
     }
-    if (!this.deps.tts.ready || !this.deps.device.ready || this.active !== null || this.local.busy) {
-      return reply(false, '设备未就绪或正在播放')
-    }
     const id = randomUUID()
+    const playback = this.tryLocal(id, request.text.normalize('NFKC').trim(), this.currentSettings.voice, request.emotion, true)
+    if (!playback) return reply(false, '设备或音色未就绪或正在播放')
     this.deps.observe('demo', { type: 'submitted', id, text: request.text, emotion: request.emotion })
-    void this.playLocal(
-      id,
-      request.text.normalize('NFKC').trim(),
-      this.currentSettings.voice,
-      request.emotion,
-      true
-    ).catch(error => {
+    void playback.catch(error => {
       this.deps.metrics.faults.add('tts_sentence')
       this.deps.observe('demo', { type: 'error', id, message: String(error) })
     })

@@ -238,15 +238,15 @@ export class Window {
       if (result.dropped) this.metrics.traces.finish(result.dropped, 'compressed', result.kept)
       if (result.kept !== event) return
     }
+    this.changeAt = now
     if (first) {
       this.id = randomUUID()
       this.windowOrder++
       this.arrived = arrived
-      this.tryFiller(this.id)
       if (idle && !event.tags.includes('gift'))
         this.shortAt = arrived + (eventPrio >= 3 ? initial.idlePaidWindowMs : initial.idleWindowMs)
+      this.tryFiller(this.id)
     }
-    this.changeAt = now
     this.check('full', prepare)
   }
 
@@ -261,6 +261,8 @@ export class Window {
       return false
     })
     let removed = before - this.filtering.length
+    // A filler callback can empty the window before its first timer is armed.
+    const wasBuffered = this.buffered
     const kept = new ChatBuffer()
     for (const candidate of this.chat.groups().flat()) {
       if (idSet.has(normalizeEventId(candidate.id))) {
@@ -275,7 +277,7 @@ export class Window {
       this.removed(candidate, 'revoked')
       return false
     })
-    if (!this.buffered && this.timer !== null) {
+    if (wasBuffered && !this.buffered) {
       this.resetWindow()
       onEmptied?.(this.id)
     } else if (removed) this.changed()

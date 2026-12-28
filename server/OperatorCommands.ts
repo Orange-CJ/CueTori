@@ -34,8 +34,7 @@ interface OperatorActions extends Pick<StandaloneWSServer, 'updateSettings' | 'u
   shuttingDown(): boolean
   interrupt(clear: boolean): Promise<void>
   controlQueue(action: QueueAction): string | null
-  canPreview(voice: string): boolean
-  preview(voice: string): Promise<boolean>
+  preview(voice: string): Promise<boolean> | null
   memoryChanged(op: MemoryOp): void
   settingsChanged(): void
 }
@@ -122,12 +121,10 @@ export class OperatorCommands {
       return
     }
     if (frame.type === 'PREVIEW') {
-      if (!this.actions.canPreview(frame.voice)) {
-        ack(false, '直播忙或音色不可用')
-        return
-      }
       try {
-        const ok = await this.actions.preview(frame.voice)
+        const playback = this.actions.preview(frame.voice)
+        if (!playback) return ack(false, '直播忙或音色不可用')
+        const ok = await playback
         ack(ok, ok ? '试听结束' : '试听未完整播放')
       } catch (error) {
         ack(false, `试听失败：${String(error)}`)

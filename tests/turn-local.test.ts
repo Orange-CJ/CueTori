@@ -66,6 +66,93 @@ for (const during of ['abort', 'cutoff'] as const) test('duplicate demo stop sha
   assert.deepEqual(cuts, [id])
 })
 
+test('withdrawal during filler start releases the window before its first timer', async t => {
+  const started: string[] = [], stopped: string[] = []
+  const { coordinator, window } = await setupTurn(t, () => assert.fail(), { device: {
+    ready: true, pid: 1, async submit() {}, async end() {},
+    filler(id) {
+      started.push(id)
+      if (started.length === 1) coordinator.revokeEvents(['first'])
+      return true
+    },
+    async cutoff(id) { stopped.push(id) },
+  } })
+  let now = 10_000
+  t.mock.method(performance, 'now', () => now)
+  window.accept(makeEvent({ id: 'first', tags: ['sc'] }))
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(window.hasCandidates, false)
+  assert.deepEqual(stopped, [started[0]])
+  now += 6500
+  window.accept(makeEvent({ id: 'next', tags: ['sc'] }))
+  assert.equal(started.length, 2)
+  assert.notEqual(started[0], started[1])
+})
+
+test('a synchronous interrupt during filler start stops the claimed ID once', async t => {
+  const cut: string[] = []
+  const turn = await setupTurn(t, () => assert.fail('unexpected reply'), {
+    device: {
+      ready: true, pid: 1, async submit() {}, async end() {},
+      filler() { turn.coordinator.interrupt('operator'); return true },
+      async cutoff(id) { cut.push(id) },
+    },
+  })
+  turn.coordinator.canTriggerFiller('intro')
+  assert.deepEqual(cut, ['intro'])
+  turn.coordinator.interrupt('operator')
+  assert.deepEqual(cut, ['intro'])
+  assert.equal(turn.events.filter(e => e.type === 'BARGE_IN').length, 1)
+})
+
+test('a preview admitted inside device cutoff inherits the failed filler stop', async t => {
+  let submissions = 0
+  let preview: Promise<boolean> | undefined
+  const turn = await setupTurn(t, () => assert.fail('unexpected reply'), {
+    device: {
+      ready: true, pid: 1, filler: () => true, async end() {},
+      async submit() { submissions++ },
+      async cutoff() {
+        preview = turn.coordinator.playLocal('preview', firstSentence, 'bench', 'neutral')
+        return false
+      },
+    },
+  })
+  assert.ok(turn.coordinator.canTriggerFiller('intro'))
+  turn.coordinator.interrupt('operator')
+  assert.equal(await preview, false)
+  assert.equal(submissions, 0)
+  assert.equal(turn.coordinator.operatorStatus.busy, false)
+})
+
+for (const source of ['demo', 'filler', 'device'] as const) {
+  test('local ownership precedes a reentrant ' + source + ' notification', async t => {
+    let second: Promise<boolean> | undefined
+    const submitted: string[] = []
+    const turn = await setupTurn(t, () => assert.fail('unexpected reply'), {
+      device: {
+        ready: true, pid: 1, filler: () => true, async end() {},
+        async cutoff() {
+          if (source === 'device') second = turn.coordinator.playLocal('other', firstSentence, 'bench', 'neutral')
+        },
+        async submit(_, { id }) { submitted.push(id) },
+      },
+      observe(channel, event) {
+        if ((source === 'demo' && channel === 'demo') || (source === 'filler' && event.type === 'BARGE_IN'))
+          second = turn.coordinator.playLocal('other', firstSentence, 'bench', 'neutral')
+      },
+    })
+    const c = turn.coordinator
+    if (source !== 'demo') assert.ok(c.canTriggerFiller('intro'))
+    const demo = await c.handleDemo({ type: 'speak', text: firstSentence, emotion: 'neutral' })
+    assert.ok(demo.ok)
+    assert.equal(await second, false)
+    await c.waitForActiveTurn()
+    assert.deepEqual(submitted, [demo.id])
+    assert.equal(turn.context.getMemorySnapshot().pairs.length, 0)
+  })
+}
+
 for (const demo of [false, true]) for (const setupFails of [false, true]) {
   test(`local completion publication preserves playback and setup errors, demo=${demo}, setupFails=${setupFails}`, async t => {
     const errors = t.mock.method(console, 'error', () => {})
