@@ -10,6 +10,10 @@ export const cues = /** @type {const} */ ([
 ])
 
 export const voicePreviewText = '欢迎回来！刚才是谁说的，最后一局就下播？'
+export const tsukuyomiPages = {
+  corpusPage: 'https://tyc.rei-yumesaki.net/material/corpus/',
+  samplePage: 'https://tyc.rei-yumesaki.net/material/voice/sample-voice/',
+}
 
 /** @param {unknown} value */
 export function isVoiceChoice(value) {

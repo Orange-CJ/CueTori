@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
-import { voicePreviewText, voiceTranscript } from '../../../contracts/rehearsal.mjs'
+import { tsukuyomiPages, voicePreviewText, voiceTranscript } from '../../../contracts/rehearsal.mjs'
 import { ArrowRight, Check, ChevronLeft, ExternalLink, FolderOpen, LoaderCircle, RefreshCw, Volume2, X } from 'lucide-react'
 
 type VoiceMode = 'mandarin' | 'original'
 type VoiceChoice = { device: number | null; mode: VoiceMode }
-type Action = 'scan' | 'cuda' | 'model' | 'voice' | 'downloadCuda' | 'downloadVc' | 'downloadModel' | 'verify' | 'preview' | 'cancel' | 'save'
+type Action = keyof typeof tsukuyomiPages | 'scan' | 'cuda' | 'model' | 'voice' | 'downloadCuda' | 'downloadVc' | 'downloadModel' | 'verify' | 'preview' | 'cancel' | 'save'
   | 'maker' | 'recheckMaker' | 'wav' | 'extract' | 'importTools' | 'downloadTools' | 'modelPage' | 'reveal'
 type Item = 'python' | 'worker' | 'vc' | 'cuda' | 'model' | 'voice'
 type Scan = {
@@ -19,6 +19,31 @@ export type SetupRequest = (action: Action, value?: VoiceChoice | string) => Pro
 const labels = { python: 'Python 音频组件', worker: 'Cosy 语音组件', vc: 'VC++ 运行库 · x64', cuda: 'CUDA 12.8', model: '语音权重', voice: '参考音色' }
 const pages = ['检查环境', '准备音色', '试听并保存']
 const files: Item[][] = [['python', 'worker', 'vc', 'cuda'], ['model', 'voice']]
+
+function VoiceSource({ busy, open }: { busy: boolean; open: (action: keyof typeof tsukuyomiPages) => void }) {
+  const [source, setSource] = useState<keyof typeof tsukuyomiPages>('corpusPage')
+  const corpus = source === 'corpusPage'
+  const credit = '本直播的语音合成使用了免费素材角色「つくよみちゃん」（© Rei Yumesaki）公开提供的语音数据。\n' +
+    (corpus ? 'つくよみちゃんコーパス' : 'つくよみちゃんのサンプルボイス') + '（CV.夢前黎）\n' + tsukuyomiPages[source]
+  return <details className="voice-source">
+    <summary>没有录音？推荐月读酱 · つくよみちゃん</summary>
+    <p>作者允许按条件用于语音合成和直播。请先阅读官网条款，自行下载。不要转发录音或制作好的音色。</p>
+    <select aria-label="月读酱参考音" value={source} disabled={busy}
+      onChange={e => setSource(e.target.value === 'samplePage' ? 'samplePage' : 'corpusPage')}>
+      <option value="corpusPage">推荐 · 语料库 002（有台本，约 7.5 秒）</option>
+      <option value="samplePage">备选 · 平静完整版（约 7.5 秒）</option>
+    </select>
+    <p>{corpus
+      ? '解压 Vol.1，在 01 WAV 里选 VOICEACTRESS100_002.wav。打开 04 台本 → ★台本テキスト → 01，复制同编号冒号后的日文原文。'
+      : '选 02 平静的「名乗り＆セリフ」完整版，逐字填写日文原文。无法确认原文时请用带台本的语料库。'}</p>
+    <button className="file-link" disabled={busy} onClick={() => open(source)}>查看官网条款和下载页<ExternalLink /></button>
+    <p>中文直播建议先听「普通话引导」。自动读弹幕或回复时，请过滤针对他人的批评、攻击，以及号召支持或反对特定政治立场、宗教或思想的内容。</p>
+    <p>仅播出节目时，请在直播间简介等处署名。允许他人复用声音前请另查语料库第③类条款。</p>
+    <label>本项音源的署名示例（点选后复制）
+      <textarea rows={4} readOnly value={credit} onClick={e => e.currentTarget.select()} />
+    </label>
+  </details>
+}
 
 export function VoiceSetup({ request, close }: { request: SetupRequest; close(saved: boolean): void }) {
   const dialog = useRef<HTMLDialogElement>(null)
@@ -110,7 +135,8 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
       if (result.saved) setSaved(true)
       if (result.error && !result.unavailable) setError(result.error)
     } catch {
-      setError(action === 'downloadVc' ? '未能打开浏览器，请在微软官网搜索 Visual C++ v14 可再发行组件。'
+      setError(action === 'corpusPage' || action === 'samplePage' ? '未能打开浏览器，请复制署名末尾的网址访问官网。'
+        : action === 'downloadVc' ? '未能打开浏览器，请在微软官网搜索 Visual C++ v14 可再发行组件。'
         : '操作未完成，请重新检查或重启试播。')
     } finally {
       setBusy(undefined)
@@ -157,6 +183,7 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
             <button className="file-link" disabled={!!busy} onClick={() => run('reveal')}><FolderOpen />打开文件位置</button>
           </> : <>
             <p>选一段 3–30 秒的清晰单人录音，建议 5–12 秒，避开音乐、回声和长停顿。</p>
+            <VoiceSource busy={!!busy} open={run} />
             <div className="wav-picker">
               <button className="secondary" disabled={!!busy || !!unavailable} onClick={() => run('wav')}><FolderOpen />{wav ? '更换 WAV' : '导入 WAV'}</button>
               <strong>{wav ? wav.name + ' · ' + wav.seconds + ' 秒' : '尚未选择录音'}</strong>
@@ -226,6 +253,7 @@ export function VoiceSetup({ request, close }: { request: SetupRequest; close(sa
                   <button className="secondary" disabled={!!busy} onClick={() => run(id)}>{ok ? '更换' : id === 'cuda' ? '选择目录' : '选择文件'}</button>}
               </li>
             })}</ol>
+            {step === 1 && <VoiceSource busy={!!busy} open={run} />}
             <p className="extra">{step === 0 ? '需要 NVIDIA 显卡和驱动。若已安装 CUDA，请选择可信的 CUDA 12.8 安装目录或其中的 bin 文件夹。'
               : '请只使用获授权的音色。新制作的 GGUF 包含录音特征和原文，请妥善保管。'}</p>
           </> : <>

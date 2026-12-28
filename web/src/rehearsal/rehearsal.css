@@ -191,7 +191,12 @@ dialog::backdrop { background: #241b4766; backdrop-filter: blur(4px) }
 .voice-mode legend { padding: 0; font-weight: 600 }
 .voice-mode label { display: inline-flex; align-items: center; gap: 6px; margin: 10px 16px 8px 0; cursor: pointer }
 .voice-mode input { accent-color: var(--brand); margin: 0 }
-.voice-mode p { color: #57546e; line-height: 1.6; font-size: 13px }
+.voice-mode p, .voice-source p { color: #57546e; line-height: 1.6; font-size: 13px }
+.voice-source { background: #f6f5ff; padding: 12px 14px; border-radius: 12px; overflow-wrap: anywhere }
+ol + .voice-source { margin-top: 14px }
+.voice-source summary { color: #5442b6; font-weight: 600; cursor: pointer }
+.voice-source :is(p, select, label) { display: block; margin-top: 10px }
+.voice-source textarea { display: block; margin-top: 6px; font: inherit; font-size: 13px; resize: vertical }
 .voice-maker { display: grid; gap: 15px; overflow-wrap: anywhere }
 .voice-maker textarea { font: inherit; font-weight: 400; line-height: 1.6; resize: vertical }
 .voice-maker :is(.wav-picker, .permission, .model-actions) { display: flex; align-items: center; gap: 12px }
