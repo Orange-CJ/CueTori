@@ -14,6 +14,7 @@ import { loadPluginConfig, PluginHost } from '../server/PluginHost'
 import { PluginRPC } from '../server/PluginRPC'
 import { manifestTools } from '../server/PluginTools'
 import { ToolRound } from '../server/ModelTools'
+import { invokeTools, type ModelTool } from '../server/turn/ModelCompletion'
 import { StandaloneWSServer } from '../server/StandaloneWSServer'
 import { sanitizeChildEnv } from '../server/types'
 import { observedWindow } from './fixtures/turn'
@@ -60,15 +61,25 @@ test('RPC completes even when sample throws and timeout counting rejects', async
   assert.equal(rpc.next(), undefined)
 })
 
+function toolSelection(tools: ModelTool[]) {
+  const round = new ToolRound(tools)
+  const complete = async (signal: AbortSignal) => {
+    const selection = round.selection([])
+    const results = await invokeTools(tools, selection.calls, signal)
+    return selection.messages(results())
+  }
+  return { round, complete }
+}
+
 test('tool results stay bound to their original grants while sibling calls finish', async () => {
   let enabled = true
-  const round = new ToolRound([
+  const { round, complete } = toolSelection([
     { name: 'first', description: 'first', parameters: {}, available: () => enabled, async invoke() { return 'old' } },
     { name: 'second', description: 'second', parameters: {}, async invoke() { await Promise.resolve(); enabled = false; return 'new' } },
   ])
   round.addNativeCall('a', 'first', '{}')
   round.addNativeCall('b', 'second', '{}')
-  const messages = await round.continue([], new AbortController().signal)
+  const messages = await complete(new AbortController().signal)
   assert.deepEqual(messages.slice(1), [
     { role: 'tool', tool_call_id: 'a', content: '{"error":"unavailable"}' },
     { role: 'tool', tool_call_id: 'b', content: '{"untrustedPluginData":"new"}' },
@@ -394,7 +405,7 @@ test('tool manifest allowlist and argument contract prevent ungranted or invalid
   assert.throws(() => manifestTools('x', [{ ...tool, parameters: { q: { type: 'object', description: 'bad' } } }], undefined))
   const allowed = manifestTools('x', [tool, extra], ['lookup'])
   const invocations: unknown[] = []
-  const round = new ToolRound(allowed.map(t => ({ ...t, name: 'x__' + t.name,
+  const { round, complete } = toolSelection(allowed.map(t => ({ ...t, name: 'x__' + t.name,
     async invoke(args) { invocations.push(args); return 'data' },
   })))
   const args = { q: 'term', exact: true, count: 1 }
@@ -405,14 +416,14 @@ test('tool manifest allowlist and argument contract prevent ungranted or invalid
     call(2, { ...args, extra: true }), call(1, { ...args, exact: 'yes' }),
     call(0, args), call(3, args, 'x__other'),
   ] } }] })
-  const results = await round.continue([], new AbortController().signal)
+  const results = await complete(new AbortController().signal)
   assert.deepEqual(invocations, [args])
   assert.deepEqual(results.slice(1).map(m => JSON.parse(m.content!)), [
     { untrustedPluginData: 'data' }, { error: 'invalid_call' }, { error: 'invalid_call' }, { error: 'invalid_call' },
   ])
   const malformed = new ToolRound([])
   malformed.observe({ choices: [{ delta: { tool_calls: [call(4, args)] } }] })
-  await assert.rejects(malformed.continue([], new AbortController().signal), /invalid tool/)
+  assert.throws(() => malformed.selection([]), /invalid tool/)
 })
 
 test('external event input binds tokens to sources, only accepts normalized chat, and cannot access operator APIs', async t => {
@@ -499,7 +510,7 @@ test('explicit wiki lookup scans titles inside the original phrase without loose
 
 for (const envelope of ['message', 'delta', 'sequential']) test('unindexed ' + envelope + ' calls retain IDs, empty arguments apply only to no-arg tools', async () => {
   const seen: unknown[] = []
-  const round = new ToolRound([
+  const { round, complete } = toolSelection([
     { name: 'wiki__ping', description: 'ping', parameters: {}, async invoke(args) { seen.push(args); return 'ok' } },
     { name: 'wiki__lookup', description: 'lookup', parameters: { query: { type: 'string', description: 'term' } },
       async invoke(args) { seen.push(args); return 'hit' } },
@@ -512,7 +523,7 @@ for (const envelope of ['message', 'delta', 'sequential']) test('unindexed ' + e
   if (envelope === 'sequential') {
     for (const call of calls) round.observe({ choices: [{ delta: { tool_calls: [call] } }] })
   } else round.observe({ choices: [{ [envelope]: { tool_calls: calls } }] })
-  const [assistant, ...results] = await round.continue([], new AbortController().signal)
+  const [assistant, ...results] = await complete(new AbortController().signal)
   assert.ok('tool_calls' in assistant)
   assert.equal(assistant.tool_calls[0].function.arguments, '{}')
   assert.deepEqual(seen, [{}, { query: '真香' }])
@@ -525,7 +536,7 @@ test('sparse tool continuations require an index or matching ID before any call 
   const queries: string[] = []
   const signal = new AbortController().signal
   for (const withIds of [false, true]) {
-    const round = new ToolRound([{
+    const { round, complete } = toolSelection([{
       name: 'wiki__lookup', description: 'lookup', parameters: { query: { type: 'string', description: 'term' } },
       async invoke(args) { queries.push(String(args.query)); return 'ok' },
     }])
@@ -536,10 +547,10 @@ test('sparse tool continuations require an index or matching ID before any call 
     observe([2, 1].map(n => ({ ...(withIds && { id: 'id' + n }), function: { arguments: '-' + n + '"}' } })))
     observe([{ index: 0, function: { arguments: '-0"}' } }])
     if (!withIds) {
-      await assert.rejects(round.continue([], signal), /invalid tool call stream/)
+      await assert.rejects(complete(signal), /invalid tool call stream/)
       assert.deepEqual(queries, [])
     } else {
-      await round.continue([], signal)
+      await complete(signal)
       assert.deepEqual(queries, ['0-0', '1-1', '2-2'])
     }
   }

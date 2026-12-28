@@ -3,6 +3,7 @@ import type { ClientFrame, DemoReply, DemoRequest, OperatorStatus } from '../con
 import type { Config } from './config'
 import { ContextManager } from './ContextManager'
 import { llmApiKey, makeLlmEndpoint, type LlmEndpoint } from './LlmEndpoint'
+import { httpCompletion } from './LLMStreamWorker'
 import type { Metrics } from './Metrics'
 import { OperatorCommands, type OperatorDeps, type OperatorHub } from './OperatorCommands'
 import { TurnCoordinator } from './TurnCoordinator'
@@ -35,7 +36,7 @@ interface RuntimeDeps extends Omit<OperatorDeps, 'context' | 'flushMemory'>,
   metrics: Metrics
   diagnostics?: boolean
   observe?: TurnDeps['observe']
-  getLlmKey?: TurnDeps['getLlmKey']
+  getLlmKey?: () => string | undefined
   onProviderUsage?: LlmEndpoint['onProviderUsage']
   requestBudget?: LlmEndpoint['budget']
   getAstraStatus?: () => OperatorStatus['astra']
@@ -74,8 +75,8 @@ export class TurnRuntime extends TurnCoordinator<OperatorHub> {
     super({
       config: { ttsPlaybackMode, ttsBufferMarginMs, ttsLoudnessNormalize, ttsTargetRmsDbfs, ttsEmotionGainDb,
         cosyFirstBufferSeconds, cosyBufferSeconds, blockedWords, blockedReply, idleTopics },
-      endpoint: { ...makeLlmEndpoint(config), onProviderUsage: input.onProviderUsage, budget: input.requestBudget },
-      getLlmKey: input.getLlmKey ?? (() => llmApiKey(config)),
+      completion: httpCompletion({ ...makeLlmEndpoint(config), onProviderUsage: input.onProviderUsage, budget: input.requestBudget },
+        input.getLlmKey ?? (() => llmApiKey(config))),
       metrics: input.diagnostics === false ? silentDiagnostics(metrics.faults) : metrics,
       context, shutdownSignal, tts: input.tts, device: input.device, voices: input.voices,
       beforeEvent: input.beforeEvent, replyProvider: input.replyProvider,

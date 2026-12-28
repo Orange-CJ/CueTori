@@ -6,7 +6,7 @@ import { mkdir, readFile, rmdir, stat, writeFile } from 'node:fs/promises'
 import { delimiter, join } from 'node:path'
 import { type ServerResponse } from 'node:http'
 import { budgetMs, initial, timing } from '../contracts/index'
-import { parseRetryAfterMs } from '../server/TurnCoordinator'
+import { parseRetryAfterMs } from '../server/retryAfter'
 import { Astra, astraOptions, astraProcess, gameRoute } from '../server/Astra'
 import { loadAstraControl } from '../server/AstraControl'
 import { WorkerProcess } from '../server/WorkerProcess'
@@ -20,7 +20,7 @@ test('a provider notification cannot replay a rate-limited interruption on a usa
   const turn = await setupTurn(t, (req, res) => { req.resume(); writeDelta(res, firstSentence); finishStream(res) }, {
     replyProvider: {
       firstClauseChars: 7, get ready() { return ready }, recover: () => Infinity, invalidate() {},
-      async *stream(prompt, _selected, _signal, _trace, fallback, tail) { yield* fallback.stream(prompt, tail) },
+      async *stream() { yield { type: 'unavailable' } },
     },
   })
   t.mock.method(performance, 'now', () => now)
@@ -48,6 +48,48 @@ test('a provider notification cannot replay a rate-limited interruption on a usa
   assert.equal(turn.deviceCalls.filter(call => call === 'cutoff').length, 1)
   assert.deepEqual(turn.context.getMemorySnapshot().pairs.map(p => p.kind), ['sc', 'chat', 'sc'])
 })
+
+for (const phase of ['before text', 'after text', 'after tail', 'after done']) {
+  test('only one fallback before provider output: ' + phase, async t => {
+    let closed = false, resumed = false
+    const requests: string[] = []
+    const turn = await setupTurn(t, (req, res) => {
+      assert.ok(closed)
+      let body = ''
+      req.on('data', chunk => { body += chunk })
+      req.on('end', () => {
+        const { messages, tools } = JSON.parse(body)
+        assert.equal(tools, undefined)
+        requests.push(JSON.parse(messages.at(-1).content).selected.text)
+        writeDelta(res, firstSentence)
+        finishStream(res)
+      })
+    }, {
+      thinking: 'disabled',
+      plugins: { references: async () => [], modelTools: () => assert.fail('unexpected tool grant') },
+      replyProvider: {
+        ready: true, firstClauseChars: 7, recover: () => Infinity, invalidate() {},
+        async *stream(prompt, _selected, _signal, _progress, tail) {
+          try {
+            if (phase === 'before text') prompt.at(-1)!.content = 'replacement'
+            if (phase === 'after text' || phase === 'after done') yield { type: 'text', delta: firstSentence }
+            if (phase === 'after tail') tail('stop')
+            if (phase === 'after done') yield { type: 'done', finishReason: 'stop' }
+            else yield { type: 'unavailable' }
+            resumed = true
+          } finally { closed = true }
+        },
+      },
+    })
+    const result = await turn.start(makeEvent({ text: '原始问题' }))
+    await turn.coordinator.waitForActiveTurn()
+    assert.equal(closed, true)
+    assert.equal(resumed, false)
+    assert.equal(result.ok, phase === 'before text' || phase === 'after done')
+    assert.deepEqual(requests, phase === 'before text' ? ['原始问题'] : [])
+    assert.equal(turn.deviceCalls.filter(c => c === 'speak_done').length, 1)
+  })
+}
 
 test('Astra routes chat, current game UI and changes separately', () => {
   assert.deepEqual(['午饭吃什么', '刚才说的暗号呢', '右上角有多少金币', 'ＮＰＣ 在哪', '画面有什么变化'].map(text => gameRoute(text)),
@@ -315,13 +357,16 @@ async function setupAstra(t: TestContext, rotationMs = 0, onFrames?: () => void)
   })
   t.after(() => astra.close())
   await astra.warm('host')
-  const turn = async (persona = 'host', expected = state.fail ? 'backup' : 'ok') => {
+  const turn = async (persona = 'host', expected = state.fail ? 'unavailable' : 'ok') => {
     const stream = astra.stream([{ role: 'system', content: persona }], '画面', new AbortController().signal,
-      () => {}, { async *stream() { yield { type: 'text', delta: 'backup' } } }, () => {}, () => true)
+      () => {}, () => {}, () => true)
     let text = ''
     for await (const event of stream) if (event.type === 'text') {
       if (!text && expected === 'ok') assert.equal(event.delta, 'o')
       text += event.delta
+    } else if (event.type === 'unavailable') {
+      assert.equal(text, '')
+      text = 'unavailable'
     } else if (event.type === 'done') {
       assert.equal(event.usage?.prompt_cache_hit_tokens, 320)
       assert.equal(event.usage?.prompt_cache_miss_tokens, 480)
@@ -344,10 +389,10 @@ test('without an HTTP key, paid replies wait for the provider and resume exactly
   const { coordinator, window, context, metrics, start } = await setupTurn(t, () => assert.fail('unexpected HTTP'), {
     replyProvider: {
       firstClauseChars: 7, get ready() { return ready }, recover, invalidate() {},
-      async *stream(prompt, selected, _signal, _trace, fallback, tail) {
+      async *stream(_prompt, selected) {
         assert.ok(ready)
         // Bound the mock so a regression cannot starve the test runner's timers.
-        if (selected === '仅备用' && ++declines <= 2) return yield* fallback.stream(prompt, tail)
+        if (selected === '仅备用' && ++declines <= 2) return yield { type: 'unavailable' }
         yield { type: 'text', delta: firstSentence }
         yield { type: 'done', finishReason: 'stop' }
       },
@@ -476,7 +521,7 @@ test('Astra replaces an idle disconnected worker while the current request uses 
   old['onExit']('idle disconnect')
   assert.equal(astra.state, 'fallback')
   const warmed = new Promise<void>(resolve => { ready.notify = resolve })
-  await turn('host', 'backup')
+  await turn('host', 'unavailable')
   assert.equal(metrics.includes('astra.unavailable'), false)
   await warmed
   assert.equal(start.mock.callCount(), 2)
@@ -491,7 +536,7 @@ test('a disconnect does not bypass Astra quota', async t => {
   const old = start.mock.calls[0].this as WorkerProcess
   await old['onLine']({ method: 'account/rateLimits/updated', params: { rateLimits: { primary: { usedPercent: 100 } } } })
   old['onExit']('idle disconnect')
-  await turn('host', 'backup')
+  await turn('host', 'unavailable')
   assert.equal(astra.state, 'quota')
   assert.equal(start.mock.callCount(), 1)
 })
@@ -601,8 +646,8 @@ test('Astra backs off on a background warmup limit without losing the finished r
   assert.equal(metrics.at(-1), 'astra.spare.failed')
   assert.equal(changes.at(-1), 'quota')
   now += 299_999
-  await turn('host', 'backup')
-  await turn('host', 'backup')
+  await turn('host', 'unavailable')
+  await turn('host', 'unavailable')
   assert.equal(metrics.at(-1), 'astra.quota')
   assert.equal(calls.length, 1)
   assert.equal(start.mock.callCount(), 1)

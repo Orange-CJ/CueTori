@@ -1,23 +1,25 @@
-import type { Mood, PaidOutcome, ServerPayloads, Settings, StreamEvent, WorldEvent } from '../../contracts/index'
+import type { Mood, PaidOutcome, ServerPayloads, Settings, WorldEvent } from '../../contracts/index'
 import type { PlaybackConfig } from '../TTSPipeline'
 import type { ContextManager, PromptSources } from '../ContextManager'
-import type { LlmEndpoint } from '../LlmEndpoint'
+import type { TraceCode } from '../../contracts/trace'
 import type { TurnDiagnostics } from './diagnostics'
 import type { PlaybackDevice, PlaybackSession } from '../PlaybackSession'
-import type { ModelTool } from '../ModelTools'
-import type { AttachProviderSession, BeforeEvent, Prompt, RequestProgress, SentenceEngine, StreamEngine, Submit } from '../types'
+import type { CompletionSource, ModelEvent, ModelTool } from './ModelCompletion'
+import type { AttachProviderSession, BeforeEvent, Prompt, RequestProgress, SentenceEngine, Submit } from '../types'
 import type { Decision } from '../ReplyCandidates'
 
 type TtsWorker = SentenceEngine & { ready: boolean; voice: string }
 
-// External reply providers get text-only fallback, without model tool grants.
+// A session can decline an input. It never receives credentials or a callable fallback.
 interface ReplyProvider {
+  readonly trace?: TraceCode
   readonly firstClauseChars: number
   readonly ready: boolean
   recover(persona: string): number
   invalidate(): void
   stream(prompt: Prompt, selectedText: string | undefined, signal: AbortSignal,
-    progress: (event: RequestProgress) => void, fallback: StreamEngine, tail: (reason: string) => void, attach: AttachProviderSession): AsyncIterable<StreamEvent>
+    progress: (event: RequestProgress) => void, tail: (reason: string) => void,
+    attach: AttachProviderSession): AsyncIterable<ModelEvent | { type: 'unavailable' }>
 }
 
 export interface TurnSettings {
@@ -37,8 +39,7 @@ export interface TurnDeps {
   beforeEvent?: BeforeEvent
   shutdownSignal: AbortSignal
   observe: (source: string, raw: Record<string, unknown>) => void
-  getLlmKey: () => string | undefined
-  endpoint: LlmEndpoint
+  completion: CompletionSource
   replyProvider?: ReplyProvider
   idleIntervalOverrideMs?: number
 }
@@ -65,7 +66,7 @@ export interface ActiveTurn {
 }
 
 export interface ReplyHost extends PlaybackHost {
-  requestKey(): string | undefined
+  openCompletion: CompletionSource['open']
   refreshInputs(turn: ActiveTurn): readonly WorldEvent[]
   authFailed(): void
   backoff(until: number): void
@@ -75,7 +76,7 @@ export interface ReplyHost extends PlaybackHost {
 }
 
 export type ReplyDeps = Pick<TurnDeps, 'config' | 'tts' | 'context' | 'references' | 'modelTools' | 'metrics' | 'observe'
-  | 'replyProvider' | 'endpoint'>
+  | 'replyProvider'>
 
 export interface ReplyContext {
   session: string | undefined

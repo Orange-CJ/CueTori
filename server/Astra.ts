@@ -4,7 +4,7 @@ import { basename, delimiter, dirname, isAbsolute, join, relative, sep } from 'n
 import { Writable } from 'node:stream'
 import { astraModelPattern, promptCacheCounts, type AstraStatus, type StreamEvent, type Usage } from '../contracts/index'
 import { record } from './NativeStream'
-import { Channel, type AttachProviderSession, type Prompt, type RequestProgress, type StreamEngine } from './types'
+import { Channel, notify, type AttachProviderSession, type Prompt, type RequestProgress } from './types'
 import { WorkerProcess } from './WorkerProcess'
 
 type AstraOptions = { home: string; model: string; keywords: string[] }
@@ -320,10 +320,14 @@ export class Astra {
   private warmupRevision = 0
   private retiring = Promise.resolve()
 
+  readonly trace = 'astra'
   readonly firstClauseChars = 7
+  private readonly countMetric: (name: string) => void
   constructor(private readonly options: AstraOptions, private readonly frames: (pair: boolean, signal: AbortSignal) => Promise<GameFrames | null>,
-    private readonly countMetric: (name: string) => void,
-    private readonly onStateChange?: (state: AstraStatus['state']) => void) {}
+    countMetric: (name: string) => void,
+    private readonly onStateChange?: (state: AstraStatus['state']) => void) {
+    this.countMetric = name => notify(name, () => countMetric(name))
+  }
 
   invalidate() { this.warmupRevision++ }
 
@@ -348,8 +352,7 @@ export class Astra {
   }
 
   private notify() {
-    try { this.onStateChange?.(this.state) }
-    catch { console.error('astra.status.publish_failed') }
+    notify('astra.status.publish_failed', () => this.onStateChange?.(this.state))
   }
 
   reload(persona: string) {
@@ -441,16 +444,16 @@ export class Astra {
   }
 
   async *stream(prompt: Prompt, selectedText: string | undefined, signal: AbortSignal, progress: (event: RequestProgress) => void,
-    fallback: StreamEngine, tail: (reason: string) => void, attach: AttachProviderSession): AsyncGenerator<StreamEvent> {
+    tail: (reason: string) => void, attach: AttachProviderSession): AsyncGenerator<StreamEvent | { type: 'unavailable' }> {
     const persona = prompt[0].content
     const c = this.connection
     if (signal.aborted || this.closed) return
     if (!c || c.disconnected || this.warming) {
       void this.warm(persona)
-      yield* fallback.stream(prompt, tail)
+      yield { type: 'unavailable' }
       return
     }
-    let sent = false, done = false, timedOut = false
+    let done = false, timedOut = false
     const abort = () => this.retire()
     signal.addEventListener('abort', abort, { once: true })
     const deadline = setTimeout(() => { timedOut = true; abort() }, 6500)
@@ -483,19 +486,21 @@ export class Astra {
       if (!lane.uses) attach(lane, false)
       lane.scene = view?.scene
       lane.uses++
-      this.countMetric('astra.frames.' + (view?.images.length ?? 0))
-      if (signal.aborted || this.closed) return
-      for await (const event of c.turn(lane.id, input)) {
-        if (signal.aborted || this.closed) return
-        if (this.connection !== c) throw Error('timeout')
-        clearTimeout(deadline)
-        if (event.type === 'text') sent = true
-        if (event.type === 'done') {
-          done = true
-          tail('stop')
-          if (view) void c.refill(persona, this.countMetric)
+      // Nothing optional can run between the final frame check and dispatch.
+      try {
+        for await (const event of c.turn(lane.id, input)) {
+          if (signal.aborted || this.closed) return
+          if (this.connection !== c) throw Error('timeout')
+          clearTimeout(deadline)
+          if (event.type === 'done') {
+            done = true
+            tail(event.finishReason)
+            if (view) void c.refill(persona, this.countMetric)
+          }
+          yield event
         }
-        yield event
+      } finally {
+        this.countMetric('astra.frames.' + (view?.images.length ?? 0))
       }
       return
     } catch (error) {
@@ -506,7 +511,6 @@ export class Astra {
       signal.removeEventListener('abort', abort)
       if (!done) this.retire()
     }
-    if (sent) yield { type: 'error', status: null, code: 'llm_cut', message: 'astra interrupted', retriable: false }
-    else if (!signal.aborted && !this.closed) yield* fallback.stream(prompt, tail)
+    if (!signal.aborted && !this.closed) yield { type: 'unavailable' }
   }
 }

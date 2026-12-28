@@ -1,6 +1,6 @@
-import type { Settings } from '../contracts/index'
+import type { Settings, ToolDefinition } from '../contracts/index'
 import { chatProfile, type LlmEndpoint } from './LlmEndpoint'
-import { toolSchema, type CompletionMessage, type ModelTool } from './ModelTools'
+import { toolSchema, type CompletionMessage } from './ModelTools'
 
 function generationOptions(profile: ReturnType<typeof chatProfile>, settings: Readonly<Settings>) {
   const { thinking, temperature, top_p } = settings
@@ -21,7 +21,7 @@ function generationOptions(profile: ReturnType<typeof chatProfile>, settings: Re
 }
 
 export function chatRequest(endpoint: LlmEndpoint, settings: Readonly<Settings>,
-  messages: readonly CompletionMessage[], tools?: readonly ModelTool[]) {
+  messages: readonly CompletionMessage[], tools?: readonly ToolDefinition[]) {
   const profile = chatProfile(endpoint)
   const limit = endpoint.budget?.maxTokens
   return JSON.stringify({

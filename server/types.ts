@@ -1,4 +1,4 @@
-import type { AudioChunk, EmotionTag, MemoryChatPair, Message, Payload, ReplyItem, Sentence, ServerPayloads, StreamEvent, WorldEvent } from '../contracts/index'
+import type { AudioChunk, EmotionTag, MemoryChatPair, Message, Payload, ReplyItem, Sentence, ServerPayloads, WorldEvent } from '../contracts/index'
 import type { TurnDiagnostics, TurnTrace } from './turn/diagnostics'
 
 export type Submit = (event: Payload<ServerPayloads>, audience?: 'stage' | 'operator' | 'all') => void
@@ -76,9 +76,6 @@ export type RequestProgress =
   | { type: 'tls_ready' | 'request_flushed' | 'first_bytes' | 'response_progress' | 'tool_tail' | 'tools_start' | 'tools_done' }
   | { type: 'response_headers'; status: number | undefined }
   | { type: 'transport_error'; code: string }
-export interface StreamEngine {
-  stream(messages: Prompt, onTailWait?: (reason: string) => void): AsyncIterable<StreamEvent>
-}
 export type SentenceFailure = 'skipped' | 'failed' | 'partial'
 export interface SentenceEngine {
   productionRtf: number

@@ -1,12 +1,12 @@
-import type { StreamEvent, Usage } from '../contracts/index'
-import type { CompletionMessage, ModelTool, ToolRound } from './ModelTools'
+import type { StreamEvent, ToolDefinition, Usage } from '../contracts/index'
+import type { CompletionMessage, ToolRound } from './ModelTools'
 
 // Opaque provider items live for one tool round only, never in conversation memory.
 export type NativeHistory = Record<string, unknown>[]
 export interface NativeContext {
   round?: ToolRound
   history: NativeHistory
-  tools: readonly ModelTool[]
+  tools: readonly ToolDefinition[]
   onUsage?: (usage: object) => void
   progress: () => void
 }

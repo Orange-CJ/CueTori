@@ -1,9 +1,8 @@
-import { timing, type OperatorDiagnostics, type StreamEvent, type TurnMetrics } from '../../contracts/index'
-import { LLMStreamWorker, type LlmEndpoint } from '../LLMStreamWorker'
-import { llmToolsEnabled } from '../LlmEndpoint'
+import type { OperatorDiagnostics, TurnMetrics } from '../../contracts/index'
+import { withTools, type ModelEvent, type ModelFailure, type StreamEngine } from './ModelCompletion'
 import { TurnWatchdog } from '../TurnWatchdog'
 import type { Window } from '../Window'
-import { notify, notifyTrace, readDiagnostic, viewerKind, viewerText, type RequestProgress } from '../types'
+import { notify, notifyTrace, readDiagnostic, viewerKind, viewerText, type Prompt, type RequestProgress } from '../types'
 import type { ReplyOutput } from './ReplyOutput'
 import type { ActiveTurn, ReplyContext, ReplyDeps, ReplyHost } from './types'
 
@@ -26,14 +25,11 @@ export interface ReplyRequest {
 export class ReplyModel {
   private llmFailure: 'timeout' | 'error' | null = null
   private requestPhase: 'idle' | 'requesting' | 'receiving' = 'idle'
-  private readonly llmEndpoint: LlmEndpoint
 
   constructor(
     private readonly deps: ReplyDeps,
     private readonly host: ReplyHost,
-  ) {
-    this.llmEndpoint = deps.endpoint
-  }
+  ) {}
 
   get state(): OperatorDiagnostics['llm'] {
     return this.requestPhase === 'idle' ? this.llmFailure ?? 'idle' : this.requestPhase
@@ -109,16 +105,20 @@ export class ReplyModel {
     turn.abort.signal.addEventListener('abort', waitForFinish, { once: true })
     try {
       if (modelAbort.signal.aborted) return
-      const key = this.host.requestKey()
+      const progress = (event: RequestProgress) => {
+        watchdog.progress(event, performance.now())
+        if (event.type !== 'response_progress') observe(event)
+      }
+      const engine = this.host.openCompletion(snapshot, modelAbort.signal, progress, () => { turn.promptSealed = true })
       const { replyProvider } = this.deps
-      if (!key && !replyProvider) return notifyTrace(traces, decision.id, 'no_key')
+      if (!engine && !replyProvider) return notifyTrace(traces, decision.id, 'no_key')
       const lookup = decision.kind === 'idle' ? undefined : this.deps.references
       if (lookup) notifyTrace(traces, decision.id, 'references')
       const references = lookup ? await lookup(decision.selected, modelAbort.signal) : undefined
       if (modelAbort.signal.aborted) return
       if (lookup) notifyTrace(traces, decision.id, 'references_done')
-      const tools = decision.kind !== 'idle' && !replyProvider && llmToolsEnabled(this.llmEndpoint, snapshot.thinking)
-        ? this.deps.modelTools?.() ?? [] : []
+      const select = decision.kind !== 'idle' && !replyProvider ? engine?.selectTools : undefined
+      const tools = select ? this.deps.modelTools?.() ?? [] : []
       const peers = this.host.refreshInputs(turn)
       if (modelAbort.signal.aborted) return
       const prompt = this.deps.context.assemble(
@@ -131,38 +131,13 @@ export class ReplyModel {
           trackSources: sources => { turn.promptSources = sources },
         }
       )
-      let continuing = false
-      const progress = (event: RequestProgress) => {
-        watchdog.progress(event, performance.now())
-        if (event.type === 'response_progress') return
-        if (event.type === 'tool_tail') continuing = true
-        // A tool selection can still resend the prompt in its continuation.
-        if (event.type === 'response_headers' && (!tools.length || continuing)) turn.promptSealed = true
-        observe(event)
-      }
-      const worker = key ? new LLMStreamWorker(key, snapshot, modelAbort.signal, this.llmEndpoint, progress, tools) : null
       this.requestPhase = 'requesting'
-      const selectedText = replyProvider && decision.kind !== 'idle' && ['chat', 'sc'].includes(viewerKind(decision.selected))
-        ? viewerText(decision.selected) : undefined
-      notifyTrace(traces, decision.id, replyProvider ? 'astra' : 'http')
-      const explicit = turn.promptSources!
-      const stream = replyProvider ? replyProvider.stream(prompt, selectedText, modelAbort.signal, progress, {
-        async *stream(messages, onTail) {
-          turn.promptSources = explicit
-          request.usedFallback = true
-          notifyTrace(traces, decision.id, 'fallback')
-          notify('llm.fallback', () => recap.alert('fallback', session))
-          if (worker) yield* worker.stream(messages, onTail)
-          else if (!replyProvider.ready) request.retryIfUndelivered = true
-          // A ready provider declined this input. Requeueing would immediately pick the same route.
-          else yield { type: 'error', status: null, code: 'fallback_unavailable', message: 'no HTTP fallback', retriable: false }
-        },
-      }, onTail, (session, reused) => {
-        const sources = this.deps.context.attachPromptSession(session, reused, explicit, decision.selected.id)
-        if (!sources) return false
-        turn.promptSources = sources
-        return true
-      }) : worker!.stream(prompt, onTail)
+      const route = (replyProvider ?? engine)?.trace
+      if (route) notifyTrace(traces, decision.id, route)
+      if (modelAbort.signal.aborted) return
+      const stream = replyProvider ? this.sessionReply(request, prompt, progress, onTail, engine)
+        : select && tools.length ? withTools(select, prompt, onTail, tools, modelAbort.signal, progress)
+        : engine!.stream(prompt, onTail)
       for await (const event of stream) {
         if (modelAbort.signal.aborted) break
         if (event.type === 'text' || event.type === 'reasoning') {
@@ -202,6 +177,7 @@ export class ReplyModel {
             notify('llm.incomplete', () => this.deps.metrics.count('llm.incomplete'))
             this.deps.observe('llm', { type: 'incomplete', id: decision.id, finishReason: event.finishReason })
           }
+          break
         } else {
           // Iterator cleanup can outlive the local deadline. The received error wins now.
           stopWaiting()
@@ -216,6 +192,47 @@ export class ReplyModel {
     }
   }
 
+  private async *sessionReply(request: ReplyRequest, prompt: Prompt, progress: (event: RequestProgress) => void,
+    tail: (reason: string) => void, backup?: StreamEngine): AsyncGenerator<ModelEvent> {
+    const provider = this.deps.replyProvider!
+    const { turn } = request
+    const { decision, modelAbort: { signal } } = turn
+    const selected = decision.kind !== 'idle' && ['chat', 'sc'].includes(viewerKind(decision.selected))
+      ? viewerText(decision.selected) : undefined
+    const explicit = turn.promptSources!
+    // Message fields are mutable. A provider may edit its copy without changing the backup input.
+    const stream = provider.stream(prompt.map(message => ({ ...message })), selected, signal, progress, tail, (session, reused) => {
+      const sources = this.deps.context.attachPromptSession(session, reused, explicit, decision.selected.id)
+      if (!sources) return false
+      turn.promptSources = sources
+      return true
+    })
+    // Close the primary iterator before handing off. It cannot choose a different prompt or retry twice.
+    let unavailable = false
+    for await (const event of stream) {
+      if (event.type === 'unavailable') {
+        unavailable = true
+        break
+      }
+      yield event
+    }
+    if (!unavailable || signal.aborted || turn.abort.signal.aborted) return
+    if (request.watchdog.firstText !== null || request.providerFinish !== undefined) {
+      yield { type: 'error', status: null, code: 'llm_cut' }
+      return
+    }
+    turn.promptSources = explicit
+    request.usedFallback = true
+    const { traces, recap } = this.deps.metrics
+    notifyTrace(traces, decision.id, 'fallback')
+    notify('llm.fallback', () => recap.alert('fallback', request.context.session))
+    if (signal.aborted) return
+    if (backup) yield* backup.stream(prompt, tail)
+    else if (!provider.ready) request.retryIfUndelivered = true
+    // A ready provider declined this input. Requeueing would immediately pick the same route.
+    else yield { type: 'error', status: null, code: 'fallback_unavailable' }
+  }
+
   private acceptFinish(request: ReplyRequest): void {
     request.finishAccepted = true
     this.llmFailure = null
@@ -223,27 +240,25 @@ export class ReplyModel {
     this.deps.metrics.faults.delete('llm_cut')
   }
 
-  private handleError(event: Extract<StreamEvent, { type: 'error' }>, request: ReplyRequest): void {
+  private handleError(event: ModelFailure, request: ReplyRequest): void {
     const { turn, context: { session } } = request
     const { decision } = turn
     const { traces, recap } = this.deps.metrics
-    this.llmFailure = event.status === 408 || event.status === 504 ? 'timeout' : 'error'
+    this.llmFailure = event.timeout ? 'timeout' : 'error'
     this.deps.metrics.faults.add(event.code === 'llm_cut' ? 'llm_cut' : 'llm_http')
-    const http = !this.deps.replyProvider || request.usedFallback
-    const auth = http && (event.status === 401 || event.status === 403)
-    const limited = http && (event.status === 429 || (event.retriable && event.retryAfterMs !== undefined))
+    // A session owns its own recovery. Its faults must never disable the default route.
+    const { auth, backoffMs } = !this.deps.replyProvider || request.usedFallback ? event : {}
     // Only a fallback auth error has another route. Never replay a completed stream or spin on a zero delay.
     request.retryIfUndelivered = request.providerFinish === undefined &&
-      (auth ? request.usedFallback : limited && event.retryAfterMs !== 0)
+      (auth ? request.usedFallback : backoffMs !== undefined && backoffMs > 0)
     notify('llm.error', () => this.deps.metrics.count(`llm.error.${event.code}`))
     if (this.llmFailure === 'timeout') notify('llm.timeout', () => recap.alert('timeout', session))
     notifyTrace(traces, decision.id, 'llm_error', { status: event.status ?? undefined })
     if (auth) {
       this.host.authFailed()
-    } else if (limited) {
-      const delayMs = event.retryAfterMs ?? timing.llmRateLimitBackoffMs
-      this.host.backoff(performance.now() + delayMs)
-      notifyTrace(traces, decision.id, 'cooldown', { delayMs })
+    } else if (backoffMs !== undefined) {
+      this.host.backoff(performance.now() + backoffMs)
+      notifyTrace(traces, decision.id, 'cooldown', { delayMs: backoffMs })
     }
     console.error(JSON.stringify({ type: 'llm.error', id: decision.id, code: event.code, status: event.status }))
   }

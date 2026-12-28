@@ -1,12 +1,7 @@
-import { promptCacheRate, type Message, type ToolArguments, type ToolDefinition, type Usage } from '../contracts/index'
+import type { Message, ToolDefinition } from '../contracts/index'
 import { isRecord as record } from './types'
 
-export interface ModelTool extends ToolDefinition {
-  available?: () => boolean
-  invoke: (args: ToolArguments, signal: AbortSignal) => Promise<string | null>
-}
-
-export function toolSchema({ name, description, parameters }: ModelTool) {
+export function toolSchema({ name, description, parameters }: ToolDefinition) {
   return {
     type: 'function',
     function: {
@@ -18,25 +13,19 @@ export function toolSchema({ name, description, parameters }: ModelTool) {
   }
 }
 
-function argumentsFor(tool: ModelTool, json: string): ToolArguments | null {
-  let raw: unknown
-  try { raw = JSON.parse(json) } catch { return null }
-  if (!record(raw) || Object.keys(raw).length !== Object.keys(tool.parameters).length) return null
-  const args: ToolArguments = {}
-  for (const [key, spec] of Object.entries(tool.parameters)) {
-    const value = raw[key]
-    if (!Object.hasOwn(raw, key) || typeof value !== spec.type) return null
-    if (typeof value === 'string' && value.length <= 512 ||
-        typeof value === 'number' && Number.isFinite(value) || typeof value === 'boolean') args[key] = value
-    else return null
-  }
-  return args
-}
-
 type Call = {
   id: string; type: 'function'; function: { name: string; arguments: string }
   extra_content?: { google: { thought_signature: string } }
 }
+// An unsolicited call may carry provisional prose in the same choice.
+export function requestsTools(frame: unknown): boolean {
+  const choice = record(frame) && Array.isArray(frame.choices) ? frame.choices[0] : frame
+  if (!record(choice)) return false
+  const delta = choice.delta ?? choice.message ?? choice
+  const calls = record(delta) ? delta.tool_calls : undefined
+  return choice.finish_reason === 'tool_calls' || (calls != null && (!Array.isArray(calls) || calls.length > 0))
+}
+
 const callSlots = [0, 1, 2, 3]
 export type CompletionMessage = Message
   | { role: 'assistant'; content: string | null; tool_calls: Call[] }
@@ -47,7 +36,7 @@ export class ToolRound {
   private readonly calls = new Map<number, Call>()
   private content = ''
   private invalid = false
-  constructor(readonly tools: readonly ModelTool[], private readonly requireGoogleSignature = false) {}
+  constructor(readonly tools: readonly ToolDefinition[], private readonly requireGoogleSignature = false) {}
 
   // Native decoders supply complete calls only. Execution still uses the same allowlist and argument validation.
   addNativeCall(id: unknown, name: unknown, args: unknown) {
@@ -137,42 +126,23 @@ export class ToolRound {
     return answer
   }
 
-  async continue(messages: readonly Message[], signal: AbortSignal): Promise<CompletionMessage[]> {
+  selection(messages: readonly Message[]) {
     const calls = [...this.calls.entries()].sort(([a], [b]) => a - b).map(([, call]) => call)
     if (this.invalid || !calls.length || (this.requireGoogleSignature && !calls[0].extra_content) ||
         new Set(calls.map(c => c.id)).size !== calls.length ||
         calls.some(c => !/^[A-Za-z0-9_.:-]+$/u.test(c.id) || !/^[A-Za-z0-9_-]+$/u.test(c.function.name))) {
       throw new Error('invalid tool call stream')
     }
-    const replies = await Promise.all(calls.map(async call => {
-      const tool = this.tools.find(t => t.name === call.function.name)
-      if (tool && !Object.keys(tool.parameters).length && !call.function.arguments.trim())
-        call.function.arguments = '{}'
-      const args = tool && argumentsFor(tool, call.function.arguments)
-      const text = tool && args && !signal.aborted ? await tool.invoke(args, signal) : null
-      return { call, tool, args, text }
-    }))
-    // A fast result can lose its authority while a sibling call is still pending.
-    const results = replies.map(({ call, tool, args, text }) => {
-      const result = text === null || signal.aborted || tool?.available?.() === false
-        ? { error: args ? 'unavailable' : 'invalid_call' } : { untrustedPluginData: text }
-      return { role: 'tool' as const, tool_call_id: call.id, content: JSON.stringify(result) }
-    })
-    return [...messages, { role: 'assistant', content: this.content || null, tool_calls: calls }, ...results]
+    for (const { function: fn } of calls) {
+      const tool = this.tools.find(t => t.name === fn.name)
+      if (tool && !Object.keys(tool.parameters).length && !fn.arguments.trim()) fn.arguments = '{}'
+    }
+    return {
+      calls: calls.map(call => call.function),
+      messages: (results: readonly string[]): CompletionMessage[] => [
+        ...messages, { role: 'assistant', content: this.content || null, tool_calls: calls },
+        ...calls.map((call, index) => ({ role: 'tool' as const, tool_call_id: call.id, content: results[index] })),
+      ],
+    }
   }
-}
-
-export function sumUsage(first?: Usage, last?: Usage): Usage | undefined {
-  if (!first && !last) return
-  const usage = { ...last }
-  if (first) for (const key of Object.keys(first) as (keyof Usage)[]) {
-    const value = first[key]
-    if (value !== undefined) usage[key] = (last?.[key] ?? 0) + value
-  }
-  // A partial cache report cannot describe the whole tool round.
-  if (promptCacheRate(first ?? null) === null || promptCacheRate(last ?? null) === null) {
-    delete usage.prompt_cache_hit_tokens
-    delete usage.prompt_cache_miss_tokens
-  }
-  return usage
 }

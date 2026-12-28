@@ -19,8 +19,8 @@ test('idle talk wakes at quota expiry without a viewer after fallback auth failu
     get ready() { return now >= readyAt },
     recover() { recoveries++; return readyAt },
     invalidate() {},
-    async *stream(prompt, _selected, _signal, _trace, fallback, tail) {
-      if (now < readyAt) return yield* fallback.stream(prompt, tail)
+    async *stream() {
+      if (now < readyAt) return yield { type: 'unavailable' }
       yield { type: 'text', delta: '聊聊今天吧。' }
       yield { type: 'done', finishReason: 'stop' }
     },

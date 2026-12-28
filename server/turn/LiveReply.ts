@@ -69,7 +69,7 @@ export class LiveReply {
     const { settings, selectedInDiscussion } = context
     const { ok, ending, delivery, skip } = settlement
     const { traces } = this.deps.metrics
-    // A backup failure must not retire an unrelated Astra warmup.
+    // A backup failure must not retire an unrelated provider warmup.
     if (!request.usedFallback && (!ok || text.blocked || turn.revoked || text.clamped)) this.invalidateProvider()
     if (skip) {
       notifyTrace(traces, decision.id, 'skipped', { memory: skip })

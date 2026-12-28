@@ -21,8 +21,6 @@ import { priority, type Decision, type PendingReply, type Selection } from './Re
 import { ReplyQueue, type QueueChange, type QueueHandoff } from './ReplyQueue'
 import { normalizeEventId, notify, notifyTrace, type Submit } from './types'
 
-export { parseRetryAfterMs } from './retryAfter'
-
 const ROOM_PREEMPT_COOLDOWN_MS = 8_000
 const VIEWER_PREEMPT_COOLDOWN_MS = 30_000
 
@@ -37,7 +35,7 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
   private activeRun: Promise<void> | null = null
   private readonly local: LocalSpeech
   private mutedUntil = 0
-  private httpAuthBlocked = false
+  private completionAuthBlocked = false
   private lastFillerId: string | null = null
   private pausedBeforeModelChange?: boolean
   private pendingCutoff: Promise<boolean> | null = null
@@ -78,11 +76,11 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
     })
     this.live = new LiveReply(deps, state, {
       ...playback,
-      requestKey: () => {
-        if (this.httpAuthBlocked || performance.now() < this.mutedUntil) return
-        const key = deps.getLlmKey()
-        if (!key && !this.deps.replyProvider) this.deps.metrics.faults.add('llm_http')
-        return key
+      openCompletion: (...args) => {
+        if (this.completionAuthBlocked || performance.now() < this.mutedUntil) return
+        const engine = deps.completion.open(...args)
+        if (!engine && !deps.replyProvider) deps.metrics.faults.add('llm_http')
+        return engine
       },
       refreshInputs: turn => {
         const peers = this.queue.refreshPeers(turn.decision)
@@ -90,7 +88,7 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
         return peers
       },
       authFailed: () => {
-        this.httpAuthBlocked = true
+        this.completionAuthBlocked = true
         if (this.llmAuthBlocked) {
           this.queue.clear('llm_auth')
           this.clearPendingTimer()
@@ -172,18 +170,18 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
 
   // Only a single-provider setup can permanently reject every queued decision.
   private get llmAuthBlocked(): boolean {
-    return this.httpAuthBlocked && !this.deps.replyProvider
+    return this.completionAuthBlocked && !this.deps.replyProvider
   }
 
   private get hasReplySource(): boolean {
-    return !!this.deps.replyProvider || !!this.deps.getLlmKey()
+    return !!this.deps.replyProvider || this.deps.completion.ready
   }
 
   private get resumeAt(): number {
     const provider = this.deps.replyProvider
     if (provider?.ready) return 0
-    // With no HTTP route, only provider recovery or the queue expiry can make progress.
-    if (this.httpAuthBlocked || (provider && !this.deps.getLlmKey())) return Infinity
+    // With no default route, only provider recovery or the queue expiry can make progress.
+    if (this.completionAuthBlocked || (provider && !this.deps.completion.ready)) return Infinity
     return this.mutedUntil
   }
 
@@ -197,7 +195,7 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
   get llmState(): OperatorDiagnostics['llm'] {
     const resumeAt = this.resumeAt
     if (!this.hasReplySource) return 'no_key'
-    if (resumeAt === Infinity) return this.httpAuthBlocked ? 'auth_failed' : 'no_key'
+    if (resumeAt === Infinity) return this.completionAuthBlocked ? 'auth_failed' : 'no_key'
     if (performance.now() < resumeAt) return 'cooldown'
     return this.live.state
   }
