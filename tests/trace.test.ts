@@ -435,6 +435,25 @@ test('dense chat candidates and pending filters preserve waiting SC trace and re
   assert.equal(metrics.recap.page().sessions[0].paid.cancelled, 1)
 })
 
+test('a withdrawal inside a paid retry snapshot preserves trace order', () => {
+  const { traces } = new Metrics()
+  const sc = makeEvent({ tags: ['sc'] })
+  const id = randomUUID()
+  traces.receive(sc, true)
+  traces.start(sc, id)
+  traces.snapshot = () => {
+    traces.finish(sc, 'revoked')
+    return { pending: 0, llm: 'error', ttsReady: true, deviceReady: true, bufferedMs: 0, underruns: 0 }
+  }
+  traces.note(id, 'retry')
+  traces.note(sc, 'clear')
+  const trace = traces.read(id)!
+  assert.ok(isTracePage({ trace }))
+  assert.equal(trace.outcome, 'revoked')
+  assert.deepEqual(trace.steps.slice(-2).map(step => step.code), ['retry', 'revoked'])
+  assert.equal(trace.last, 'revoked')
+})
+
 test('active, paid and anomalous traces survive chat churn, trim large traces and expire all aliases', t => {
   let clock = 1
   t.mock.method(performance, 'now', () => clock++)

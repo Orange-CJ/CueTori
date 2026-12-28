@@ -114,6 +114,8 @@ export class TraceRecorder {
     const entry = this.get(key)
     if (!entry) return
     const { data } = entry
+    // An earlier callback in the same batch may have already withdrawn this event.
+    if (code === 'clear' && data.outcome === 'revoked') return
     const now = performance.now()
     const step: TraceStep = {
       seq: data.omitted + data.steps.length + 1, ms: Math.round(now - entry.start), code,
@@ -127,16 +129,8 @@ export class TraceRecorder {
     if (fields.memory && memoryDetails.includes(fields.memory)) step.memory = fields.memory
     if (fields.relatedTraceId && traceIdPattern.test(fields.relatedTraceId)) step.relatedTraceId = fields.relatedTraceId
     if (code === 'astra' || code === 'http' || code === 'fallback') entry.route = code
-    if (anomalies.has(code)) {
-      data.issue = true
-      // A failing health probe must not interfere with a turn or a memory write.
-      try {
-        if (this.snapshot) {
-          const { pending, llm, ttsReady, deviceReady, bufferedMs, underruns } = this.snapshot()
-          step.state = { pending, llm, ttsReady, deviceReady, bufferedMs, underruns, route: entry.route }
-        }
-      } catch { /* retain the event without a snapshot */ }
-    }
+    const anomaly = anomalies.has(code)
+    if (anomaly) data.issue = true
     // Replacing the representative can select a previously queued viewer again.
     if (code === 'selected' && entry.ticket && !entry.selected) {
       entry.selected = true
@@ -154,6 +148,13 @@ export class TraceRecorder {
     entry.updated = now
     this.pools[entry.pool].set(data.traceId, entry)
     this.prune(now)
+    // A snapshot can re-enter with a withdrawal. Commit this step's sequence first.
+    if (anomaly && this.snapshot) {
+      try {
+        const { pending, llm, ttsReady, deviceReady, bufferedMs, underruns } = this.snapshot()
+        step.state = { pending, llm, ttsReady, deviceReady, bufferedMs, underruns, route: entry.route }
+      } catch { /* retain the event without a snapshot */ }
+    }
   }
 
   link(event: WorldEvent, id: string): void {
