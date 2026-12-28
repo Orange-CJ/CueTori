@@ -148,6 +148,7 @@ export class LiveReply {
           said, hasSentenceFailure: audio.pipeline.hasSentenceFailure,
           retryIfUndelivered: request.retryIfUndelivered, canRetryPaid: this.host.canRetryPaid(),
         })
+        playback.release()
         turn.retryUnplayedPaid = settlement.retryRequested
         this.commit(request, settlement, said, window)
         const { ok, cancelled, delivery } = settlement
@@ -164,6 +165,7 @@ export class LiveReply {
           if (playback.stopped || playback.firstPcm !== null || this.host.hasFiller(decision.id)) {
             await playback.cutoff()
           }
+          playback.release()
         }
         this.host.emitSpeakDone({
           id: decision.id,

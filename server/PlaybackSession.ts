@@ -11,7 +11,7 @@ export type PlaybackDevice = Pick<DeviceSink, 'ready' | 'pid' | 'filler'> & {
 }
 
 // Attach the failure handler at dispatch, even when a provider tail delays the waiter.
-export async function stopDevice(device: PlaybackDevice, id: string): Promise<boolean> {
+async function stopDevice(device: PlaybackDevice, id: string): Promise<boolean> {
   try {
     if (await device.cutoff(id) !== false) return true
     console.error('device.cutoff', id, 'not acknowledged')
@@ -21,9 +21,17 @@ export async function stopDevice(device: PlaybackDevice, id: string): Promise<bo
   return false
 }
 
+// Reserve the acknowledgement before abort listeners or the device can re-enter a stop.
+export function prepareDeviceStop(device: PlaybackDevice, id: string) {
+  let confirm!: (result: Promise<boolean>) => void
+  const result = new Promise<boolean>(resolve => { confirm = resolve })
+  return { result, send: () => confirm(stopDevice(device, id)) }
+}
+
 /** One device stream per turn. Captions, reply credits and preview ACKs belong to the caller. */
 export class PlaybackSession {
   private stopping: Promise<boolean> | null = null
+  private released = false
   private cutoffAt = Infinity
   private readonly starts = new Map<number, number>()
   firstPcm: number | null = null
@@ -42,26 +50,36 @@ export class PlaybackSession {
   get cutoffResult(): Promise<boolean> | null { return this.stopping ?? this.previousStop }
   get stopped(): boolean { return this.stopping !== null }
 
-  cutoff(): Promise<boolean> {
-    // A later cancellation can still abort settlement, but the device has already released this ID.
-    if (this.ended) return Promise.resolve(true)
-    if (this.stopping) return this.stopping
+  // Device end can precede the model tail. Only release closes interruption notifications.
+  get isReleased(): boolean { return this.released }
+  get canCutoff(): boolean { return !this.released && !this.ended && !this.stopped }
+
+  // Empty output also relinquishes the device, without fabricating an end acknowledgement.
+  release(): void { this.released = true }
+
+  cutoff(cancel?: AbortController): Promise<boolean> {
+    if (!this.canCutoff) {
+      cancel?.abort()
+      return this.cutoffResult ?? Promise.resolve(true)
+    }
     this.cutoffAt = performance.now()
     // A command needs both acknowledgements. Only this ID owns its speech_end.
-    const own = stopDevice(this.device, this.id)
+    const { result, send } = prepareDeviceStop(this.device, this.id)
     this.stopping = this.previousStop
-      ? Promise.all([this.previousStop, own]).then(([previous, current]) => previous && current)
-      : own
+      ? Promise.all([this.previousStop, result]).then(([previous, current]) => previous && current)
+      : result
+    cancel?.abort()
+    send()
     notifyTrace(this.traces, this.id, 'cutoff')
     const { onStopped } = this
-    if (onStopped) void own.then(ok => {
+    if (onStopped) void result.then(ok => {
       if (ok) notify('playback.speech_end', onStopped)
     })
     return this.stopping
   }
 
   played(ts: number, index?: number): void {
-    if (this.stopped || this.ended || (index !== undefined && this.starts.has(index))) return
+    if (!this.canCutoff || (index !== undefined && this.starts.has(index))) return
     const now = performance.now()
     // Device timestamps include the DAC delay and the frame's offset in the output buffer.
     const at = now + (ts - Date.now())

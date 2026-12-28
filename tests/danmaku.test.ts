@@ -1722,7 +1722,7 @@ test('TurnCoordinator rate limits preemption without changing gift and guard rep
 
   const active = (id: string) => {
     internal.active = { decision: { id, priority: 0, selected: makeEvent({ id }) }, started: now,
-      abort: new AbortController(), playback: new PlaybackSession(id, internal.deps.device) }
+      abort: new AbortController(), modelAbort: new AbortController(), playback: new PlaybackSession(id, internal.deps.device) }
   }
   const schedule = (id: string, uid: string, tag: WorldEvent['tags'][number]) => {
     const event = makeEvent({ id, uid, tags: [tag], text: id })

@@ -20,7 +20,7 @@ import { llmApiKey } from './LlmEndpoint'
 import { LiveReply } from './turn/LiveReply'
 import { LocalSpeech } from './turn/LocalSpeech'
 import type { ActiveTurn, CoordinatorDeps, PlaybackHost } from './turn/types'
-import { PlaybackSession, stopDevice } from './PlaybackSession'
+import { PlaybackSession, prepareDeviceStop } from './PlaybackSession'
 import type { PrepareWindow, Window, WindowBatch } from './Window'
 import { priority, type Decision, type PendingReply, type Selection } from './ReplyCandidates'
 import { ReplyQueue, type QueueChange } from './ReplyQueue'
@@ -285,27 +285,36 @@ export class TurnCoordinator {
       // A safety cutoff can have stopped playback while the provider is still sending its tail.
       this.active.modelAbort.abort()
       if (this.active.abort.signal.aborted) return
+      if (this.lastFillerId === this.active.decision.id) this.lastFillerId = null
+      void this.active.playback.cutoff(this.active.abort)
+      if (this.active.playback.isReleased) return
       if (reason === 'operator' && !this.active.revoked)
         notifyTrace(this.deps.metrics.traces, this.active.decision.selected, reason)
-      if (this.lastFillerId === this.active.decision.id) this.lastFillerId = null
-      this.active.abort.abort()
-      void this.active.playback.cutoff()
       this.emit({ type: 'BARGE_IN', id: this.active.decision.id, reason })
       return
     }
     if (reason === 'operator' && this.lastFillerId !== null) this.stopFiller(this.lastFillerId, reason)
   }
 
-  private stopFiller(id: string, reason: 'priority' | 'operator'): boolean {
-    if (this.lastFillerId !== id) return false
+  // Publish the stop result before calling the device. A local takeover also
+  // claims its slot before dispatch, so a synchronous callback sees both IDs.
+  private prepareFillerStop(id: string | null, reason: 'priority' | 'operator') {
+    if (id === null || this.lastFillerId !== id) return
     this.lastFillerId = null
     this.window.detachFiller(id)
-    const cutoff = stopDevice(this.deps.device, id).finally(() => {
+    const { result, send } = prepareDeviceStop(this.deps.device, id)
+    const cutoff = result.finally(() => {
       if (this.pendingCutoff === cutoff) this.pendingCutoff = null
     })
     this.pendingCutoff = cutoff
-    this.emit({ type: 'BARGE_IN', id, reason })
-    return true
+    return () => {
+      send()
+      notify('filler.interrupt', () => this.emit({ type: 'BARGE_IN', id, reason }))
+    }
+  }
+
+  private stopFiller(id: string, reason: 'priority' | 'operator'): void {
+    this.prepareFillerStop(id, reason)?.()
   }
 
   private async operatorInterrupt(clear: boolean): Promise<void> {

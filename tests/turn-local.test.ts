@@ -13,6 +13,59 @@ import { baseSettings, makeDummyConfig, makeEvent } from './fixtures'
 import { writeDelta, finishStream, useTestKey } from './fixtures/sse'
 import { firstSentence, samples, deferred, setupTurn } from './fixtures/turn'
 
+for (const [source, at, empty] of [
+  ['live', 'metrics', true], ['demo', 'speak_done', true], ['live', 'speak_done', false],
+] as const) test(`completion cannot interrupt a released ${source} at ${at}`, async t => {
+  const { coordinator, window, notices, deviceCalls, events, metrics } = await setupTurn(t, (req, res) => {
+    req.resume()
+    if (!empty) writeDelta(res, firstSentence)
+    finishStream(res)
+  }, empty ? { async *synthesize() {} } : {})
+  const interrupt = t.mock.fn(() => coordinator.interrupt('operator'))
+  notices.once(at, interrupt)
+  if (source === 'live') {
+    window.accept(makeEvent())
+    window.flush()
+  } else {
+    await coordinator.handleDemo({ type: 'speak', text: firstSentence, emotion: 'neutral' })
+  }
+  await coordinator.waitForActiveTurn()
+  assert.equal(interrupt.mock.callCount(), 1)
+  assert.deepEqual(deviceCalls, empty ? ['speak_done'] : ['submit', 'end', 'speak_done'])
+  assert.equal(events.some(e => e.type === 'BARGE_IN'), false)
+  if (source === 'live') {
+    const done = events.find(e => e.type === 'speak_done')!
+    assert.equal(metrics.traces.read(String(done.id))!.steps.some(step => step.code === 'operator'), false)
+  }
+})
+
+for (const during of ['abort', 'cutoff'] as const) test('duplicate demo stop shares failure during ' + during, async t => {
+  const entered = deferred()
+  const cuts: string[] = []
+  let repeated: Promise<boolean> | undefined
+  const { coordinator } = await setupTurn(t, () => assert.fail(), { device: {
+    ready: true, pid: 1, filler: () => false, async end() {},
+    async submit(_, { id }, signal) {
+      if (during === 'abort') signal.addEventListener('abort', () => { repeated = stop(id) }, { once: true })
+      entered.resolve()
+      await once(signal, 'abort')
+      return false
+    },
+    async cutoff(id) {
+      cuts.push(id)
+      if (during === 'cutoff') repeated = stop(id)
+      return false
+    },
+  } })
+  const stop = async (id: string) => (await coordinator.handleDemo({ type: 'stop_demo', id })).ok
+  const { id } = await coordinator.handleDemo({ type: 'speak', text: firstSentence, emotion: 'neutral' })
+  assert.ok(id)
+  await entered.promise
+  assert.equal(await stop(id), false)
+  assert.equal(await repeated, false)
+  assert.deepEqual(cuts, [id])
+})
+
 for (const demo of [false, true]) for (const setupFails of [false, true]) {
   test(`local completion publication preserves playback and setup errors, demo=${demo}, setupFails=${setupFails}`, async t => {
     const errors = t.mock.method(console, 'error', () => {})

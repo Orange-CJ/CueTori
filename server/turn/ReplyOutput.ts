@@ -52,8 +52,7 @@ export class ReplyOutput {
         this.deps.observe('safety', { type: 'blocked', id: decision.id })
       },
       onCutoff: () => {
-        turn.abort.abort()
-        void turn.playback.cutoff()
+        void turn.playback.cutoff(turn.abort)
         // Clear captions and reconnect snapshots before waiting for the provider tail.
         this.host.emit({ type: 'BARGE_IN', id: decision.id, reason: 'safety' })
       },

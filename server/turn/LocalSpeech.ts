@@ -40,8 +40,8 @@ export class LocalSpeech {
   interrupt(reason: 'priority' | 'operator'): void {
     const turn = this.current
     if (!turn || turn.abort.signal.aborted) return
-    turn.abort.abort()
-    void turn.playback.cutoff()
+    void turn.playback.cutoff(turn.abort)
+    if (turn.playback.isReleased) return
     this.host.emit({ type: 'BARGE_IN', id: turn.id, reason })
   }
 
@@ -130,6 +130,7 @@ export class LocalSpeech {
       try {
         // A stop may have arrived while setup was waiting for the filler.
         if (turn.playback.stopped) await turn.playback.cutoffResult
+        turn.playback.release()
         this.host.emitSpeakDone({
           id,
           ok: succeeded,
