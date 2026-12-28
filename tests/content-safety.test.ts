@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { basicReplyWords } from '../contracts/wire'
 import { loadConfig } from '../server/config'
 import { compactForSafety, ContentSafetyFilter } from '../server/ContentSafety'
 
@@ -51,6 +52,26 @@ test('ContentSafetyFilter detects obfuscated variants and holds minimal streamin
   const ka1 = kanaFilter.splitSafePrefix('testｶ', false)
   assert.equal(ka1.safe, 'test')
   assert.equal(kanaFilter.splitSafePrefix(ka1.hold + 'ﾞ', false).matched, 'ガ')
+})
+
+test('basic reply list releases ordinary Mandarin immediately and holds only possible prefix characters', () => {
+  const filter = new ContentSafetyFilter([], true)
+  for (const ch of '欢迎回来今天打算玩什么') {
+    assert.deepEqual(filter.splitSafePrefix(ch, false), { safe: ch, hold: '', matched: null })
+  }
+  for (const word of basicReplyWords) {
+    for (let n = 1; n < word.length; n++) {
+      const left = filter.splitSafePrefix('你好' + word.slice(0, n), false)
+      assert.equal(left.safe, '你好')
+      for (const gap of ['', '\u200b · ']) {
+        assert.equal(filter.splitSafePrefix(left.hold + gap + word.slice(n), false).matched, word)
+      }
+    }
+  }
+  assert.equal(filter.splitSafePrefix('今天一起，', false).hold, '')
+  const mixed = new ContentSafetyFilter(['café'], true)
+  assert.equal(mixed.splitSafePrefix('cafe', false).hold, 'cafe')
+  assert.equal(mixed.match('开盒他'), '开盒他')
 })
 
 test('ContentSafetyFilter never joins words across sentence and clause boundaries', () => {

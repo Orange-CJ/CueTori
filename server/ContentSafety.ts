@@ -1,3 +1,5 @@
+import { basicReplyWords } from '../contracts/wire'
+
 const HARD_BOUNDARY = /[。｡.．！？!?，,、；;：:\r\n\u2028\u2029]/u
 // Keep clause boundaries literal on both sides of the match. Fold other separators as before.
 const SEPARATOR_PATTERN = new RegExp(String.raw`(?:(?!${HARD_BOUNDARY.source})[\p{P}\p{S}\p{Cc}\p{Cf}\s])+`, 'gu')
@@ -45,12 +47,13 @@ export class ContentSafetyFilter {
   private readonly patterns: readonly string[]
   private readonly literalBoundaries = new Set<string>()
   private readonly maxPatternLen: number
+  private readonly hanPrefixes?: Set<string>
   readonly active: boolean
 
-  constructor(rawWords: readonly string[] = []) {
+  constructor(rawWords: readonly string[] = [], includeBasic = false) {
     const unique = new Set<string>()
     let maxLen = 0
-    for (const word of rawWords) {
+    for (const word of includeBasic ? [...rawWords, ...basicReplyWords] : rawWords) {
       const normalized = compactForSafety(word)
       if (!normalized || unique.has(normalized)) continue
       unique.add(normalized)
@@ -61,6 +64,12 @@ export class ContentSafetyFilter {
     this.patterns = [...unique]
     this.maxPatternLen = maxLen
     this.active = this.patterns.length > 0
+    if (includeBasic && !rawWords.length && this.patterns.every(word => /^[\u4e00-\u9fff]+$/u.test(word))) {
+      this.hanPrefixes = new Set()
+      for (const word of this.patterns) {
+        for (let n = 1; n < word.length; n++) this.hanPrefixes.add(word.slice(0, n))
+      }
+    }
   }
 
   match(text: string): string | null {
@@ -87,6 +96,14 @@ export class ContentSafetyFilter {
         text = text.slice(i + 1)
         break
       }
+    }
+    // Plain Han characters cannot compose with a later delta. Only a real prefix needs to wait.
+    if (this.hanPrefixes && /^[\u4e00-\u9fff]+$/u.test(text)) {
+      for (let n = Math.min(text.length, this.maxPatternLen - 1); n > 0; n--) {
+        const tail = text.slice(-n)
+        if (this.hanPrefixes.has(tail)) return tail
+      }
+      return ''
     }
     const fullCompacted = compactForSafety(text)
     if (Array.from(fullCompacted).length < this.maxPatternLen) return text

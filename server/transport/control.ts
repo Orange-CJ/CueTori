@@ -193,6 +193,7 @@ export function decodeControl(raw: unknown): ClientFrame {
       else if (key === 'top_p' && typeof value === 'number' && value > 0 && value <= 1) patch.top_p = value
       else if (key === 'voice' && typeof value === 'string' && /^[\p{L}\p{N}_-]{1,64}$/u.test(value))
         patch.voice = value
+      else if (key === 'basicReplyFilter' && typeof value === 'boolean') patch.basicReplyFilter = value
       else if (key === 'idleTalkEnabled' && typeof value === 'boolean') patch.idleTalkEnabled = value
       else if (key === 'idleTalkIntervalSec' && finite(value, 30, 600))
         patch.idleTalkIntervalSec = Math.round(value)

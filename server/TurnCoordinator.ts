@@ -80,7 +80,12 @@ export class TurnCoordinator {
         this.deps.replyProvider?.invalidate()
         if (!this.active?.promptSealed && this.active?.promptSources?.invalidatedBy(op)) this.invalidatePrompt()
       },
-      settingsChanged: () => {
+      settingsChanged: frame => {
+        if (frame.type === 'SETTINGS_SET' && frame.patch.basicReplyFilter !== undefined) {
+          this.publishOperatorStatus()
+          // A local output filter changes neither the provider prompt nor the idle timer.
+          if (Object.keys(frame.patch).length === 1) return
+        }
         this.deps.replyProvider?.invalidate()
         this.lastActivityAt = performance.now()
         this.resetIdleTimer()
@@ -209,6 +214,7 @@ export class TurnCoordinator {
     const resumeAt = this.resumeAt
     return {
       llm: this.llmState,
+      replyFilter: this.live.replyFilter,
       ...(this.deps.getAstraStatus && { astra: this.deps.getAstraStatus() }),
       cooldownMs: Number.isFinite(resumeAt) ? Math.max(0, Math.ceil(resumeAt - performance.now())) : 0,
       lastReplyAt: this.live.lastReplyAt,

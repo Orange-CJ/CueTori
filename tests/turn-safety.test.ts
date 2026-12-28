@@ -13,6 +13,47 @@ import { writeDelta, finishStream } from './fixtures/sse'
 import { secondSentence, deferred, setupTurn } from './fixtures/turn'
 import { setupCoordinator } from './fixtures/coordinator'
 
+test('basic reply filter is opt-in, switches between turns and preserves custom rules', { timeout: 6000 }, async t => {
+  const started = deferred()
+  const release = deferred()
+  t.after(release.resolve)
+  let calls = 0
+  const turn = await setupCoordinator(t, async (request, response) => {
+    request.resume()
+    if (++calls === 1) {
+      started.resolve()
+      await release.promise
+    }
+    for (const delta of calls === 3 ? ['自定义词。'] : ['开盒', '他。']) writeDelta(response, delta)
+    finishStream(response)
+  }, { configOverrides: { blockedWords: ['自定义词'], blockedReply: '换个话题吧。' } })
+  const { coordinator } = turn
+  const speak = (id: string) => {
+    const done = once(turn.notices, 'speak_done', { signal: t.signal })
+    turn.window.accept(makeEvent({ uid: id, text: '测试消息' + id }))
+    turn.window.flush()
+    return done
+  }
+  const toggle = (enabled: boolean) => coordinator.handleCommand({
+    type: 'SETTINGS_SET', requestId: 'select-' + enabled,
+    revision: coordinator.currentSettings.revision, patch: { basicReplyFilter: enabled },
+  })
+  assert.equal(coordinator.operatorStatus.replyFilter, 'custom')
+  const first = speak('101')
+  await started.promise
+  await toggle(true)
+  assert.equal(coordinator.operatorStatus.replyFilter, 'combined')
+  release.resolve()
+  await first
+  await speak('102')
+  await toggle(false)
+  assert.equal(coordinator.operatorStatus.replyFilter, 'custom')
+  await speak('103')
+  await speak('104')
+  assert.equal(calls, 4)
+  assert.deepEqual(turn.spokenSentences.map(s => s.text), ['开盒他。', '换个话题吧。', '换个话题吧。', '开盒他。'])
+})
+
 test('TurnCoordinator safety gate deflects blocked start with pout fallback and cuts off mid-turn blocks', async t => {
   const startTurn = await setupCoordinator(
     t,

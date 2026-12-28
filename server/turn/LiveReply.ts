@@ -20,6 +20,7 @@ export class LiveReply {
   replyFailures = 0
   private readonly model: ReplyModel
   private readonly safety: ContentSafetyFilter
+  private readonly withBasic: ContentSafetyFilter
 
   constructor(
     private readonly deps: ReplyDeps,
@@ -27,7 +28,14 @@ export class LiveReply {
     private readonly host: ReplyHost,
   ) {
     this.model = new ReplyModel(deps, host)
-    this.safety = new ContentSafetyFilter(deps.config?.blockedWords ?? [])
+    const custom = deps.config?.blockedWords ?? []
+    this.safety = new ContentSafetyFilter(custom)
+    this.withBasic = new ContentSafetyFilter(custom, true)
+  }
+
+  get replyFilter() {
+    if (this.commands.settings.basicReplyFilter) return this.safety.active ? 'combined' : 'basic'
+    return this.safety.active ? 'custom' : 'off'
   }
 
   get state(): OperatorDiagnostics['llm'] {
@@ -134,7 +142,8 @@ export class LiveReply {
 
     try {
       const context = this.prepareContext(turn)
-      output = new ReplyOutput(turn, context, this.deps, this.host, this.safety)
+      const filter = context.settings.basicReplyFilter ? this.withBasic : this.safety
+      output = new ReplyOutput(turn, context, this.deps, this.host, filter)
       request = this.model.prepare(turn, context, output, window)
       const audio = output.start(request.watchdog)
       try {

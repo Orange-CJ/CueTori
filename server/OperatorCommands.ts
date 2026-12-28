@@ -37,7 +37,7 @@ interface OperatorActions extends Pick<StandaloneWSServer, 'updateSettings' | 'u
   canPreview(voice: string): boolean
   preview(voice: string): Promise<boolean>
   memoryChanged(op: MemoryOp): void
-  settingsChanged(): void
+  settingsChanged(frame: SettingsWrite): void
 }
 
 type Ack = (ok: boolean, message: string) => void
@@ -280,7 +280,7 @@ export class OperatorCommands {
       this.deps.context.setViewerProfilesEnabled(frame.patch.viewerProfilesEnabled)
     }
     this.actions.updateSettings(this.settings)
-    this.actions.settingsChanged()
+    this.actions.settingsChanged(frame)
     ack(true, '下一轮起生效')
   }
 }
