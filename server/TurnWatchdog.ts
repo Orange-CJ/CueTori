@@ -1,13 +1,13 @@
 import { timing } from '../contracts/index'
 import { notify, type RequestProgress } from './types'
-import type { Metrics } from './Metrics'
+import type { TurnDiagnostics } from './turn/diagnostics'
 
 type TimeoutReason = 'turn_deadline' | 'request_not_sent' | 'first_token' | 'first_text' | 'stream_idle'
 
 interface WatchdogOptions {
   started: number
   modelAbort: AbortController
-  metrics: Metrics
+  metrics: TurnDiagnostics
   backpressureMs: (now: number) => number
   onSlow?: () => void
   onTimeout: (reason: TimeoutReason, elapsedMs: number) => void
@@ -103,8 +103,9 @@ export class TurnWatchdog {
     else if (this.phase !== 'waiting' && now - this.lastContent - blocked >= timing.llmAbortMs)
       reason = 'stream_idle'
     if (reason) {
-      onTimeout(reason, Math.round(elapsed))
       metrics.faults.add('llm_cut')
+      // Record the timeout reason before abort listeners run.
+      notify('watchdog.timeout', () => onTimeout(reason, Math.round(elapsed)))
       modelAbort.abort()
     }
   }

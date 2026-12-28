@@ -1,5 +1,5 @@
 import { initial, type WorldEvent } from '../contracts/index'
-import type { TraceRecorder } from './TraceRecorder'
+import type { TurnTrace } from './turn/diagnostics'
 import { ChatCandidates, sameViewer } from './ReplyCandidates'
 import { normalizeEventId, notify } from './types'
 
@@ -17,10 +17,10 @@ export class InputRegistry {
   private readonly keys = new WeakMap<WorldEvent, readonly string[]>()
   private readonly provisional = new WeakMap<WorldEvent, readonly Member[]>()
 
-  constructor(private readonly traces: TraceRecorder) {}
+  constructor(private readonly traces: TurnTrace) {}
 
   adoptTrace(original: WorldEvent, replacement: WorldEvent): void {
-    notify('input.adopt', () => this.traces.adopt(original, replacement))
+    notify('input.adopt', () => this.traces.adopt([[original, replacement]]))
   }
 
   remember(id: string): void {
@@ -90,7 +90,6 @@ export class InputRegistry {
     this.keys.set(merged, keys)
     const member = (e: WorldEvent) => ({ event: e, ...this.arrival(normalizeEventId(e.id)) })
     this.provisional.set(merged, [...(this.provisional.get(first) ?? [member(first)]), member(event)])
-    this.adoptTrace(first, merged)
     return merged
   }
 
@@ -100,7 +99,7 @@ export class InputRegistry {
     if (!parts) return
     this.provisional.delete(event)
     reports.push(() => {
-      for (const part of parts.slice(1)) this.traces.merge(event, part.event)
+      for (const part of parts.slice(1)) notify('input.merge', () => this.traces.merge(event, part.event))
     })
   }
 
@@ -110,6 +109,7 @@ export class InputRegistry {
     const keys = new Map<WorldEvent, readonly string[]>()
     const groups = new Map<WorldEvent, readonly Member[]>()
     const effects: (() => void)[] = []
+    const aliases: [WorldEvent, WorldEvent][] = []
     const reports: (() => void)[] = []
     const ids = (e: WorldEvent) => keys.get(e) ?? this.ids(e)
     const merge = (a: WorldEvent, b: WorldEvent) => {
@@ -123,7 +123,7 @@ export class InputRegistry {
     const absorb = (queued: WorldEvent, incoming: WorldEvent, merged: WorldEvent) => {
       this.seal(queued, reports)
       this.seal(incoming, reports)
-      this.adoptTrace(queued, merged)
+      aliases.push([queued, merged])
       reports.push(() => this.traces.merge(queued, incoming))
     }
     const pack = (queued: WorldEvent, incoming: WorldEvent, older: boolean) => {
@@ -148,7 +148,7 @@ export class InputRegistry {
       effects.push(() => {
         for (const part of parts.slice(0, room)) absorb(queued, part.event, filled)
         this.provisional.delete(incoming)
-        this.adoptTrace(rest[0].event, remainder)
+        aliases.push([rest[0].event, remainder])
       })
       return { merged: filled, remainder, firstRemaining: rest[0], lastMerged: parts[room - 1].received }
     }
@@ -156,6 +156,8 @@ export class InputRegistry {
       for (const [event, members] of keys) this.keys.set(event, members)
       for (const [event, members] of groups) this.provisional.set(event, members)
       for (const effect of effects) effect()
+      // The first merge can synchronously settle every receiver, including split remainders.
+      if (aliases.length) reports.unshift(() => this.traces.adopt(aliases))
       return reports
     } }
   }

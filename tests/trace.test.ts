@@ -454,6 +454,24 @@ test('a withdrawal inside a paid retry snapshot preserves trace order', () => {
   assert.equal(trace.last, 'revoked')
 })
 
+test('a disabled step recorder cannot orphan trace keys outside the retention pools', t => {
+  let now = 1000
+  t.mock.method(performance, 'now', () => now)
+  const { traces } = new Metrics()
+  t.mock.method(traces, 'note', () => {})
+  const sc = makeEvent({ tags: ['sc'] })
+  const id = randomUUID()
+  traces.receive(sc, true)
+  traces.start(sc, id)
+  traces.finish(sc, 'replied')
+  for (let i = 0; i < 600; i++) traces.receive(sc, false, 'duplicate')
+  assert.equal(traces.read(id)?.outcome, 'replied')
+  assert.equal(traces['index'].size, 512 + 2)
+  now += 900_001
+  assert.equal(traces.read(id), null)
+  assert.equal(traces['index'].size, 0)
+})
+
 test('active, paid and anomalous traces survive chat churn, trim large traces and expire all aliases', t => {
   let clock = 1
   t.mock.method(performance, 'now', () => clock++)

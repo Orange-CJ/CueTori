@@ -1,10 +1,13 @@
 import type { AudioChunk, Sentence } from '../contracts/index'
-import type { TraceRecorder } from './TraceRecorder'
-import type { DeviceSink } from './DeviceSink'
+import type { TurnTrace } from './turn/diagnostics'
 import type { TTSPipeline } from './TTSPipeline'
 import { notify, notifyTrace } from './types'
 
-export type PlaybackDevice = Pick<DeviceSink, 'ready' | 'pid' | 'filler'> & {
+export interface PlaybackDevice {
+  ready: boolean
+  pid: number
+  filler(id: string): boolean
+  bindPlayback?(played: (id: string, ts: number, index?: number) => void): void
   cutoff(id: string): Promise<boolean | void>
   submit(chunk: AudioChunk, sentence: Sentence, signal: AbortSignal, onFirstWrite?: () => void): Promise<boolean | void>
   // A device that publishes end notifications must confirm the receipt first.
@@ -45,7 +48,7 @@ export class PlaybackSession {
     private readonly device: PlaybackDevice,
     private readonly previousStop: Promise<boolean> | null = null,
     private readonly onStopped?: () => void,
-    private readonly traces?: TraceRecorder,
+    private readonly traces?: TurnTrace,
   ) {}
 
   get cutoffResult(): Promise<boolean> | null { return this.stopping ?? this.previousStop }

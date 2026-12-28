@@ -1,12 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { budgetMs, initial, type WorldEvent } from '../contracts/index'
-import type { Metrics } from './Metrics'
+import type { TurnDiagnostics } from './turn/diagnostics'
 import { InputRegistry } from './InputRegistry'
 import {
   ViewerHistory, expiryAt, priority,
   strongerMessage, type PaidReply, type ChatCandidates,
 } from './ReplyCandidates'
-import { normalizeEventId, notify, notifyTrace } from './types'
+import { normalizeEventId, notify, notifyCount, notifyTrace, type BeforeEvent } from './types'
 
 export interface WindowBatch {
   id: string
@@ -110,13 +110,13 @@ export class Window {
   // A true result permits a short window for an isolated message.
   private activityListener: (() => boolean | void) | null = null
   private filtersEmpty?: () => void
-  private onRemoved?: (event: WorldEvent, reason: Removal) => void
+  private onRemoved?: (event: WorldEvent, reason: Removal, reports: (() => void)[]) => void | (() => void)
   constructor(
-    private readonly metrics: Metrics,
+    private readonly metrics: TurnDiagnostics,
     private readonly prepare: PrepareWindow,
     private readonly filler: (id: string) => boolean,
     private readonly isEventRevoked: (id: string) => boolean = () => false,
-    private readonly beforeEvent?: (event: WorldEvent, signal: AbortSignal) => Promise<WorldEvent | null> | undefined,
+    private readonly beforeEvent?: BeforeEvent,
   ) { this.inputs = new InputRegistry(metrics.traces) }
   onActivity(listener: () => boolean | void, onFiltersEmpty?: () => void, onRemoved?: Window['onRemoved']): void {
     this.activityListener = listener
@@ -129,15 +129,15 @@ export class Window {
   private get buffered() { return this.chat.size > 0 || this.paid.length > 0 }
   accept(event: WorldEvent): void {
     if (this.isEventRevoked(event.id)) {
-      this.metrics.traces.receive(event, priority(event) >= 3, 'revoked')
-      this.metrics.count('drop.revoked')
+      notify('window.receive', () => this.metrics.traces.receive(event, priority(event) >= 3, 'revoked'))
+      notifyCount(this.metrics, 'drop.revoked')
       return
     }
     const paid = priority(event) >= 3
     const arrived = performance.now()
     if (!this.inputs.accept(event, paid, arrived)) {
-      this.metrics.traces.receive(event, false, 'duplicate')
-      this.metrics.count('drop.duplicate_id')
+      notify('window.receive', () => this.metrics.traces.receive(event, false, 'duplicate'))
+      notifyCount(this.metrics, 'drop.duplicate_id')
       return
     }
     // The input stays visible to clear/revoke until it enters the window or settles.
@@ -148,7 +148,7 @@ export class Window {
     if (this.filtering.length > 64) {
       const oldest = this.filtering[0]
       oldest.result = oldest.original
-      notify('plugin.filter.overflow', () => this.metrics.count('plugin.filter.overflow'))
+      notifyCount(this.metrics, 'plugin.filter.overflow')
       notifyTrace(this.metrics.traces, oldest.original, 'filter_overflow')
       oldest.abort?.abort()
       this.drainFilters()
@@ -181,15 +181,11 @@ export class Window {
     })
   }
 
-  // Withdrawing a held input can synchronously drain the entire filter backlog.
-  private count(name: string): void {
-    notify(name, () => this.metrics.count(name))
-  }
-
-  private finishTrace(...args: Parameters<Metrics['traces']['finish']>): void {
+  private finishTrace(...args: Parameters<TurnDiagnostics['traces']['finish']>): void {
     notify('window.finish', () => this.metrics.traces.finish(...args))
   }
 
+  // Withdrawing a held input can synchronously drain the entire filter backlog.
   private drainFilters(prepare = this.prepare): void {
     while (this.filtering[0]?.result !== undefined) {
       const slot = this.filtering[0]
@@ -217,10 +213,10 @@ export class Window {
       this.filtering.shift()
       if (expired) {
         this.removed([result], 'expired')
-        this.count('drop.pending_expired')
+        notifyCount(this.metrics, 'drop.pending_expired')
       } else if (cooling) {
         this.finishTrace(result, 'recent_viewer')
-        this.count('drop.recent_viewer')
+        notifyCount(this.metrics, 'drop.recent_viewer')
       } else this.admit(result, arrived, rank, now, idle, prepare)
     }
     // Coalesce late results with the same original deadline. A later
@@ -234,38 +230,44 @@ export class Window {
     for (const event of events) {
       this.inputs.seal(event, reports)
       if (priority(event) >= 3) this.inputs.release(event)
-      this.onRemoved?.(event, reason)
+      const publish = this.onRemoved?.(event, reason, reports)
+      reports.push(() => {
+        if (reason === 'cancelled') notifyTrace(this.metrics.traces, event, 'clear')
+        this.finishTrace(event, reason)
+        publish?.()
+      })
     }
-    for (const report of reports) notify('window.merge', report)
-    for (const event of events) {
-      if (reason === 'cancelled') notifyTrace(this.metrics.traces, event, 'clear')
-      this.finishTrace(event, reason)
-    }
+    for (const report of reports) notify('window.report', report)
     if (reason === 'cancelled' && events.length)
-      notify('window.cancelled', () => this.metrics.count('drop.window_cancelled', events.length))
+      notifyCount(this.metrics, 'drop.window_cancelled', events.length)
   }
+  private collectPaid(event: WorldEvent): void {
+    for (let i = 0; i < this.paid.length; i++) {
+      const original = this.paid[i]
+      const merged = this.inputs.combine(original, event)
+      if (!merged) continue
+      // The merge is final even if a callback immediately clears the window.
+      this.paid[i] = merged
+      this.inputs.adoptTrace(original, merged)
+      notifyCount(this.metrics, 'window.gift_merged')
+      notifyCount(this.metrics, 'window.compressed')
+      return
+    }
+    this.paid.push(event)
+  }
+
   private admit(event: WorldEvent, arrived: number, eventPrio: number, now: number, idle: boolean, prepare: PrepareWindow): void {
     if (eventPrio < 3) this.inputs.recordChat(event, arrived)
     const first = !this.buffered
-    if (eventPrio >= 3) {
-      let i = 0
-      for (; i < this.paid.length; i++) {
-        const merged = this.inputs.combine(this.paid[i], event)
-        if (!merged) continue
-        this.paid[i] = merged
-        this.count('window.gift_merged')
-        this.count('window.compressed')
-        break
-      }
-      if (i === this.paid.length) this.paid.push(event)
-    } else {
+    if (eventPrio >= 3) this.collectPaid(event)
+    else {
       const result = this.chat.collect(event)
       if (!result) {
         this.finishTrace(event, 'overflow')
-        this.count('drop.window_overflow')
+        notifyCount(this.metrics, 'drop.window_overflow')
         return
       }
-      if (result.duplicate || result.dropped) this.count('window.compressed')
+      if (result.duplicate || result.dropped) notifyCount(this.metrics, 'window.compressed')
       if (result.dropped) this.finishTrace(result.dropped, 'compressed', result.kept)
       if (result.kept !== event) return
     }

@@ -1,8 +1,7 @@
 import { addAbortListener } from 'node:events'
-import type { TraceRecorder } from './TraceRecorder'
+import type { TurnTrace } from './turn/diagnostics'
 import { audioFormat, initial, type AudioChunk, type EmotionTag, type Sentence } from '../contracts/index'
 import { Channel, notifyTrace, type SentenceEngine, type Submit } from './types'
-import type { Config } from './config'
 import type { ContentSafetyFilter } from './ContentSafety'
 import {
   DEFAULT_EMOTION_GAIN_DB,
@@ -46,8 +45,14 @@ function splitLongContinuation(text: string): string[] {
   return parts
 }
 
-type PlaybackConfig = Pick<Config, 'ttsPlaybackMode' | 'ttsBufferMarginMs'> &
-  Partial<Pick<Config, 'ttsLoudnessNormalize' | 'ttsTargetRmsDbfs' | 'ttsEmotionGainDb' | 'cosyFirstBufferSeconds'>>
+export interface PlaybackConfig {
+  ttsPlaybackMode: 'stream' | 'sentence' | 'adaptive'
+  ttsBufferMarginMs: number
+  ttsLoudnessNormalize?: boolean
+  ttsTargetRmsDbfs?: number
+  ttsEmotionGainDb?: Record<EmotionTag, number>
+  cosyFirstBufferSeconds?: number
+}
 
 export class TTSPipeline {
   synthesisStartedAt: number | null = null
@@ -71,7 +76,7 @@ export class TTSPipeline {
     private readonly observe: (event: Record<string, unknown>) => void = () => {},
     private readonly firstBufferSec = engine.firstBufferSec ?? 0,
     private readonly speechSafety?: { filter: ContentSafetyFilter; onBlock: () => void },
-    private readonly traces?: TraceRecorder,
+    private readonly traces?: TurnTrace,
   ) {
     // Stop producers and device waits on failure without cancelling the caption stream.
     this.playbackSignal = AbortSignal.any([signal, this.failure])

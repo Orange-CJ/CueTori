@@ -1,8 +1,9 @@
 import type { AudioChunk, EmotionTag, MemoryChatPair, Message, Payload, ReplyItem, Sentence, ServerPayloads, StreamEvent, WorldEvent } from '../contracts/index'
-import type { TraceRecorder } from './TraceRecorder'
+import type { TurnDiagnostics, TurnTrace } from './turn/diagnostics'
 
 export type Submit = (event: Payload<ServerPayloads>, audience?: 'stage' | 'operator' | 'all') => void
 export type Prompt = readonly Message[]
+export type BeforeEvent = (event: WorldEvent, signal: AbortSignal) => Promise<WorldEvent | null> | undefined
 
 // Call before dispatch with a stable, opaque conversation key. False requires a fresh thread.
 export type AttachProviderSession = (session: object, reused: boolean) => boolean
@@ -23,8 +24,22 @@ export function notify(label: string, send: () => unknown): void {
   }
 }
 
-// Only for diagnostics. Callers that need a result (e.g. creation of a recap ticket) stay synchronous.
-export function notifyTrace(traces: TraceRecorder | undefined, ...[key, code, fields]: Parameters<TraceRecorder['note']>): void {
+// Snapshot reads are synchronous. Never inject a returned promise into a trace or frame.
+export function readDiagnostic<T>(label: string, read: () => T): T | undefined {
+  let result: T | undefined
+  notify(label, () => {
+    const value = read()
+    if (value != null && typeof (value as { then?: unknown }).then === 'function') return value
+    result = value
+  })
+  return result
+}
+
+export function notifyCount(metrics: Pick<TurnDiagnostics, 'count'>, name: string, amount?: number): void {
+  notify(name, () => metrics.count(name, amount))
+}
+
+export function notifyTrace(traces: TurnTrace | undefined, ...[key, code, fields]: Parameters<TurnTrace['note']>): void {
   if (traces) notify('trace.' + code, () => traces.note(key, code, fields))
 }
 

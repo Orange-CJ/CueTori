@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto'
 import { resolve, win32 } from 'node:path'
 import type { AudioChunk, EmotionTag, Sentence } from '../contracts/index'
 import { audioFormat, initial } from '../contracts/index'
-import { Channel, type SentenceEngine, type SentenceFailure } from './types'
+import { Channel, notify, notifyCount, type SentenceEngine, type SentenceFailure } from './types'
 import { WorkerProcess } from './WorkerProcess'
 import { ttsWorkerPath, type Config } from './config'
 import { normalizeCosySpeechText } from './CosyTextNormalizer'
@@ -266,12 +266,14 @@ export class CosyEngine implements SentenceEngine {
   gainDb(emotion: EmotionTag): number {
     return this.referenceFor(emotion)?.gainDb ?? 0
   }
+  private readonly observe: (event: Record<string, unknown>) => void
   constructor(
     private readonly config: Config,
     private readonly metrics: Metrics,
-    private readonly observe: (event: Record<string, unknown>) => void = () => {},
+    observe: (event: Record<string, unknown>) => void = () => {},
     private readonly timeouts: CosyTimeouts = { readyMs: 120_000, progressMs: 15_000 }
   ) {
+    this.observe = event => notify('tts.observe', () => observe(event))
     this.voice = config.voiceId
   }
   async start(): Promise<void> {
@@ -462,7 +464,7 @@ export class CosyEngine implements SentenceEngine {
       if (e.type === 'error') {
         job.incomplete = job.samples ? 'partial' : 'failed'
         this.metrics.faults.add('tts_sentence')
-        this.metrics.count('tts_sentence')
+        notifyCount(this.metrics, 'tts_sentence')
         console.error(
           JSON.stringify({ type: 'tts.sentence_error', id: e.id, index: e.index, message: String(e.message ?? '') })
         )
@@ -478,7 +480,7 @@ export class CosyEngine implements SentenceEngine {
         ) {
           job.incomplete = job.samples ? 'partial' : 'skipped'
           this.metrics.faults.add('tts_sentence')
-          this.metrics.count('tts_sentence')
+          notifyCount(this.metrics, 'tts_sentence')
           console.error(JSON.stringify({
             type: 'tts.invalid_end', id: e.id, index: e.index, received: job.samples, reported: e.samples,
           }))
@@ -491,8 +493,8 @@ export class CosyEngine implements SentenceEngine {
           if (han >= 12 && audioMs < han * 80) {
             job.incomplete = 'partial'
             this.metrics.faults.add('tts_sentence')
-            this.metrics.count('tts_sentence')
-            this.metrics.count('tts.short_audio')
+            notifyCount(this.metrics, 'tts_sentence')
+            notifyCount(this.metrics, 'tts.short_audio')
             console.error(JSON.stringify({ type: 'tts.short_audio', id: e.id, index: e.index, han, audioMs }))
           } else {
             this.productionRtf = e.activeGenerationMs / audioMs
@@ -551,7 +553,6 @@ export class CosyEngine implements SentenceEngine {
   private exited(source: WorkerProcess | null, reason: string, readyTimedOut = false): void {
     if (source !== this.worker || this.stopped) return
     console.error(JSON.stringify({ type: 'tts.exit', reason }))
-    this.metrics.count('tts.exit')
     this.metrics.faults.add('tts_exit')
     const job = this.active
     this.active = null
@@ -562,6 +563,7 @@ export class CosyEngine implements SentenceEngine {
       job.discard()
       job.onFatal?.(job.error)
     }
+    notifyCount(this.metrics, 'tts.exit')
     this.observe({ type: 'worker_exit', code: source?.child.exitCode ?? null, readyTimedOut })
   }
   async *synthesize(
@@ -597,7 +599,7 @@ export class CosyEngine implements SentenceEngine {
     if (Object.values(command).some(value => typeof value === 'string' && /\p{Surrogate}/u.test(value)) ||
         Buffer.byteLength(JSON.stringify(command)) > 65536) {
       this.metrics.faults.add('tts_sentence')
-      this.metrics.count('tts_sentence')
+      notifyCount(this.metrics, 'tts_sentence')
       console.error(JSON.stringify({ type: 'tts.sentence_error', id: spoken.id, index: spoken.index, message: 'invalid Unicode or oversized Cosy command' }))
       onFailure?.('failed')
       return

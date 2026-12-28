@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { initial, replyLimits, type PaidOutcome, type QueueAction, type ReplyItem, type ReplyStatus, type WorldEvent } from '../contracts/index'
 import type { InputRegistry } from './InputRegistry'
-import type { Metrics } from './Metrics'
-import { normalizeEventId, notify, notifyTrace, viewerKind } from './types'
+import type { TurnDiagnostics } from './turn/diagnostics'
+import { normalizeEventId, notify, notifyCount, notifyTrace, viewerKind } from './types'
 import {
   ChatCandidates, type ViewerHistory, expiryAt, isChat, priority, chatRanking, sameQuestion, sameViewer,
   type Decision, type PaidReply, type PendingReply, type Selection,
@@ -38,7 +38,7 @@ export class ReplyQueue {
   paused = false
 
   constructor(
-    private readonly metrics: Metrics,
+    private readonly metrics: TurnDiagnostics,
     private readonly inputs: Pick<InputRegistry, 'seal' | 'release' | 'packing' | 'candidates' | 'chatOrder'>,
     private readonly viewers: Pick<ViewerHistory, 'at'>,
     private readonly revoked: (id: string) => boolean,
@@ -66,7 +66,7 @@ export class ReplyQueue {
     notify('queue.link', () => this.metrics.traces.link(event, id))
   }
 
-  private finishTrace(...args: Parameters<Metrics['traces']['finish']>): void {
+  private finishTrace(...args: Parameters<TurnDiagnostics['traces']['finish']>): void {
     notify('queue.finish', () => this.metrics.traces.finish(...args))
   }
 
@@ -86,12 +86,18 @@ export class ReplyQueue {
     this.finishTrace(event, outcome)
   }
 
-  recordReceipt(event: WorldEvent, outcome: PaidOutcome) {
+  recordReceipt(event: WorldEvent, outcome: PaidOutcome, reports?: (() => void)[]) {
     const row = { ...describe(event, randomUUID()), outcome, at: Date.now() }
     if (outcome === 'revoked') row.nickname = row.text = ''
     this.recent.unshift({ eventId: normalizeEventId(event.id), row })
     if (this.recent.length > replyLimits.history) this.recent.pop()
-    this.linkTrace(event, row.id)
+    const link = () => {
+      this.linkTrace(event, row.id)
+      // An earlier report may have redacted the receipt before its alias existed.
+      if (row.outcome !== outcome) this.finishTrace(event, row.outcome)
+    }
+    if (reports) reports.push(link)
+    else link()
     return row
   }
 
@@ -108,8 +114,8 @@ export class ReplyQueue {
   }
 
   private countDiscard(reason: DiscardReason, questions: number): void {
-    if (reason !== 'shutdown') this.metrics.count('drop.' + reason)
-    this.metrics.count('queue.discarded_inputs', questions)
+    if (reason !== 'shutdown') notifyCount(this.metrics, 'drop.' + reason)
+    notifyCount(this.metrics, 'queue.discarded_inputs', questions)
   }
 
   // Settle every input, but charge only questions absent from the final projection.
@@ -120,7 +126,7 @@ export class ReplyQueue {
     let lost = whole === 'paid' ? 1 : 0
     const expired = new Set<string>()
     for (const event of events) {
-      this.metrics.traces.finish(event, outcome)
+      this.finishTrace(event, outcome)
       if (reason === 'pending_expired') expired.add(event.text)
       if (accounted.has(event.text)) continue
       accounted.add(event.text)
@@ -128,8 +134,8 @@ export class ReplyQueue {
     }
     // Cancelling a whole turn counts even if another turn still carries the question.
     if (expired.size && !whole) {
-      this.metrics.count('drop.pending_expired', expired.size)
-      this.metrics.count('queue.discarded_inputs', lost)
+      notifyCount(this.metrics, 'drop.pending_expired', expired.size)
+      notifyCount(this.metrics, 'queue.discarded_inputs', lost)
     } else if (whole || lost || reason === 'pending_replaced') this.countDiscard(reason, lost)
   }
 
@@ -138,12 +144,12 @@ export class ReplyQueue {
       : reason === 'operator' || reason === 'shutdown' ? 'cancelled' : reason === 'llm_auth' ? 'failed' : 'overflow'
     this.inputs.seal(selected, reports)
     this.inputs.release(selected)
-    const row = this.recordReceipt(selected, outcome)
+    const row = this.recordReceipt(selected, outcome, reports)
     reports.push(() => {
       // A previous notification in this batch may already have redacted this receipt.
       if (row.outcome !== outcome) return
-      if (reason !== 'shutdown' && reason !== 'revoked') this.metrics.traces.note(selected, reason)
-      this.metrics.traces.finish(selected, outcome)
+      if (reason !== 'shutdown' && reason !== 'revoked') notifyTrace(this.metrics.traces, selected, reason)
+      this.finishTrace(selected, outcome)
     })
   }
 
@@ -171,8 +177,8 @@ export class ReplyQueue {
     reports.push(() => {
       for (const event of item.candidates.events) {
         if (event === item.selected || attached.has(event)) continue
-        if (sameQuestion(event, item.selected)) this.metrics.traces.finish(event, 'compressed', item.selected)
-        else this.metrics.traces.finish(event, 'cancelled')
+        if (sameQuestion(event, item.selected)) this.finishTrace(event, 'compressed', item.selected)
+        else this.finishTrace(event, 'cancelled')
       }
     })
     if (!isChat(item)) {
@@ -393,19 +399,22 @@ export class ReplyQueue {
       // Install all receipts and release their keys before the first diagnostic can re-enter.
       const reports = paid.commit()
       const dismissal = mode === 'llm_auth' ? mode : 'operator'
-      for (const item of fresh) this.linkTrace(item.selected, item.id)
+      // The packing reports establish merged identities before linking queue IDs.
+      reports.push(() => {
+        for (const item of fresh) this.linkTrace(item.selected, item.id)
+      })
       const publish = () => {
         for (const report of reports) notify('queue.report', report)
         reports.length = 0
       }
       reports.push(() => {
-        if (command) this.metrics.traces.note(command.target.selected, command.op)
+        if (command) notifyTrace(this.metrics.traces, command.target.selected, command.op)
         for (const item of fresh) {
           if (this.items !== queued) break
-          if (!retry || isChat(item)) this.metrics.traces.note(item.selected, 'selected')
+          if (!retry || isChat(item)) notifyTrace(this.metrics.traces, item.selected, 'selected')
           if (item === ready || this.items !== queued) continue
-          this.metrics.traces.note(item.selected, 'queued')
-          if (this.paused) this.metrics.traces.note(item.selected, 'paused')
+          notifyTrace(this.metrics.traces, item.selected, 'queued')
+          if (this.paused) notifyTrace(this.metrics.traces, item.selected, 'paused')
         }
       })
       reports.push(() => {
@@ -417,8 +426,8 @@ export class ReplyQueue {
           const reason = ended.get(e)
           if (reason === 'whole') continue
           const owner = superseded.get(e) ?? allocation.compressed.get(e)
-          if (reason === 'revoked' || reason === 'cancelled') this.metrics.traces.finish(e, reason)
-          else if (owner && !reason) this.metrics.traces.finish(e, 'compressed', owner)
+          if (reason === 'revoked' || reason === 'cancelled') this.finishTrace(e, reason)
+          else if (owner && !reason) this.finishTrace(e, 'compressed', owner)
           else {
             const drop = reason ?? (automatic && selection.automatic(e) === null ? 'recent_viewer'
               : incomingSet.has(e) || allocation.rejected.has(e) ? 'pending_lower_priority' : 'pending_replaced')
@@ -428,7 +437,7 @@ export class ReplyQueue {
           }
         }
         for (const { item, events } of dismissed) {
-          if (mode === 'operator') this.metrics.traces.note(item.selected, 'clear')
+          if (mode === 'operator') notifyTrace(this.metrics.traces, item.selected, 'clear')
           this.discardCandidates(events, dismissal, accounted, item.kind)
         }
         for (const reason of paidEnds.values())
@@ -439,15 +448,15 @@ export class ReplyQueue {
       for (const { item } of dismissed) if (!isChat(item)) this.discardPaid(item, dismissal, reports)
       for (const [item, reason] of paidEnds) this.discardPaid(item, reason, reports)
 
-      // A waiting winner stays addressable until taken. A direct winner uses the
-      // live slot, so publish its batch only once that slot has an owner.
+      // A waiting winner remains addressable while reports run. Only the direct
+      // winner needs the live slot before its first notification.
       if (!direct || !ready) publish()
       const take = ready && (() => {
         if (!direct) {
           queued.splice(final.indexOf(ready), 1)
           if (this.pinned?.id === ready.id) this.pinned = null
         }
-        if (!manual && !fresh.includes(ready)) reports.push(() => this.metrics.traces.note(ready.selected, 'dequeued'))
+        if (!manual && !fresh.includes(ready)) reports.push(() => notifyTrace(this.metrics.traces, ready.selected, 'dequeued'))
         return { decision: this.prepareLaunch(ready, selection, since, reports), onClaim: publish }
       })
       // A nested commit owns the launch even if it retained the same IDs.
