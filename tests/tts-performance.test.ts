@@ -468,9 +468,9 @@ test('R2-PcmToAudible-Once-Per-Turn: DeviceSink records pcmToAudible once on fir
     },
     () => {},
     null,
-    { workerArgs: ['-e', mockWorker], onWorkerReady: () => readyResolve(),
-      onPlayed: (id, _ts, index) => played.push([id, index]) }
+    { workerArgs: ['-e', mockWorker], onWorkerReady: () => readyResolve() }
   )
+  device.bindPlayback((id, _ts, index) => played.push([id, index]))
   device.start()
   t.after(() => device.close())
   await workerReady

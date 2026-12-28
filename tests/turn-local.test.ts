@@ -8,7 +8,7 @@ import { audioFormat, type AudioChunk, type Payload, type Sentence, type ServerP
 import { Window } from '../server/Window'
 import { ContextManager } from '../server/ContextManager'
 import { Metrics } from '../server/Metrics'
-import { TurnCoordinator } from '../server/TurnCoordinator'
+import { TurnRuntime } from '../server/TurnRuntime'
 import { baseSettings, makeDummyConfig, makeEvent } from './fixtures'
 import { writeDelta, finishStream, useTestKey } from './fixtures/sse'
 import { firstSentence, samples, deferred, setupTurn } from './fixtures/turn'
@@ -211,7 +211,7 @@ test('TurnCoordinator PREVIEW with zero PCM output emits speak_done ok=false and
       },
     }
 
-    const coordinator = new TurnCoordinator({
+    const coordinator = new TurnRuntime({
       config: makeDummyConfig(),
       runtimeDirectory: dir,
       metrics,
@@ -567,7 +567,7 @@ for (const direct of [false, true]) test(direct
   })
   const published: Payload<ServerPayloads>[] = []
   const metrics = new Metrics()
-  const coordinator = new TurnCoordinator({
+  const coordinator = new TurnRuntime({
     config: makeDummyConfig({ ttsPlaybackMode: 'stream' }),
     runtimeDirectory: dir,
     metrics,
@@ -660,7 +660,7 @@ test('TurnCoordinator legacy global demo interrupt cuts off filler and discards 
   const fillerIds: string[] = []
   const cutoffIds: string[] = []
   const metrics = new Metrics()
-  const coordinator = new TurnCoordinator({
+  const coordinator = new TurnRuntime({
     config: makeDummyConfig(),
     runtimeDirectory: dir,
     metrics,
@@ -726,7 +726,7 @@ for (const phase of ['synthesis', 'device.end']) test(`waitForActiveTurn waits f
   t.after(() => releaseCutoff())
 
   const metrics = new Metrics()
-  const coordinator = new TurnCoordinator({
+  const coordinator = new TurnRuntime({
     config: makeDummyConfig({ ttsPlaybackMode: 'stream' }),
     runtimeDirectory: dir,
     metrics,

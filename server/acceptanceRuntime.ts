@@ -10,15 +10,13 @@ import { promisify } from 'node:util'
 import { isPngModel } from '../contracts/modelAssets.mjs'
 import { hasGgufHeader } from './gguf.mjs'
 import { AuditSession } from './AuditSession'
-import { ContextManager } from './ContextManager'
 import { CosyEngine, sha256File } from './CosyEngine'
 import { DeviceSink } from './DeviceSink'
 import { makeSummarizer, type LlmEndpoint } from './LLMStreamWorker'
 import { makeLlmEndpoint, llmApiKey, llmKeyEnv } from './LlmEndpoint'
 import { MemoryWriter } from './MemoryWriter'
 import { Metrics } from './Metrics'
-import { TurnCoordinator } from './TurnCoordinator'
-import { Window } from './Window'
+import { TurnRuntime } from './TurnRuntime'
 import { defaults, loadConfig, saveMemory, ttsWorkerPath, type Config } from './config'
 import { live2dStatus } from './live2dComponents'
 import { portableWeb, validateModelAssets } from './modelAssets'
@@ -371,29 +369,25 @@ export async function openBench(run: HardwareRun, name: string, capture: boolean
         launches = count
         audit.onDeviceWorkerReady(pid, count)
       },
-      onPlayed: (id, ts, index) => coordinator.notePlayback(id, ts, index),
     })
   const memory = new MemoryWriter(data => saveMemory(data, state), metrics)
   const summarize = run.requestBudget ? null : run.llm === 'local-sse'
     ? async () => '本机语音回放。'
     : makeSummarizer(key, makeLlmEndpoint(config),
       () => coordinator.currentSettings, shutdown.signal)
-  const context = new ContextManager(summarize, memory.schedule, {
-    enabled: config.viewerProfilesEnabled, ttlDays: config.viewerProfileTtlDays, persistHistory: true,
-  }, shutdown.signal)
-  const coordinator: TurnCoordinator = new TurnCoordinator({
-    config, runtimeDirectory: state, metrics, context, flushMemory: memory.flush,
+  const coordinator: TurnRuntime = new TurnRuntime({
+    config, runtimeDirectory: state, metrics, summarize, memory,
+    profiles: { enabled: config.viewerProfilesEnabled, ttlDays: config.viewerProfileTtlDays, persistHistory: true },
     getLlmKey: () => key,
     requestBudget: run.requestBudget,
     onProviderUsage: capture ? undefined : usage => events.emit('provider_usage', usage),
     tts, device, voices: [voice], initialSettings: { ...defaults(config), voice },
     initialStageState: {}, shutdownSignal: shutdown.signal, observe, auditDirectory: audit.directory,
   })
-  const window = new Window(metrics, coordinator.schedule, coordinator.canTriggerFiller, context.isEventRevoked)
-  coordinator.attach({
+  const window = coordinator.attach({
     publish(event) { events.emit(event.type, event) },
     updateSettings() {}, updateStageState() {},
-  }, window)
+  })
   const close = async () => {
     memory.beginShutdown()
     shutdown.abort()

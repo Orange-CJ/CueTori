@@ -3,7 +3,7 @@ import { audioFormat, initial } from '../contracts/index'
 import type { AudioChunk, EmotionTag, Sentence } from '../contracts/index'
 import type { Config } from './config'
 import type { Metrics } from './Metrics'
-import { notify, notifyTrace, type Submit } from './types'
+import { notify, notifyCount, notifyTrace, type Submit } from './types'
 import { WorkerProcess } from './WorkerProcess'
 
 const nativeLittleEndian = endianness() === 'LE'
@@ -36,7 +36,7 @@ export class DeviceSink {
   private readonly cutoffMs: number
   private readonly workerArgs: readonly string[] | null
   private readonly onWorkerReady?: (pid: number, launchCount: number) => void
-  private readonly onPlayed?: (id: string, ts: number, index?: number) => void
+  private onPlayed?: (id: string, ts: number, index?: number) => void
   ready = false
   fillerReady = false
   get pid(): number {
@@ -60,7 +60,6 @@ export class DeviceSink {
       cutoffMs?: number
       workerArgs?: readonly string[]
       onWorkerReady?: (pid: number, launchCount: number) => void
-      onPlayed?: (id: string, ts: number, index?: number) => void
     } = {}
   ) {
     // A failed stage publication must not be mistaken for a worker protocol error.
@@ -71,7 +70,9 @@ export class DeviceSink {
     this.cutoffMs = timeouts.cutoffMs ?? 2500
     this.workerArgs = timeouts.workerArgs ?? null
     this.onWorkerReady = timeouts.onWorkerReady
-    this.onPlayed = timeouts.onPlayed
+  }
+  bindPlayback(played: (id: string, ts: number, index?: number) => void): void {
+    this.onPlayed = played
   }
   start(): void {
     this.metrics.faults.add('device_down')
@@ -129,6 +130,47 @@ export class DeviceSink {
       if (played) this.emit({ type: 'speech_end', id, ts })
       return
     }
+    if (e.type === 'played') {
+      if (typeof e.id !== 'string' || typeof e.ts !== 'number' || !Number.isFinite(e.ts) ||
+          typeof e.latencyMs !== 'number' || !Number.isFinite(e.latencyMs))
+        throw new Error('invalid played frame')
+      if (e.index !== undefined && (typeof e.index !== 'number' || !Number.isInteger(e.index) || e.index < 0))
+        throw new Error('invalid played index')
+      const end = this.ends.get(e.id)
+      if (end !== undefined) end.progressAt = performance.now()
+      const index = typeof e.index === 'number' ? e.index : undefined
+      // Commit the device clock before either observer can synchronously cut the turn.
+      if (this.revoked.has(e.id)) return this.observe(e)
+      this.onPlayed?.(e.id, e.ts, index)
+      this.observe(e)
+      const emotion = this.sentenceEmotions.get(`${e.id}#${index ?? 0}`)
+      const firstForTurn = !this.startedTurns.has(e.id)
+      const submitted = this.submitted.get(e.id)
+      this.submitted.delete(e.id)
+      if (firstForTurn && submitted !== undefined) {
+        const latency = performance.now() - submitted + e.latencyMs
+        notify('device.pcmToAudible', () => this.metrics.sample('pcmToAudible', latency))
+      }
+      const emotionChanged = emotion !== undefined && emotion !== this.turnLastEmotion.get(e.id)
+      if (!this.revoked.has(e.id) && (firstForTurn || emotionChanged)) {
+        this.startedTurns.add(e.id)
+        if (this.startedTurns.size > 128) this.startedTurns.delete(this.startedTurns.values().next().value!)
+        if (emotion !== undefined) {
+          this.turnLastEmotion.set(e.id, emotion)
+          if (this.turnLastEmotion.size > 128)
+            this.turnLastEmotion.delete(this.turnLastEmotion.keys().next().value!)
+        }
+        this.emit({
+          type: 'playback_start',
+          id: e.id,
+          ts: e.ts,
+          latencyMs: e.latencyMs,
+          ...(index !== undefined ? { index } : {}),
+          ...(emotion !== undefined ? { emotion } : {}),
+        })
+      }
+      return
+    }
     this.observe(e.type === 'ready' ? { ...e, devicePid: this.pid, launchCount: this.launchCount } : e)
     if (e.type === 'ready') {
       clearTimeout(this.readyTimer)
@@ -174,44 +216,6 @@ export class DeviceSink {
           latencyMs: e.latencyMs,
           frameTimes: (e.frames as number[]).map((_, i) => Number(e.ts) + i * 20),
         })
-    } else if (e.type === 'played') {
-      if (typeof e.id !== 'string' || typeof e.ts !== 'number' || !Number.isFinite(e.ts) ||
-          typeof e.latencyMs !== 'number' || !Number.isFinite(e.latencyMs))
-        throw new Error('invalid played frame')
-      if (e.index !== undefined && (typeof e.index !== 'number' || !Number.isInteger(e.index) || e.index < 0))
-        throw new Error('invalid played index')
-      const end = this.ends.get(e.id)
-      if (end !== undefined) end.progressAt = performance.now()
-      const index = typeof e.index === 'number' ? e.index : undefined
-      // Every segment advances the owning session before any optional stage projection.
-      if (this.revoked.has(e.id)) return
-      this.onPlayed?.(e.id, e.ts, index)
-      const emotion = this.sentenceEmotions.get(`${e.id}#${index ?? 0}`)
-      const firstForTurn = !this.startedTurns.has(e.id)
-      const submitted = this.submitted.get(e.id)
-      this.submitted.delete(e.id)
-      if (firstForTurn && submitted !== undefined) {
-        const latency = performance.now() - submitted + e.latencyMs
-        notify('device.pcmToAudible', () => this.metrics.sample('pcmToAudible', latency))
-      }
-      const emotionChanged = emotion !== undefined && emotion !== this.turnLastEmotion.get(e.id)
-      if (firstForTurn || emotionChanged) {
-        this.startedTurns.add(e.id)
-        if (this.startedTurns.size > 128) this.startedTurns.delete(this.startedTurns.values().next().value!)
-        if (emotion !== undefined) {
-          this.turnLastEmotion.set(e.id, emotion)
-          if (this.turnLastEmotion.size > 128)
-            this.turnLastEmotion.delete(this.turnLastEmotion.keys().next().value!)
-        }
-        this.emit({
-          type: 'playback_start',
-          id: e.id,
-          ts: e.ts,
-          latencyMs: e.latencyMs,
-          ...(index !== undefined ? { index } : {}),
-          ...(emotion !== undefined ? { emotion } : {}),
-        })
-      }
     } else if (e.type === 'cutoff_done') {
       this.queueProgress()
       if (typeof e.id !== 'string') throw new Error('invalid device cutoff frame')
@@ -228,7 +232,7 @@ export class DeviceSink {
         this.ends.delete(id)
         end.resolve(false)
       }
-    } else if (e.type === 'underrun' && e.active === true) this.metrics.count('audio.underrun')
+    } else if (e.type === 'underrun' && e.active === true) notifyCount(this.metrics, 'audio.underrun')
     else if (e.type === 'error') {
       console.error(JSON.stringify(e))
       this.stall(source, String(e.message ?? 'device error'))
@@ -274,9 +278,9 @@ export class DeviceSink {
     clearTimeout(this.readyTimer)
     this.worker = null
     console.error(JSON.stringify({ type: 'device.exit', reason }))
-    this.metrics.count('device.exit')
     this.metrics.faults.add('device_down')
     this.resetState()
+    notifyCount(this.metrics, 'device.exit')
   }
   private scheduleRestart(): void {
     if (this.stopped || this.restarting) return

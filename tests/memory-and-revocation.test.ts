@@ -12,7 +12,7 @@ import { ContextManager, type PersistedMemory } from '../server/ContextManager'
 import { LLMStreamWorker } from '../server/LLMStreamWorker'
 import { MemoryWriter } from '../server/MemoryWriter'
 import { Metrics } from '../server/Metrics'
-import { TurnCoordinator, type CoordinatorDeps } from '../server/TurnCoordinator'
+import { TurnRuntime, type CoordinatorDeps } from '../server/TurnRuntime'
 import { SummaryUnavailable, type ChatPair, type Prompt } from '../server/types'
 import { Window } from '../server/Window'
 import { observedWindow } from './fixtures/turn'
@@ -645,10 +645,9 @@ function gate() {
 
 function setupCoordinator(
   t: TestContext,
-  context: ContextManager,
+  source: ContextManager | NonNullable<CoordinatorDeps['memory']>,
   stream: (prompt: Prompt) => AsyncGenerator<StreamEvent>,
   device: Partial<CoordinatorDeps['device']> = {},
-  flushMemory?: CoordinatorDeps['flushMemory'],
 ) {
   const previousKey = process.env.DEEPSEEK_API_KEY
   process.env.DEEPSEEK_API_KEY = 'memory-revocation-test'
@@ -659,12 +658,13 @@ function setupCoordinator(
   t.mock.method(LLMStreamWorker.prototype, 'stream', stream)
   const events: Payload<ServerPayloads>[] = []
   const metrics = new Metrics()
-  const coordinator = new TurnCoordinator({
+  const coordinator = new TurnRuntime({
     config: makeDummyConfig({ ttsPlaybackMode: 'stream' }),
     runtimeDirectory: '.',
     metrics,
-    context,
-    flushMemory,
+    ...(source instanceof ContextManager ? { context: source } : {
+      memory: source, summarize: async () => '', profiles: contextOptions,
+    }),
     tts: {
       ready: true,
       voice: 'bench',
@@ -689,26 +689,24 @@ function setupCoordinator(
     observe: () => {},
     auditDirectory: null,
   })
-  const window = new Window(metrics, coordinator.schedule, coordinator.canTriggerFiller, context.isEventRevoked)
-  coordinator.attach({
+  const window = coordinator.attach({
     publish: event => { events.push(event) },
     updateSettings() {},
     updateStageState() {},
-  }, window)
-  t.after(() => {
-    window.close()
-    coordinator.close()
   })
-  return { coordinator, window, metrics, events }
+  t.after(() => coordinator.close())
+  return { coordinator, context: coordinator.context, window, metrics, events }
 }
 
 test('MEMORY_OP waits for disk flush and reports a failed write after updating memory', async t => {
   const flush = gate()
-  const context = new ContextManager(async () => '')
-  const { coordinator, events } = setupCoordinator(t, context, async function* () {}, {}, async () => {
-    await flush.promise
-    return false
-  })
+  const { coordinator, context, events } = setupCoordinator(t, {
+    schedule() {},
+    async flush() {
+      await flush.promise
+      return false
+    },
+  }, async function* () {})
   const command = coordinator.handleCommand({
     type: 'MEMORY_OP', requestId: 'save-memory', op: 'set_summary', baseSummary: '', summary: '人工摘要',
   })
@@ -732,8 +730,7 @@ test('MEMORY_OP acknowledges its own file while a later dialogue still awaits pe
     await first.promise
     await saveMemory(state, dir)
   }, new Metrics())
-  const context = new ContextManager(async () => '', writer.schedule, contextOptions)
-  const { coordinator, events } = setupCoordinator(t, context, async function* () {}, {}, writer.flush)
+  const { coordinator, context, events } = setupCoordinator(t, writer, async function* () {})
   const command = coordinator.handleCommand({
     type: 'MEMORY_OP', requestId: 'A', op: 'set_summary', baseSummary: '', summary: 'A',
   })
@@ -766,8 +763,7 @@ test('a failed command keeps its negative ACK when the queued save coalesces a l
     }
     await saveMemory(state, dir)
   }, metrics)
-  const context = new ContextManager(async () => '', writer.schedule, contextOptions)
-  const { coordinator, events } = setupCoordinator(t, context, async function* () {}, {}, writer.flush)
+  const { coordinator, context, events } = setupCoordinator(t, writer, async function* () {})
   const command = coordinator.handleCommand({
     type: 'MEMORY_OP', requestId: 'A', op: 'set_summary', baseSummary: '', summary: 'A',
   })

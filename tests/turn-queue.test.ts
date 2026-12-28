@@ -5,7 +5,7 @@ import { budgetMs, initial, replyLimits } from '../contracts/index'
 import { Window, priority } from '../server/Window'
 import { normalizeWorld } from '../server/DanmakuClient'
 import { Metrics } from '../server/Metrics'
-import { TurnCoordinator } from '../server/TurnCoordinator'
+import { TurnRuntime } from '../server/TurnRuntime'
 import { baseSettings, makeDummyConfig, makeEvent } from './fixtures'
 import { writeDelta, finishStream } from './fixtures/sse'
 import { firstSentence, longSentence, deferred, setupTurn, observedWindow } from './fixtures/turn'
@@ -14,7 +14,7 @@ import { setupCoordinator } from './fixtures/coordinator'
 const delay = (ms: number) => new Promise<void>(r => setTimeout(r, ms))
 
 function unattachedCoordinator() {
-  return new TurnCoordinator({ initialSettings: baseSettings, initialStageState: {},
+  return new TurnRuntime({ initialSettings: baseSettings, initialStageState: {},
     config: makeDummyConfig(), shutdownSignal: new AbortController().signal, metrics: new Metrics(),
     context: { isEventRevoked: () => false },
   } as any)
@@ -24,6 +24,18 @@ test('a coordinator can report pending count and close before attachment', () =>
   const c = unattachedCoordinator()
   assert.equal(c.pendingCount, 0)
   c.close()
+})
+
+test('a second attachment cannot replace a paused queue or lose its receipts', async t => {
+  const { coordinator: c, window } = await setupTurn(t, () => assert.fail())
+  await c.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  window.accept(makeEvent({ tags: ['sc'] }))
+  window.flush()
+  assert.throws(() => c.attach({ publish() {}, updateSettings() {}, updateStageState() {} }), /already attached/)
+  assert.equal(c.pendingCount, 1)
+  c.close()
+  assert.deepEqual(c.operatorStatus.recentPaid.map(p => p.outcome), ['cancelled'])
+  assert.equal(window.inputs['inFlight'].size, 0)
 })
 
 test('a model hold during manual reply wins even with a filler stop outstanding', async t => {
@@ -279,13 +291,10 @@ test('an unrelated withdrawal cannot delay closing a window when space opens', a
 })
 
 test('only a real gate change wakes a full mixed window with no waiting replies', async t => {
-  const { coordinator, metrics, context } = await setupTurn(t, (req, res) => {
+  const { coordinator, window } = await setupTurn(t, (req, res) => {
     req.resume(); writeDelta(res, firstSentence); finishStream(res)
   })
-  const prepare = t.mock.fn(coordinator.schedule)
-  const window = new Window(metrics, prepare, () => false, context.isEventRevoked)
-  t.after(() => window.close())
-  coordinator.attach({ publish() {}, updateSettings() {}, updateStageState() {} }, window)
+  const prepare = t.mock.method(coordinator['queue'], 'prepare')
   let now = 100_000
   t.mock.method(performance, 'now', () => now)
   t.mock.timers.enable({ apis: ['setTimeout'] })
@@ -309,16 +318,12 @@ test('only a real gate change wakes a full mixed window with no waiting replies'
 })
 
 for (const recover of [false, true]) test('released filter shares the SC deletion batch, recovery=' + recover, async t => {
-  const { coordinator, metrics, context } = await setupTurn(t, (req, res) => {
+  const { coordinator, window, metrics, context } = await setupTurn(t, (req, res) => {
     assert.ok(recover)
     req.resume(); writeDelta(res, firstSentence); finishStream(res)
-  })
+  }, { beforeEvent: event => event.id === 'held' ? new Promise(() => {}) : Promise.resolve(event) })
   let now = 100_000
   t.mock.method(performance, 'now', () => now)
-  const window = new Window(metrics, coordinator.schedule, () => false, context.isEventRevoked,
-    event => event.id === 'held' ? new Promise(() => {}) : Promise.resolve(event))
-  t.after(() => window.close())
-  coordinator.attach({ publish() {}, updateSettings() {}, updateStageState() {} }, window)
   await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
   const sc = (id: string) => makeEvent({ id, uid: id, nickname: id, tags: ['sc'] })
   if (recover) {
@@ -910,11 +915,9 @@ for (const source of ['queue', 'filter'] as const) {
   test('the first expiry snapshot can redact paid receipts from the ' + source, async t => {
     let now = 100_000
     t.mock.method(performance, 'now', () => now)
-    const { coordinator: c, context, metrics } = await setupTurn(t, () => assert.fail('expired SC started'))
-    const window = new Window(metrics, c.schedule, () => false, context.isEventRevoked,
-      source === 'filter' ? async event => event : undefined)
-    t.after(() => window.close())
-    c.attach({ publish() {}, updateSettings() {}, updateStageState() {} }, window)
+    const { coordinator: c, window, metrics } = await setupTurn(t, () => assert.fail('expired SC started'), {
+      beforeEvent: source === 'filter' ? async event => event : undefined,
+    })
     await c.handleCommand({ type: 'QUEUE_CONTROL', requestId: 'pause', op: 'pause' })
     const ids = source === 'queue' ? ['A', 'B'] : ['A']
     for (const id of ids) window.accept(makeEvent({ id, uid: id, tags: ['sc'] }))
@@ -963,6 +966,23 @@ test('clearing a merged gift during its count cannot reinsert the last member', 
   assert.deepEqual(coordinator.operatorStatus.recentPaid.map(row => row.outcome), ['cancelled'])
 })
 
+for (const reason of ['filtered', 'expired']) test('first receipt includes final trace: ' + reason, async t => {
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  const { window, metrics, notices, coordinator } = await setupTurn(t, () => assert.fail('unexpected request'), {
+    beforeEvent: async event => reason === 'filtered' ? null : event,
+  })
+  let first: unknown
+  notices.once('operator_status', ({ recentPaid: [row] }) => {
+    first = [row.outcome, metrics.traces.read(row.id)?.outcome]
+  })
+  window.accept(makeEvent({ id: 'A', tags: ['sc'] }))
+  now += replyLimits.paidMs
+  await Promise.resolve()
+  assert.deepEqual(first, [reason, reason])
+  assert.equal(coordinator.operatorStatus.recentPaid.length, 1)
+})
+
 test('direct launch owns its SC before a merged gift notification clears the batch', async t => {
   const { coordinator, window, metrics, events } = await setupTurn(t, () => assert.fail('cleared SC reached the model'))
   const note = metrics.traces.note.bind(metrics.traces)
@@ -987,13 +1007,12 @@ test('direct launch owns its SC before a merged gift notification clears the bat
 })
 
 test('aborting an input filter and reporting a clear can withdraw both SCs without duplicate receipts', async t => {
-  const { coordinator: c, metrics, context } = await setupTurn(t, () => assert.fail())
-  const window = new Window(metrics, c.schedule, () => false, context.isEventRevoked, (event, signal) => {
-    if (event.id === 'A') signal.addEventListener('abort', () => c.revokeEvents([event.id]), { once: true })
-    return new Promise(() => {})
+  const { coordinator: c, metrics, window } = await setupTurn(t, () => assert.fail(), {
+    beforeEvent(event, signal) {
+      if (event.id === 'A') signal.addEventListener('abort', () => c.revokeEvents([event.id]), { once: true })
+      return new Promise(() => {})
+    },
   })
-  t.after(() => window.close())
-  c.attach({ publish() {}, updateSettings() {}, updateStageState() {} }, window)
   const count = metrics.count.bind(metrics)
   t.mock.method(metrics, 'count', (name: string, amount?: number) => {
     count(name, amount)

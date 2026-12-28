@@ -9,7 +9,7 @@ import { initial, parseEmotionConfig, type EmotionTag, type Payload, type Server
 import { ContextManager } from '../server/ContextManager'
 import { Metrics } from '../server/Metrics'
 import { DeviceSink } from '../server/DeviceSink'
-import type { CoordinatorDeps } from '../server/TurnCoordinator'
+import type { CoordinatorDeps } from '../server/TurnRuntime'
 import { baseSettings, makeDummyConfig, makeEvent } from './fixtures'
 import { StandaloneWSServer } from '../server/StandaloneWSServer'
 import WebSocket from 'ws'

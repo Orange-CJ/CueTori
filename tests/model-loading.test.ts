@@ -10,7 +10,7 @@ import { ContextManager } from '../server/ContextManager'
 import { validateModelAssets } from '../server/modelAssets'
 import { Metrics } from '../server/Metrics'
 import { decodeControl, decodeStageState } from '../server/StandaloneWSServer'
-import { TurnCoordinator } from '../server/TurnCoordinator'
+import { TurnRuntime } from '../server/TurnRuntime'
 import { Bus } from '../web/src/bus'
 import { defaultCalibration } from '../web/src/calibration'
 import { FrameStore } from '../web/src/FrameState'
@@ -156,7 +156,7 @@ test('P1 & P2-2 validateModelAssets and TurnCoordinator reject broken models and
   const events: Record<string, unknown>[] = []
   let broadcastState: Record<string, unknown> | null = null
   let broadcastId: string | undefined
-  const coordinator = new TurnCoordinator({
+  const coordinator = new TurnRuntime({
     config: makeDummyConfig({ modelUrl: '/models/good/good.model3.json' }),
     runtimeDirectory: runtimeDir,
     metrics: new Metrics(),

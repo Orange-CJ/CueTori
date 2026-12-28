@@ -1,9 +1,9 @@
 import { timing, type OperatorDiagnostics, type StreamEvent, type TurnMetrics } from '../../contracts/index'
 import { LLMStreamWorker, type LlmEndpoint } from '../LLMStreamWorker'
-import { makeLlmEndpoint, llmToolsEnabled } from '../LlmEndpoint'
+import { llmToolsEnabled } from '../LlmEndpoint'
 import { TurnWatchdog } from '../TurnWatchdog'
 import type { Window } from '../Window'
-import { notify, notifyTrace, viewerKind, type RequestProgress } from '../types'
+import { notify, notifyTrace, readDiagnostic, viewerKind, type RequestProgress } from '../types'
 import type { ReplyOutput } from './ReplyOutput'
 import type { ActiveTurn, ReplyContext, ReplyDeps, ReplyHost } from './types'
 
@@ -32,11 +32,7 @@ export class ReplyModel {
     private readonly deps: ReplyDeps,
     private readonly host: ReplyHost,
   ) {
-    this.llmEndpoint = {
-      ...makeLlmEndpoint(deps.config),
-      onProviderUsage: deps.onProviderUsage,
-      budget: deps.requestBudget,
-    }
+    this.llmEndpoint = deps.endpoint
   }
 
   get state(): OperatorDiagnostics['llm'] {
@@ -70,10 +66,8 @@ export class ReplyModel {
     let record: ReturnType<typeof traces.requestObserver> | undefined
     return (event: RequestProgress | { type: 'content_finished' }) => {
       const elapsedMs = Math.round(performance.now() - turn.started)
-      notify('llm.' + event.type, () => {
-        record ??= traces.requestObserver(decision.selected)
-        return record(event)
-      })
+      record ??= readDiagnostic('llm.observer', () => traces.requestObserver(decision.selected))
+      notify('llm.' + event.type, () => record?.(event))
       this.deps.observe('llm', { ...event, id: decision.id, elapsedMs })
     }
   }

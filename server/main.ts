@@ -22,18 +22,17 @@ import { readNativeStage } from './nativeStage'
 import { decodeControl, StandaloneWSServer } from './StandaloneWSServer'
 import { Metrics } from './Metrics'
 import { kernelGraceMs, shutdownMs } from '../contracts/shutdown.mjs'
-import { ContextManager } from './ContextManager'
 import { MemoryWriter } from './MemoryWriter'
 import { makeSummarizer } from './LLMStreamWorker'
 import { makeLlmEndpoint, llmApiKey, llmToolsEnabled } from './LlmEndpoint'
 import { CosyEngine } from './CosyEngine'
 import { DeviceSink } from './DeviceSink'
-import { Window } from './Window'
+import type { Window } from './Window'
 import { normalizePluginChat, Recorder } from './DanmakuClient'
 import { DanmakuInputManager } from './DanmakuInputManager'
 import { BliveChatHostManager, resolveBliveChatExecutable } from './BliveChatHostManager'
 import { AuditSession } from './AuditSession'
-import { TurnCoordinator } from './TurnCoordinator'
+import { TurnRuntime } from './TurnRuntime'
 import { Astra } from './Astra'
 import { loadAstraControl } from './AstraControl'
 import { PluginHost } from './PluginHost'
@@ -148,11 +147,6 @@ const audit = new AuditSession(options.has('--demo-audit'), runtimeDirectory)
 const memory = new MemoryWriter(state => saveMemory(state, runtimeDirectory), metrics)
 
 const summarize = llmKey ? makeSummarizer(llmKey, llmEndpoint, () => coordinator.currentSettings, shutdown.signal) : null
-const context = new ContextManager(summarize, memory.schedule, {
-  enabled: initialSettings.viewerProfilesEnabled ?? config.viewerProfilesEnabled,
-  ttlDays: config.viewerProfileTtlDays,
-  persistHistory: true,
-}, shutdown.signal, dirty => hub?.publish({ type: 'memory_dirty', ...dirty }, 'operator'))
 
 const tts = new CosyEngine(config, metrics, event => audit.observe('tts', event))
 
@@ -164,7 +158,6 @@ const device = new DeviceSink(
   audit.renderTapPath,
   {
     onWorkerReady: (pid, count) => audit.onDeviceWorkerReady(pid, count),
-    onPlayed: (id, ts, index) => coordinator.notePlayback(id, ts, index),
   }
 )
 
@@ -243,7 +236,7 @@ const astra = astraConfig && pluginHost ? new Astra(astraConfig, (pair, signal) 
     else coordinator.publishOperatorStatus()
   }) : undefined
 
-const coordinator: TurnCoordinator = new TurnCoordinator({
+const coordinator: TurnRuntime = new TurnRuntime({
   replyProvider: astra,
   getAstraStatus: astraControl && (() => astraControl.status(astra)),
   controlAstra: astraControl && (frame => astraControl.control(
@@ -252,9 +245,16 @@ const coordinator: TurnCoordinator = new TurnCoordinator({
   getLlmKey: () => llmKey,
   runtimeDirectory,
   metrics,
-  context,
+  summarize, memory,
+  profiles: {
+    enabled: initialSettings.viewerProfilesEnabled ?? config.viewerProfilesEnabled,
+    ttlDays: config.viewerProfileTtlDays, persistHistory: true,
+  },
+  onMemoryChange: dirty => hub?.publish({ type: 'memory_dirty', ...dirty }, 'operator'),
+  // Built-ins never subscribe to raw viewer events.
+  beforeEvent: pluginsConfig !== undefined && pluginHost
+    ? (event, signal) => pluginHost.beforeEvent(event, config, replay !== null, signal) : undefined,
   plugins: replay === null ? pluginHost : null,
-  flushMemory: memory.flush,
   tts,
   device,
   voices,
@@ -285,12 +285,7 @@ metrics.traces.snapshot = () => ({
   deviceReady: device.ready, bufferedMs: device.bufferedMs, underruns: metrics.counters.get('audio.underrun') ?? 0,
 })
 
-// Built-ins never subscribe to raw viewer events.
-const eventPlugins = pluginsConfig === undefined ? null : pluginHost
-window = new Window(
-  metrics, coordinator.schedule, coordinator.canTriggerFiller, context.isEventRevoked,
-  eventPlugins ? (event, signal) => eventPlugins.beforeEvent(event, config, replay !== null, signal) : undefined,
-)
+const { context } = coordinator
 const ttsLabel = 'CosyVoice3 GGUF · 24k→48k FIR'
 hub = new StandaloneWSServer({
   settings: initialSettings,
@@ -331,7 +326,7 @@ hub = new StandaloneWSServer({
   blivechatHost: blivechatHost.status,
   onStageEvent: pluginHost?.publishStage,
 })
-coordinator.attach(hub, window)
+window = coordinator.attach(hub)
 
 async function close(): Promise<void> {
   if (closing) return
@@ -373,7 +368,6 @@ async function close(): Promise<void> {
   }
   try {
     shutdown.abort()
-    window.close()
     coordinator.close()
     const activeHub = hub
     const drained = activeHub === null ? Promise.resolve() : clean('hub.drain', () => activeHub.drainControlWrites())

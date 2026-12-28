@@ -5,9 +5,9 @@ import { audioFormat, type AudioChunk, type Payload, type Sentence, type ServerP
 import { Window } from '../../server/Window'
 import type { PendingReply } from '../../server/ReplyCandidates'
 import { ReplyQueue } from '../../server/ReplyQueue'
-import { ContextManager } from '../../server/ContextManager'
+import type { ContextManager } from '../../server/ContextManager'
 import { Metrics } from '../../server/Metrics'
-import { TurnCoordinator, type CoordinatorDeps } from '../../server/TurnCoordinator'
+import { TurnRuntime, type CoordinatorDeps } from '../../server/TurnRuntime'
 import { baseSettings, makeDummyConfig, makeEvent, samplePcm } from '../fixtures'
 import { llmEndpoint } from './sse'
 
@@ -57,6 +57,8 @@ export async function setupTurn(
     plugins?: CoordinatorDeps['plugins']
     replyProvider?: CoordinatorDeps['replyProvider']
     observe?: CoordinatorDeps['observe']
+    beforeEvent?: CoordinatorDeps['beforeEvent']
+    diagnostics?: CoordinatorDeps['diagnostics']
     onDirty?: ConstructorParameters<typeof ContextManager>[1]
     thinking?: 'disabled' | 'low'
     blockedWords?: string[]
@@ -66,7 +68,6 @@ export async function setupTurn(
 ) {
   const llmUrl = await llmEndpoint(t, llm)
   const metrics = new Metrics()
-  const context = new ContextManager(async () => '', options.onDirty, { enabled: true, ttlDays: 30 })
   const events: Payload<ServerPayloads>[] = []
   const notices = new EventEmitter()
   const deviceCalls: string[] = []
@@ -91,7 +92,7 @@ export async function setupTurn(
   const synthesize: CoordinatorDeps['tts']['synthesize'] = options.synthesize ?? (async function* () {
     yield { samples, sampleRate: audioFormat.sampleRate }
   })
-  const coordinator = new TurnCoordinator({
+  const coordinator = new TurnRuntime({
     config: makeDummyConfig({
       llmUrl,
       ttsPlaybackMode: options.ttsPlaybackMode ?? 'stream',
@@ -100,7 +101,11 @@ export async function setupTurn(
     }),
     runtimeDirectory: 'unused',
     metrics,
-    context,
+    summarize: async () => '',
+    memory: options.onDirty && { schedule: options.onDirty, flush: async () => true },
+    profiles: { enabled: true, ttlDays: 30 },
+    beforeEvent: options.beforeEvent,
+    diagnostics: options.diagnostics,
     tts: options.tts ?? {
       ready: true,
       voice: 'bench',
@@ -120,12 +125,9 @@ export async function setupTurn(
     observe: options.observe ?? (() => {}),
     auditDirectory: null,
   })
-  const window = new Window(metrics, coordinator.schedule, coordinator.canTriggerFiller, context.isEventRevoked)
-  t.after(() => {
-    window.close()
-    coordinator.close()
-  })
-  coordinator.attach({
+  t.after(() => coordinator.close())
+  const { context } = coordinator
+  const window = coordinator.attach({
     publish(event) {
       events.push(event)
       if (event.type === 'speak_done') deviceCalls.push('speak_done')
@@ -133,7 +135,7 @@ export async function setupTurn(
     },
     updateSettings() {},
     updateStageState() {},
-  }, window)
+  })
 
   function start(viewer = makeEvent(), timeoutMs = 3500) {
     const done = once(notices, 'speak_done', { signal: AbortSignal.timeout(timeoutMs) })

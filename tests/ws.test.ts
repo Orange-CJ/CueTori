@@ -12,8 +12,8 @@ import { generateToken, saveMemory, writeStageReady, writeTokenFile } from '../s
 import { ContextManager } from '../server/ContextManager'
 import { Metrics } from '../server/Metrics'
 import { decodeControl, StandaloneWSServer } from '../server/StandaloneWSServer'
-import { TurnCoordinator } from '../server/TurnCoordinator'
-import { Window } from '../server/Window'
+import { TurnRuntime } from '../server/TurnRuntime'
+import { MemoryWriter } from '../server/MemoryWriter'
 import { BypassClient } from '../web/src/BypassClient'
 import { Bus } from '../web/src/bus'
 import { defaultCalibration } from '../web/src/calibration'
@@ -401,13 +401,12 @@ test('StandaloneWSServer keeps memory commands and events operator-only', { time
   const commands: ClientFrame[] = []
   const context = new ContextManager(async () => '', undefined, undefined, undefined,
     dirty => server.publish({ type: 'memory_dirty', ...dirty }, 'operator'))
-  const coordinator = new TurnCoordinator({
+  const coordinator = new TurnRuntime({
     config: makeDummyConfig(), runtimeDirectory: '.', metrics, context,
     tts: { ready: false, voice: 'bench', productionRtf: 1, async *synthesize() { assert.fail('unexpected TTS') } },
     device: { ready: false, pid: 0, filler: () => false, submit: async () => {}, end: async () => {}, cutoff: async () => {} },
     voices: [], initialSettings: baseSettings, initialStageState: {},
     shutdownSignal: new AbortController().signal, observe() {}, auditDirectory: null,
-    flushMemory: async () => true,
   })
   const server = new StandaloneWSServer({
     settings: baseSettings, metrics, token: 'memory-bootstrap', voices: [], modelUrl: '',
@@ -417,12 +416,9 @@ test('StandaloneWSServer keeps memory commands and events operator-only', { time
       return coordinator.handleCommand(frame, admittedByHub)
     },
   })
-  const window = new Window(metrics, coordinator.schedule, coordinator.canTriggerFiller)
-  coordinator.attach(server, window)
+  coordinator.attach(server)
   t.after(async () => {
-    window.close()
-    coordinator.close()
-    await server.close()
+    try { coordinator.close() } finally { await server.close() }
   })
   await server.listen(0)
   const host = `127.0.0.1:${server.boundPort}`
@@ -1308,14 +1304,9 @@ test('control commands admitted before shutdown still persist through TurnCoordi
   const modelValidation = new EventEmitter()
   const validatingModel = once(modelValidation, 'started')
   const releaseValidation = once(modelValidation, 'release')
-  const context = new ContextManager(async () => '')
-  context.importState({ schemaVersion: 1, summary: '旧摘要' })
-  const coordinator = new TurnCoordinator({
-    config: makeDummyConfig(), runtimeDirectory: dir, metrics, context,
-    async flushMemory() {
-      await saveMemory(context.exportState(), dir)
-      return true
-    },
+  const coordinator = new TurnRuntime({
+    config: makeDummyConfig(), runtimeDirectory: dir, metrics, summarize: async () => '',
+    memory: new MemoryWriter(snapshot => saveMemory(snapshot, dir), metrics),
     tts: { ready: false, voice: 'bench', productionRtf: 1, async *synthesize() { assert.fail('unexpected TTS') } },
     device: { ready: false, pid: 0, filler: () => false, submit: async () => {}, end: async () => {}, cutoff: async () => {} },
     voices: ['bench'], initialSettings: baseSettings, initialStageState: {},
@@ -1330,8 +1321,8 @@ test('control commands admitted before shutdown still persist through TurnCoordi
     settings: baseSettings, metrics, token: 'shutdown-bootstrap', voices: ['bench'],
     modelUrl: '', onCommand: coordinator.handleCommand,
   })
-  const window = new Window(metrics, coordinator.schedule, coordinator.canTriggerFiller)
-  coordinator.attach(server, window)
+  coordinator.context.importState({ schemaVersion: 1, summary: '旧摘要' })
+  coordinator.attach(server)
   try {
     await server.listen(0)
     const origin = `http://127.0.0.1:${server.boundPort}`
@@ -1352,7 +1343,6 @@ test('control commands admitted before shutdown still persist through TurnCoordi
     }
     server.beginShutdown()
     shutdown.abort()
-    window.close()
     coordinator.close()
     const closed = server.close()
     modelValidation.emit('release')

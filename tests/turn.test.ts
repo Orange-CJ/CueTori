@@ -11,6 +11,34 @@ import { baseSettings, makeDummyConfig, makeEvent } from './fixtures'
 import { writeDelta, finishStream } from './fixtures/sse'
 import { firstSentence, secondSentence, longSentence, samples, deferred, setupTurn } from './fixtures/turn'
 
+for (const fault of ['disabled', 'throw', 'reject']) test('paid settlement survives diagnostics: ' + fault, async t => {
+  const logs = t.mock.method(console, 'error', () => {})
+  const { start, coordinator, metrics, context, events } = await setupTurn(t, (req, res) => {
+    req.resume()
+    writeDelta(res, firstSentence)
+    finishStream(res)
+  }, { diagnostics: fault !== 'disabled' })
+  const fail = () => {
+    if (fault === 'reject') return Promise.reject(Error('diagnostic'))
+    throw Error('diagnostic')
+  }
+  t.mock.method(metrics.traces, 'start', fail)
+  t.mock.method(metrics, 'recordTurn', fail)
+  t.mock.method(metrics.recap, 'turn', fail)
+  t.mock.method(metrics, 'p95', fail)
+  for (const id of ['A', 'B']) {
+    assert.ok((await start(makeEvent({ id, uid: id, tags: ['sc'] }))).ok)
+    await coordinator.waitForActiveTurn()
+  }
+  assert.deepEqual(coordinator.operatorStatus.recentPaid.map(row => row.outcome), ['replied', 'replied'])
+  assert.deepEqual(context.getMemorySnapshot().pairs.map(p => p.eventId), ['A', 'B'])
+  assert.equal(metrics.counters.get('turn.error') ?? 0, 0)
+  const frames = events.filter(e => e.type === 'metrics')
+  assert.equal(frames.length, 2)
+  for (const frame of frames) assert.ok(Object.values(frame.p95Ms).every(value => value === null))
+  assert.equal(logs.mock.callCount() > 0, fault !== 'disabled')
+})
+
 for (const preempt of [false, true]) test('failed initial control releases the paid turn, preempt=' + preempt, async t => {
   const ack = deferred()
   const faults: unknown[] = []

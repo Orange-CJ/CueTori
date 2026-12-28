@@ -9,7 +9,7 @@ import { Window } from '../server/Window'
 import { ContextManager } from '../server/ContextManager'
 import { Metrics } from '../server/Metrics'
 import { DeviceSink } from '../server/DeviceSink'
-import { TurnCoordinator } from '../server/TurnCoordinator'
+import { TurnRuntime } from '../server/TurnRuntime'
 import { baseSettings, makeDummyConfig, makeEvent } from './fixtures'
 import { writeDelta, finishStream, useTestKey } from './fixtures/sse'
 import { setupCoordinator } from './fixtures/coordinator'
@@ -523,7 +523,7 @@ for (const revoke of [false, true]) test(revoke
   const fillerIds: string[] = []
   const cutoffIds: string[] = []
   const metrics = new Metrics()
-  const coordinator = new TurnCoordinator({
+  const coordinator = new TurnRuntime({
     config: makeDummyConfig(),
     runtimeDirectory: dir,
     metrics,

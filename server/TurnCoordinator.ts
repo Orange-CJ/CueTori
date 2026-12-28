@@ -1,9 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { initial } from '../contracts/index'
 import type {
-  ClientFrame,
-  DemoReply,
-  DemoRequest,
+  MemoryOp,
   EmotionTag,
   Mood,
   OperatorDiagnostics,
@@ -13,30 +11,24 @@ import type {
   Payload,
   ServerPayloads,
   Settings,
-  StageSync,
 } from '../contracts/index'
-import { OperatorCommands } from './OperatorCommands'
-import { llmApiKey } from './LlmEndpoint'
 import { LiveReply } from './turn/LiveReply'
 import { LocalSpeech } from './turn/LocalSpeech'
-import type { ActiveTurn, CoordinatorDeps, PlaybackHost } from './turn/types'
+import type { ActiveTurn, TurnDeps, TurnSettings, PlaybackHost } from './turn/types'
 import { PlaybackSession, prepareDeviceStop } from './PlaybackSession'
-import type { PrepareWindow, Window, WindowBatch } from './Window'
+import { Window, type PrepareWindow, type WindowBatch } from './Window'
 import { priority, type Decision, type PendingReply, type Selection } from './ReplyCandidates'
 import { ReplyQueue, type QueueChange, type QueueHandoff } from './ReplyQueue'
-import type { StandaloneWSServer } from './StandaloneWSServer'
-import { normalizeEventId, notify, notifyTrace } from './types'
+import { normalizeEventId, notify, notifyTrace, type Submit } from './types'
 
 export { parseRetryAfterMs } from './retryAfter'
-export type { CoordinatorDeps } from './turn/types'
 
 const ROOM_PREEMPT_COOLDOWN_MS = 8_000
 const VIEWER_PREEMPT_COOLDOWN_MS = 30_000
 
 /** Owns admission, preemption and queue settlement across live replies, previews and demos. */
-export class TurnCoordinator {
-  private readonly commands: OperatorCommands
-  private hub!: Pick<StandaloneWSServer, 'publish' | 'updateSettings' | 'updateStageState'>
+export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit }> {
+  protected hub!: Hub
   private window!: Window
   private queue!: ReplyQueue
   private lastPriorityInterrupt = -Infinity
@@ -57,51 +49,21 @@ export class TurnCoordinator {
   private mood: Mood
   private moodAt = performance.now()
   private readonly live: LiveReply
-  private readonly getLlmKey: () => string | undefined
+  protected readonly deps: TurnDeps
 
-  private readonly deps: CoordinatorDeps
-
-  constructor(input: CoordinatorDeps) {
-    const deps: CoordinatorDeps = {
+  constructor(input: TurnDeps, private readonly state: TurnSettings) {
+    const deps: TurnDeps = {
       ...input,
       observe: (source, event) => notify('turn.observe.' + source, () => input.observe(source, event)),
     }
     this.deps = deps
-    this.mood = { ...deps.initialSettings.mood_baseline }
-    this.getLlmKey = deps.getLlmKey ?? (() => llmApiKey(deps.config))
-    this.commands = new OperatorCommands(deps, {
-      emit: (event, audience) => this.emit(event, audience),
-      updateSettings: settings => this.hub.updateSettings(settings),
-      updateStageState: (state, requestId) => this.hub.updateStageState(state, requestId),
-      shuttingDown: () => this.shuttingDown,
-      interrupt: clear => this.operatorInterrupt(clear),
-      controlQueue: action => {
-        const error = this.controlQueue(action)
-        if (error !== null) this.publishOperatorStatus()
-        return error
-      },
-      preview: voice => this.tryLocal(randomUUID(), '你好，这是当前音色的试听。', voice, 'neutral', false),
-      memoryChanged: op => {
-        this.live.invalidateProvider()
-        if (!this.active?.promptSealed && this.active?.promptSources?.invalidatedBy(op)) this.invalidatePrompt()
-      },
-      settingsChanged: frame => {
-        if (frame.type === 'SETTINGS_SET' && frame.patch.basicReplyFilter !== undefined) {
-          this.publishOperatorStatus()
-          // A local output filter changes neither the provider prompt nor the idle timer.
-          if (Object.keys(frame.patch).length === 1) return
-        }
-        this.live.invalidateProvider()
-        this.lastActivityAt = performance.now()
-        this.resetIdleTimer()
-      },
-    })
+    this.mood = { ...state.settings.mood_baseline }
     const playback: PlaybackHost = {
       emit: (event, audience) => this.emit(event, audience),
       emitSpeakDone: result => this.emitSpeakDone(result),
       getMood: priority => this.getMood(priority),
     }
-    this.local = new LocalSpeech(deps, this.commands, {
+    this.local = new LocalSpeech(deps, state, {
       ...playback,
       takeFiller: () => {
         const stop = this.prepareFillerStop(this.lastFillerId, 'operator')
@@ -114,11 +76,11 @@ export class TurnCoordinator {
         this.scheduleNextPending()
       },
     })
-    this.live = new LiveReply(deps, this.commands, {
+    this.live = new LiveReply(deps, state, {
       ...playback,
       requestKey: () => {
         if (this.httpAuthBlocked || performance.now() < this.mutedUntil) return
-        const key = this.getLlmKey()
+        const key = deps.getLlmKey()
         if (!key && !this.deps.replyProvider) this.deps.metrics.faults.add('llm_http')
         return key
       },
@@ -143,15 +105,20 @@ export class TurnCoordinator {
 
   private get pending(): PendingReply | null { return this.queue.head }
 
-  attach(hub: Pick<StandaloneWSServer, 'publish' | 'updateSettings' | 'updateStageState'>, window: Window): void {
+  attach(hub: Hub, window?: Window): Window {
+    if (this.window || this.closed) throw new Error('Turn coordinator already attached or closed')
+    const { metrics, context, device } = this.deps
+    window ??= new Window(metrics, this.schedule, this.canTriggerFiller, context.isEventRevoked, this.deps.beforeEvent)
     this.hub = hub
     this.window = window
-    this.queue = new ReplyQueue(this.deps.metrics, window.inputs, window.viewers, this.deps.context.isEventRevoked)
+    this.queue = new ReplyQueue(metrics, window.inputs, window.viewers, context.isEventRevoked)
+    device?.bindPlayback?.((id, ts, index) => this.notePlayback(id, ts, index))
     this.window.onActivity?.(this.noteViewerActivity, () => this.resetIdleTimer(), (event, reason, reports) => {
       if (priority(event) < 3) return
       this.queue.recordReceipt(event, reason, reports)
       if (reason === 'filtered' || reason === 'expired') return () => this.publishOperatorStatus()
     })
+    return window
   }
 
   // A viewer can stop idle talk at admission. Regular replies need a committed queue head.
@@ -166,7 +133,7 @@ export class TurnCoordinator {
     if (!head || head.priority <= turn.decision.priority || now - turn.started >= 4000 ||
         (turn.decision.priority >= 3 && turn.playback.firstAccepted !== null)) return
     if (!this.allowPriorityInterrupt(head.selected.uid, now)) {
-      this.deps.metrics.count('priority.interrupt_rate_limited')
+      notify('priority.rateLimited', () => this.deps.metrics.count('priority.interrupt_rate_limited'))
       return
     }
     this.interrupt('priority')
@@ -182,11 +149,21 @@ export class TurnCoordinator {
   }
 
   get currentSettings(): Settings {
-    return this.commands.settings
+    return this.state.settings
   }
 
-  get currentStageState(): StageSync {
-    return this.commands.stageState
+  protected memoryChanged(op: MemoryOp): void {
+    this.live.invalidateProvider()
+    if (!this.active?.promptSealed && this.active?.promptSources?.invalidatedBy(op)) this.invalidatePrompt()
+  }
+
+  protected settingsChanged(filterChanged: boolean, refreshPrompt: boolean): void {
+    if (refreshPrompt) {
+      this.live.invalidateProvider()
+      this.lastActivityAt = performance.now()
+      this.resetIdleTimer()
+    }
+    if (filterChanged) this.publishOperatorStatus()
   }
 
   get pendingCount(): number {
@@ -199,14 +176,14 @@ export class TurnCoordinator {
   }
 
   private get hasReplySource(): boolean {
-    return !!this.deps.replyProvider || !!this.getLlmKey()
+    return !!this.deps.replyProvider || !!this.deps.getLlmKey()
   }
 
   private get resumeAt(): number {
     const provider = this.deps.replyProvider
     if (provider?.ready) return 0
     // With no HTTP route, only provider recovery or the queue expiry can make progress.
-    if (this.httpAuthBlocked || (provider && !this.getLlmKey())) return Infinity
+    if (this.httpAuthBlocked || (provider && !this.deps.getLlmKey())) return Infinity
     return this.mutedUntil
   }
 
@@ -232,7 +209,6 @@ export class TurnCoordinator {
     return {
       llm: this.llmState,
       replyFilter: this.live.replyFilter,
-      ...(this.deps.getAstraStatus && { astra: this.deps.getAstraStatus() }),
       cooldownMs: Number.isFinite(resumeAt) ? Math.max(0, Math.ceil(resumeAt - performance.now())) : 0,
       lastReplyAt: this.live.lastReplyAt,
       failures: this.live.replyFailures,
@@ -338,7 +314,7 @@ export class TurnCoordinator {
     this.prepareFillerStop(id, reason)?.()
   }
 
-  private async operatorInterrupt(clear: boolean): Promise<void> {
+  protected async operatorInterrupt(clear: boolean): Promise<void> {
     if (clear) {
       this.queue.clear('operator')
       this.window?.discard?.()
@@ -400,7 +376,7 @@ export class TurnCoordinator {
     return trigger === 'pending' && this.active ? 'occupied' : 'start'
   }
 
-  private controlQueue(action: QueueAction): string | null {
+  protected controlQueue(action: QueueAction): string | null {
     if (this.pausedBeforeModelChange !== undefined && (action.op === 'reply' || !('id' in action)))
       return '换模期间已暂停播报，请先在 VTS 页恢复原档案或完成换模。'
     if (!('id' in action)) {
@@ -496,8 +472,7 @@ export class TurnCoordinator {
         text: topic,
       },
     }
-    this.deps.metrics.count('idle.triggered')
-    this.startRun(idleDecision)
+    this.startRun(idleDecision, () => notify('idle.triggered', () => this.deps.metrics.count('idle.triggered')))
     this.publishOperatorStatus()
   }
 
@@ -518,7 +493,7 @@ export class TurnCoordinator {
     const selection = this.window.viewers.at(now, activeUid)
     const gate = this.admission('pending', now)
     const mode = gate === 'start' || gate === 'llm_auth' || gate === 'shutdown' ? gate : 'wait'
-    const plan = this.queue.prepare(batch, mode, selection, revoked, this.commands.discussionStartedAt)
+    const plan = this.queue.prepare(batch, mode, selection, revoked, this.state.discussionStartedAt)
     const nextChange = Math.min(plan.nextChange, gate === 'backoff' ? this.resumeAt : Infinity)
     return { effective: plan.effective, nextChange, commit: () => {
       this.lastActivityAt = now
@@ -544,7 +519,7 @@ export class TurnCoordinator {
     this.activeRun = run
     void this.run(decision, onClaim).catch(error => {
       // The queue owns the terminal trace. A failed attempt may already be queued for retry.
-      this.deps.metrics.count('turn.error')
+      notify('turn.error', () => this.deps.metrics.count('turn.error'))
       console.error(JSON.stringify({ type: 'turn.error', id: decision.id, message: String(error) }))
       this.deps.observe('turn', { type: 'error', id: decision.id, message: String(error) })
     }).finally(() => {
@@ -644,7 +619,7 @@ export class TurnCoordinator {
       return { applied: false, removed: 0, changed: false }
     }
     const selection = this.window.viewers.at(now, this.active?.decision.selected.uid)
-    const result = this.queue.advance(selection, gate === 'start', change, this.commands.discussionStartedAt)
+    const result = this.queue.advance(selection, gate === 'start', change, this.state.discussionStartedAt)
     // Occupancy and gate changes notify at their source. An empty refresh
     // must not spend a mixed-window check on an unchanged queue.
     if (result.changed) this.window?.changed?.()
@@ -687,11 +662,11 @@ export class TurnCoordinator {
     this.publishOperatorStatus()
   }
 
-  private get shuttingDown(): boolean {
+  protected get shuttingDown(): boolean {
     return this.closed || this.deps.shutdownSignal.aborted
   }
 
-  private tryLocal(id: string, text: string, voice: string, emotion: EmotionTag, demo: boolean): Promise<boolean> | null {
+  protected tryLocal(id: string, text: string, voice: string, emotion: EmotionTag, demo: boolean): Promise<boolean> | null {
     if (this.shuttingDown || this.pausedBeforeModelChange !== undefined || this.active || this.local.busy ||
         id === this.lastFillerId || !this.deps.tts.ready || !this.deps.device.ready || !this.deps.voices.includes(voice)) return null
     return this.local.play(id, text, voice, emotion, demo)
@@ -732,66 +707,24 @@ export class TurnCoordinator {
     }
   }
 
-  handleCommand = async (frame: ClientFrame, admittedByHub = false) => {
-    const result = await this.commands.handle(frame, admittedByHub)
-    if (frame.type === 'ASTRA_SET' && frame.action !== 'reload') this.publishOperatorStatus()
-    return result
+  protected get localId() { return this.local.id }
+  protected get busy() { return this.local.busy || this.active !== null }
+  protected get changingModel() { return this.pausedBeforeModelChange !== undefined }
+
+  protected stopDemo(id: string): Promise<boolean> | null {
+    if (this.local.demoId !== id) return null
+    const target = this.local.activeRun
+    this.interrupt('operator')
+    return this.waitForStop(target)
   }
 
-  handleDemo = async (request: DemoRequest): Promise<DemoReply> => {
-    const reply = (
-      ok: boolean,
-      message: string,
-      id: string | null = this.local.id
-    ): DemoReply => ({
-      ok,
-      message,
-      id,
-      devicePid: this.deps.device.pid,
-      directory: this.deps.auditDirectory,
-    })
-
-    if (request.type === 'observe') {
-      this.deps.observe('renderer', {
-        type: 'samples',
-        connected: request.connected,
-        samples: request.samples,
-      })
-      return reply(true, 'observed')
-    }
-    if (request.type === 'stop_demo') {
-      if (this.local.demoId !== request.id)
-        return reply(false, '该演示已结束', null)
-      const target = this.local.activeRun
-      this.interrupt('operator')
-      const stopped = await this.waitForStop(target)
-      return reply(stopped, stopped ? '已打断演示' : '设备未确认停止', request.id)
-    }
-    if (request.type === 'interrupt') {
-      const target = this.local.activeRun ?? this.activeRun
-      const stopped = await this.waitForStop(target, this.operatorInterrupt(true))
-      return reply(stopped, stopped ? '已打断' : '设备未确认停止')
-    }
-    if (this.shuttingDown) return reply(false, '内核正在关闭')
-    if (this.pausedBeforeModelChange !== undefined) return reply(false, '换模期间已暂停播报')
-    if (request.type === 'status') {
-      return reply(
-        this.deps.tts.ready && this.deps.device.ready,
-        this.local.busy || this.active !== null ? '播放中' : '就绪'
-      )
-    }
-    const id = randomUUID()
-    const playback = this.tryLocal(id, request.text.normalize('NFKC').trim(), this.currentSettings.voice, request.emotion, true)
-    if (!playback) return reply(false, '设备或音色未就绪或正在播放')
-    this.deps.observe('demo', { type: 'submitted', id, text: request.text, emotion: request.emotion })
-    void playback.catch(error => {
-      this.deps.metrics.faults.add('tts_sentence')
-      this.deps.observe('demo', { type: 'error', id, message: String(error) })
-    })
-    return reply(true, '已提交', id)
+  protected interruptAll(): Promise<boolean> {
+    const target = this.local.activeRun ?? this.activeRun
+    return this.waitForStop(target, this.operatorInterrupt(true))
   }
 
   close(): void {
+    if (this.closed) return
     this.closed = true
     this.clearPendingTimer()
     this.clearIdleTimer()

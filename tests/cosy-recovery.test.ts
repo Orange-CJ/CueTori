@@ -14,7 +14,7 @@ import { CosyEngine } from '../server/CosyEngine'
 import { DeviceSink } from '../server/DeviceSink'
 import { Metrics } from '../server/Metrics'
 import { TTSPipeline } from '../server/TTSPipeline'
-import { TurnCoordinator } from '../server/TurnCoordinator'
+import { TurnRuntime } from '../server/TurnRuntime'
 import { Window } from '../server/Window'
 import { baseSettings, makeDummyConfig, waitForWorker } from './fixtures'
 import { fixtureDir } from './fixtures/workspace'
@@ -140,7 +140,7 @@ for await (const line of createInterface({input:process.stdin})) {
   const published: Payload<ServerPayloads>[] = []
   const cutoffIds: string[] = []
   let pcm = 0
-  const coordinator = new TurnCoordinator({
+  const coordinator = new TurnRuntime({
     config, metrics, tts: engine, runtimeDirectory: dir, context: new ContextManager(async () => ''),
     voices: ['bench'], initialSettings: baseSettings, initialStageState: {},
     device: { ready: true, pid: 0, filler: () => false, submit: async chunk => { pcm += chunk.samples.length }, end: async () => {}, cutoff: async id => { cutoffIds.push(id) } },
@@ -564,7 +564,7 @@ test('Cosy exit breaks a real DeviceSink credit wait and the same sink plays the
   device.start()
   await ready
   const devicePid = device.pid
-  const coordinator = new TurnCoordinator({
+  const coordinator = new TurnRuntime({
     config, metrics, tts: engine, device, runtimeDirectory: dir, context: new ContextManager(async () => ''),
     voices: ['bench'], initialSettings: baseSettings, initialStageState: {},
     shutdownSignal: new AbortController().signal, observe: () => {}, auditDirectory: null,

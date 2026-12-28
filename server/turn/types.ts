@@ -1,12 +1,11 @@
-import type { Mood, OperatorStatus, PaidOutcome, ServerPayloads, Settings, StreamEvent, WorldEvent } from '../../contracts/index'
-import type { Config } from '../config'
+import type { Mood, PaidOutcome, ServerPayloads, Settings, StreamEvent, WorldEvent } from '../../contracts/index'
+import type { PlaybackConfig } from '../TTSPipeline'
 import type { ContextManager, PromptSources } from '../ContextManager'
 import type { LlmEndpoint } from '../LlmEndpoint'
-import type { Metrics } from '../Metrics'
-import type { OperatorDeps } from '../OperatorCommands'
+import type { TurnDiagnostics } from './diagnostics'
 import type { PlaybackDevice, PlaybackSession } from '../PlaybackSession'
-import type { PluginHost } from '../PluginHost'
-import type { AttachProviderSession, Prompt, RequestProgress, SentenceEngine, StreamEngine, Submit } from '../types'
+import type { ModelTool } from '../PluginTools'
+import type { AttachProviderSession, BeforeEvent, Prompt, RequestProgress, SentenceEngine, StreamEngine, Submit } from '../types'
 import type { Decision } from '../ReplyCandidates'
 
 type TtsWorker = SentenceEngine & { ready: boolean; voice: string }
@@ -21,21 +20,28 @@ interface ReplyProvider {
     progress: (event: RequestProgress) => void, fallback: StreamEngine, tail: (reason: string) => void, attach: AttachProviderSession): AsyncIterable<StreamEvent>
 }
 
-export interface CoordinatorDeps extends OperatorDeps {
-  getAstraStatus?: () => OperatorStatus['astra']
-  replyProvider?: ReplyProvider
-  config: Config
-  metrics: Metrics
+export interface TurnSettings {
+  readonly settings: Settings
+  readonly discussionStartedAt: number
+}
+
+export interface TurnDeps {
+  config: PlaybackConfig & { cosyBufferSeconds: number; blockedWords: string[]; blockedReply: string; idleTopics: string[] }
+  metrics: TurnDiagnostics
   context: ContextManager
-  plugins?: Pick<PluginHost, 'references' | 'modelTools'> | null
+  plugins?: {
+    references(input: WorldEvent, signal: AbortSignal): Promise<string[] | undefined>
+    modelTools(): ModelTool[]
+  } | null
   tts: TtsWorker
   device: PlaybackDevice
+  voices: readonly string[]
+  beforeEvent?: BeforeEvent
   shutdownSignal: AbortSignal
   observe: (source: string, raw: Record<string, unknown>) => void
-  auditDirectory: string | null
-  getLlmKey?: () => string | undefined
-  onProviderUsage?: LlmEndpoint['onProviderUsage']
-  requestBudget?: LlmEndpoint['budget']
+  getLlmKey: () => string | undefined
+  endpoint: LlmEndpoint
+  replyProvider?: ReplyProvider
   idleIntervalOverrideMs?: number
 }
 
@@ -70,8 +76,8 @@ export interface ReplyHost extends PlaybackHost {
   settled(turn: ActiveTurn, outcome: PaidOutcome | 'retry'): void
 }
 
-export type ReplyDeps = Pick<CoordinatorDeps, 'config' | 'tts' | 'context' | 'plugins' | 'metrics' | 'observe'
-  | 'replyProvider' | 'onProviderUsage' | 'requestBudget'>
+export type ReplyDeps = Pick<TurnDeps, 'config' | 'tts' | 'context' | 'plugins' | 'metrics' | 'observe'
+  | 'replyProvider' | 'endpoint'>
 
 export interface ReplyContext {
   session: string | undefined

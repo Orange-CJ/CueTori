@@ -12,7 +12,7 @@ import { saveSettings, saveStageState, type Config } from './config'
 import type { ContextManager } from './ContextManager'
 import type { Metrics } from './Metrics'
 import { validateModelAssets, type ModelAssetValidation } from './modelAssets'
-import type { StandaloneWSServer } from './StandaloneWSServer'
+import type { Submit } from './types'
 
 export interface OperatorDeps {
   config: Pick<Config, 'modelUrl'>
@@ -29,14 +29,20 @@ export interface OperatorDeps {
   controlAstra?: (frame: ClientPayloads['ASTRA_SET']) => Promise<{ ok: boolean; message: string }>
 }
 
-interface OperatorActions extends Pick<StandaloneWSServer, 'updateSettings' | 'updateStageState'> {
-  emit: StandaloneWSServer['publish']
+export interface OperatorHub {
+  publish: Submit
+  updateSettings(settings: Settings): void
+  updateStageState(state: StageSync, requestId?: string): void
+}
+
+interface OperatorActions extends Omit<OperatorHub, 'publish'> {
+  emit: Submit
   shuttingDown(): boolean
   interrupt(clear: boolean): Promise<void>
   controlQueue(action: QueueAction): string | null
   preview(voice: string): Promise<boolean> | null
   memoryChanged(op: MemoryOp): void
-  settingsChanged(frame: SettingsWrite): void
+  settingsChanged(filterChanged: boolean, refreshPrompt: boolean): void
 }
 
 type Ack = (ok: boolean, message: string) => void
@@ -277,7 +283,9 @@ export class OperatorCommands {
       this.deps.context.setViewerProfilesEnabled(frame.patch.viewerProfilesEnabled)
     }
     this.actions.updateSettings(this.settings)
-    this.actions.settingsChanged(frame)
+    const filterChanged = frame.type === 'SETTINGS_SET' && frame.patch.basicReplyFilter !== undefined
+    // An output-only filter change leaves the provider cache and the idle timer intact.
+    this.actions.settingsChanged(filterChanged, !filterChanged || Object.keys(frame.patch).length > 1)
     ack(true, '下一轮起生效')
   }
 }

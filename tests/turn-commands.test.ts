@@ -7,16 +7,16 @@ import { type ClientFrame, type Payload, type ServerPayloads } from '../contract
 import { Window } from '../server/Window'
 import { ContextManager } from '../server/ContextManager'
 import { Metrics } from '../server/Metrics'
-import { TurnCoordinator } from '../server/TurnCoordinator'
+import { TurnRuntime } from '../server/TurnRuntime'
 import { baseSettings, makeDummyConfig } from './fixtures'
 
-test('B2 missing saved voice must not block mood or unrelated settings', async () => {
+test('B2 missing saved voice must not block mood or unrelated settings', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'vtuber-review-settings-'))
   try {
     for (const voices of [['bench'], []]) {
       const events: any[] = []
       let invalidations = 0
-      const c = new TurnCoordinator({
+      const c = new TurnRuntime({
         replyProvider: {
           firstClauseChars: 7, ready: true, recover: () => 0,
           invalidate() { invalidations++ },
@@ -35,15 +35,23 @@ test('B2 missing saved voice must not block mood or unrelated settings', async (
       await c.handleCommand({ type: 'SETTINGS_SET', requestId: 'v', revision: 2, patch: { voice: 'missing' } })
       assert.equal(events.at(-1).ok, false)
       const before = invalidations
+      const timer = t.mock.method(c, 'resetIdleTimer')
       await c.handleCommand({ type: 'SETTINGS_SET', requestId: 'filter', revision: 2, patch: { basicReplyFilter: true } })
       assert.equal(events.at(-1).ok, true)
       assert.equal(events.at(-2).replyFilter, 'basic')
       assert.equal(invalidations, before)
+      await c.handleCommand({ type: 'SETTINGS_SET', requestId: 'stale', revision: 2,
+        patch: { basicReplyFilter: false, persona: 'stale' } })
+      assert.equal(events.at(-1).ok, false)
+      assert.equal(c.currentSettings.revision, 3)
+      assert.equal(c.operatorStatus.replyFilter, 'basic')
+      assert.equal(timer.mock.callCount(), 0)
       await c.handleCommand({ type: 'SETTINGS_SET', requestId: 'both', revision: 3,
         patch: { basicReplyFilter: false, persona: '新主播' } })
       assert.equal(events.at(-1).ok, true)
       assert.equal(events.at(-2).replyFilter, 'off')
       assert.equal(invalidations, before + 1)
+      assert.equal(timer.mock.callCount(), 1)
     }
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
@@ -56,7 +64,7 @@ test('R3 TurnCoordinator reports config_io fault and preserves state on saveStag
 
   const metrics = new Metrics()
   const published: Payload<ServerPayloads>[] = []
-  const coordinator = new TurnCoordinator({
+  const coordinator = new TurnRuntime({
     config: makeDummyConfig(),
     runtimeDirectory: fileAsRuntime,
     metrics,
@@ -80,7 +88,13 @@ test('R3 TurnCoordinator reports config_io fault and preserves state on saveStag
   assert.deepEqual(coordinator.currentStageState.viewport, { panX: 0, panY: 0, zoom: 1 })
   assert.ok(published.some(e => e.type === 'ack' && e.requestId === 'stage-fail' && e.ok === false))
 
-  await coordinator.handleCommand({ type: 'SETTINGS_SET', requestId: 'set-fail', revision: 0, patch: { temperature: 1.5 } })
+  const timer = t.mock.method(coordinator, 'resetIdleTimer')
+  const previous = coordinator.operatorStatus.replyFilter
+  await coordinator.handleCommand({ type: 'SETTINGS_SET', requestId: 'set-fail', revision: 0,
+    patch: { temperature: 1.5, basicReplyFilter: true } })
+  assert.equal(coordinator.currentSettings.revision, 0)
+  assert.equal(coordinator.operatorStatus.replyFilter, previous)
+  assert.equal(timer.mock.callCount(), 0)
   assert.equal(metrics.faults.has('config_io'), true)
   assert.equal(coordinator.currentSettings.temperature, baseSettings.temperature)
   assert.ok(published.some(e => e.type === 'ack' && e.requestId === 'set-fail' && e.ok === false))
@@ -94,7 +108,7 @@ test('TurnCoordinator DANMAKU_SOURCE_SET switches source, persists settings, and
   const published: Payload<ServerPayloads>[] = []
   let updatedSettings: any = null
   let shouldFail = false
-  const coordinator = new TurnCoordinator({
+  const coordinator = new TurnRuntime({
     config: makeDummyConfig(),
     runtimeDirectory: dir,
     metrics,
@@ -147,7 +161,7 @@ test('TurnCoordinator BLIVECHAT_HOST_SET relays action results and handles error
   t.after(() => rm(dir, { recursive: true, force: true }))
   const makeCoordinator = (controlBlivechatHost?: (action: 'start' | 'stop') => Promise<string>) => {
     const published: Payload<ServerPayloads>[] = []
-    const coordinator = new TurnCoordinator({
+    const coordinator = new TurnRuntime({
       config: makeDummyConfig(),
       runtimeDirectory: dir,
       metrics: new Metrics(),
@@ -201,7 +215,7 @@ test('TurnCoordinator rejects mutating commands during shutdown and still serves
   for (const reason of ['close', 'abort']) {
     const shutdown = new AbortController()
     const published: Payload<ServerPayloads>[] = []
-    const coordinator = new TurnCoordinator({
+    const coordinator = new TurnRuntime({
       config: makeDummyConfig(), runtimeDirectory: dir, metrics: new Metrics(),
       context: new ContextManager(async () => ''),
       tts: { ready: true, voice: 'bench', productionRtf: 1, async *synthesize() { assert.fail('unexpected preview') } },

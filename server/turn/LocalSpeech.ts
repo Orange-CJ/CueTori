@@ -1,8 +1,7 @@
 import { initial, type EmotionTag } from '../../contracts/index'
-import type { OperatorCommands } from '../OperatorCommands'
 import { PlaybackSession } from '../PlaybackSession'
 import { TTSPipeline } from '../TTSPipeline'
-import type { CoordinatorDeps, PlaybackHost } from './types'
+import type { TurnDeps, TurnSettings, PlaybackHost } from './types'
 
 interface LocalPlayback {
   id: string
@@ -25,8 +24,8 @@ export class LocalSpeech {
   private current: LocalPlayback | null = null
 
   constructor(
-    private readonly deps: Pick<CoordinatorDeps, 'config' | 'device' | 'tts' | 'observe'>,
-    private readonly commands: Pick<OperatorCommands, 'settings'>,
+    private readonly deps: Pick<TurnDeps, 'config' | 'device' | 'tts' | 'observe'>,
+    private readonly preferences: TurnSettings,
     private readonly host: LocalHost,
   ) {}
 
@@ -52,7 +51,7 @@ export class LocalSpeech {
       type: 'control',
       id,
       ...this.host.getMood(),
-      mood_baseline: this.commands.settings.mood_baseline,
+      mood_baseline: this.preferences.settings.mood_baseline,
       emotion_tag: turn.emotion,
       gaze_target: 'camera',
       half_life_ms: initial.halfLifeMs,
@@ -70,7 +69,7 @@ export class LocalSpeech {
       type: 'control',
       id,
       ...this.host.getMood(),
-      mood_baseline: this.commands.settings.mood_baseline,
+      mood_baseline: this.preferences.settings.mood_baseline,
       emotion_tag: emotion,
       gaze_target: 'camera',
       half_life_ms: initial.halfLifeMs,

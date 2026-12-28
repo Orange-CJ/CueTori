@@ -1,14 +1,13 @@
 import { budgetMs, promptCacheRate } from '../../contracts/index'
 import type { MemoryChatPair, OperatorDiagnostics, TurnMetrics, TurnTiming } from '../../contracts/index'
 import { ContentSafetyFilter } from '../ContentSafety'
-import type { OperatorCommands } from '../OperatorCommands'
 import type { TTSPipeline } from '../TTSPipeline'
 import type { Window } from '../Window'
-import { notify, notifyTrace, viewerKind } from '../types'
+import { notify, notifyTrace, readDiagnostic, viewerKind } from '../types'
 import { ReplyModel, type ReplyRequest } from './ReplyModel'
 import { ReplyOutput } from './ReplyOutput'
 import { decideReply, shouldRetryPaid, type ReplySettlement } from './ReplySettlement'
-import type { ActiveTurn, ReplyContext, ReplyDeps, ReplyHost } from './types'
+import type { ActiveTurn, ReplyContext, ReplyDeps, ReplyHost, TurnSettings } from './types'
 
 function elapsed(start: number | null | undefined, end: number | null | undefined): number | null {
   return start != null && end != null && end >= start ? Math.round(end - start) : null
@@ -24,7 +23,7 @@ export class LiveReply {
 
   constructor(
     private readonly deps: ReplyDeps,
-    private readonly commands: Pick<OperatorCommands, 'settings' | 'discussionStartedAt'>,
+    private readonly preferences: TurnSettings,
     private readonly host: ReplyHost,
   ) {
     this.model = new ReplyModel(deps, host)
@@ -34,7 +33,7 @@ export class LiveReply {
   }
 
   get replyFilter() {
-    if (this.commands.settings.basicReplyFilter) return this.safety.active ? 'combined' : 'basic'
+    if (this.preferences.settings.basicReplyFilter) return this.safety.active ? 'combined' : 'basic'
     return this.safety.active ? 'custom' : 'off'
   }
 
@@ -51,10 +50,11 @@ export class LiveReply {
 
   private prepareContext({ decision }: ActiveTurn): ReplyContext {
     const { traces, recap } = this.deps.metrics
-    const session = decision.kind === 'idle' ? recap.idle() : traces.start(decision.selected, decision.id)
-    const settings = structuredClone(this.commands.settings)
+    const session = readDiagnostic('turn.start', () =>
+      decision.kind === 'idle' ? recap.idle() : traces.start(decision.selected, decision.id))
+    const settings = structuredClone(this.preferences.settings)
     // Answer the selected message even if the queue outlived its discussion.
-    const selectedInDiscussion = decision.arrived >= this.commands.discussionStartedAt
+    const selectedInDiscussion = decision.arrived >= this.preferences.discussionStartedAt
     if (settings.longQuestionLow && settings.thinking === 'disabled' &&
         Array.from(decision.selected.text).length >= 80 && /为什么|推导|算一下/u.test(decision.selected.text)) {
       settings.thinking = 'low'
@@ -123,8 +123,9 @@ export class LiveReply {
         total: elapsed(decision.arrived, playback.firstPlayout),
       },
     }
-    if (decision.kind !== 'idle') this.deps.metrics.recordTurn(timing)
-    this.deps.metrics.recap.turn(session, decision.kind === 'idle', timing, decision.arrived, delivery)
+    const diagnostics = this.deps.metrics
+    if (decision.kind !== 'idle') notify('turn.timing', () => diagnostics.recordTurn(timing))
+    notify('turn.recap', () => diagnostics.recap.turn(session, decision.kind === 'idle', timing, decision.arrived, delivery))
     const metrics: TurnMetrics = {
       id: decision.id,
       firstTokenMs: firstToken === null ? null : firstToken - turn.started,
@@ -132,7 +133,7 @@ export class LiveReply {
       usage,
       cacheHitRate: promptCacheRate(usage),
       p95Ms: Object.fromEntries(
-        Object.keys(budgetMs).map(key => [key, this.deps.metrics.p95(key)])
+        Object.keys(budgetMs).map(key => [key, readDiagnostic('turn.p95', () => diagnostics.p95(key)) ?? null])
       ) as TurnMetrics['p95Ms'],
     }
     notify('turn.metrics', () => this.host.emit({ type: 'metrics', ...metrics }, 'operator'))

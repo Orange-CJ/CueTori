@@ -17,15 +17,13 @@ import {
 } from '../contracts/index'
 import { DEFAULT_PERSONA, loadConfig, type Config } from './config'
 import { llmApiKey, llmKeyEnv } from './LlmEndpoint'
-import { ContextManager } from './ContextManager'
 import { CosyEngine } from './CosyEngine'
 import { DanmakuClient } from './DanmakuClient'
 import { DEFAULT_EMOTION_GAIN_DB, DEFAULT_TARGET_RMS_DBFS } from './LoudnessNormalizer'
 import { Metrics } from './Metrics'
 import { StandaloneWSServer } from './StandaloneWSServer'
 import { TTSPipeline } from './TTSPipeline'
-import { TurnCoordinator, type CoordinatorDeps } from './TurnCoordinator'
-import { Window } from './Window'
+import { TurnRuntime, type CoordinatorDeps } from './TurnRuntime'
 import type { HardwareOptions } from './acceptanceRuntime'
 
 export type AcceptanceStatus = 'PASS' | 'FAIL' | 'INCOMPLETE'
@@ -302,12 +300,11 @@ export async function runLatencyAcceptance(options: LatencyAcceptanceOptions = {
       const instanceDir = join(dir, subDir)
       await mkdir(instanceDir, { recursive: true })
       // This benchmark has no summarizer. Returning the empty initial summary triggers retries.
-      const context = new ContextManager(null)
       const notices = new EventEmitter()
       const traces = new Map<string, TurnTrace>()
       const targetOpenTurns = new Set<string>()
       const seenSubmit = new Set<string>()
-      let coordinator!: TurnCoordinator
+      let coordinator!: TurnRuntime
 
       const device: CoordinatorDeps['device'] = {
         ready: true,
@@ -341,12 +338,11 @@ export async function runLatencyAcceptance(options: LatencyAcceptanceOptions = {
         },
       }
 
-      coordinator = new TurnCoordinator({
+      coordinator = new TurnRuntime({
         config: baseConfig,
         getLlmKey: () => key,
         runtimeDirectory: instanceDir,
         metrics,
-        context,
         tts: {
           ready: true,
           voice: 'bench',
@@ -374,8 +370,7 @@ export async function runLatencyAcceptance(options: LatencyAcceptanceOptions = {
         auditDirectory: null,
       })
 
-      const window = new Window(metrics, coordinator.schedule, coordinator.canTriggerFiller)
-      coordinator.attach(
+      const window = coordinator.attach(
         {
           publish(event) {
             const now = performance.now()
@@ -398,8 +393,7 @@ export async function runLatencyAcceptance(options: LatencyAcceptanceOptions = {
           },
           updateSettings() {},
           updateStageState() {},
-        },
-        window
+        }
       )
 
       const recordTurn = async (idx: number, uid: string, thinking: 'disabled' | 'low', stratum: Stratum) => {
@@ -463,7 +457,6 @@ export async function runLatencyAcceptance(options: LatencyAcceptanceOptions = {
       try {
         await coldHarness.recordTurn(i, `cold-${i}`, 'disabled', coldStats)
       } finally {
-        coldHarness.window.close()
         await coldHarness.coordinator.close()
       }
     }
@@ -586,7 +579,6 @@ export async function runLatencyAcceptance(options: LatencyAcceptanceOptions = {
       }
       return await finishReport(report)
     } finally {
-      warmHarness.window.close()
       await warmHarness.coordinator.close()
     }
   } finally {

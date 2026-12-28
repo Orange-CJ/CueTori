@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { audioFormat, type AudioChunk, type Payload, type Sentence, type ServerPayloads } from '../contracts/index'
 import { ContextManager } from '../server/ContextManager'
-import { TurnCoordinator } from '../server/TurnCoordinator'
+import { TurnRuntime } from '../server/TurnRuntime'
 import { Window } from '../server/Window'
 import { Metrics } from '../server/Metrics'
 import { DeviceSink } from '../server/DeviceSink'
@@ -40,8 +40,9 @@ test('tracing includes same-emotion playout and only acknowledges a real cutoff 
   let transitions = 0
   const sink = new DeviceSink(makeDummyConfig(), metrics, frame => {
     if (frame.type === 'playback_start') transitions++
-  }, undefined, null, { onPlayed: (_id, ts, index) => playback.played(ts, index) })
+  })
   const playback = new PlaybackSession(id, sink, null, undefined, metrics.traces)
+  sink.bindPlayback((_id, ts, index) => playback.played(ts, index))
   const worker = Object.create(WorkerProcess.prototype)
   worker.send = async () => {}
   sink['worker'] = worker
@@ -60,6 +61,24 @@ test('tracing includes same-emotion playout and only acknowledges a real cutoff 
   await sink['receive'](worker, { type: 'cutoff_done', id })
   await done
   assert.equal(steps.at(-1)?.code, 'cutoff_done')
+})
+
+test('a played observer can cut the turn only after the segment was acknowledged', async () => {
+  const worker = Object.create(WorkerProcess.prototype)
+  worker.send = async () => {}
+  const order: string[] = []
+  const sink = new DeviceSink(makeDummyConfig(), new Metrics(), e => order.push(e.type), e => {
+    if (e.type === 'played') {
+      order.push('observe')
+      void sink.cutoff('turn')
+    }
+  })
+  sink['worker'] = worker
+  sink.bindPlayback((_id, _ts, index) => order.push('played ' + index))
+  await sink['receive'](worker, { type: 'ready' })
+  await sink['receive'](worker, { type: 'played', id: 'turn', index: 1, ts: Date.now(), latencyMs: 0 })
+  await sink['receive'](worker, { type: 'cutoff_done', id: 'turn' })
+  assert.deepEqual(order, ['played 1', 'observe'])
 })
 
 for (const reset of [false, true]) test('stop observers cannot change device acknowledgement, reset=' + reset, async t => {
@@ -225,7 +244,7 @@ test('S1 TurnCoordinator playLocal fails when device loses readiness mid-synthes
     end: async () => true,
     cutoff: async () => {},
   }
-  const coordinator = new TurnCoordinator({
+  const coordinator = new TurnRuntime({
     config: makeDummyConfig(),
     runtimeDirectory: dir,
     metrics: new Metrics(),

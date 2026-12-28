@@ -10,7 +10,7 @@ import { Window, priority } from '../server/Window'
 import { isChat, ViewerHistory } from '../server/ReplyCandidates'
 import { allocateChat } from '../server/ChatAllocation'
 import { observedWindow, waitingWindow } from './fixtures/turn'
-import { TurnCoordinator } from '../server/TurnCoordinator'
+import { TurnRuntime } from '../server/TurnRuntime'
 import { PlaybackSession } from '../server/PlaybackSession'
 import { Metrics } from '../server/Metrics'
 import { WorkerProcess } from '../server/WorkerProcess'
@@ -183,7 +183,7 @@ test('TurnCoordinator drops queued same-viewer turn after markReplied and protec
   const runs: string[] = []
   let releaseFirst!: () => void
   const firstDone = new Promise<void>(resolve => { releaseFirst = resolve })
-  const c = new TurnCoordinator({
+  const c = new TurnRuntime({
     initialSettings: baseSettings,
     initialStageState: {},
     config: makeDummyConfig(),
@@ -1699,7 +1699,7 @@ test('TurnCoordinator rate limits preemption without changing gift and guard rep
   t.mock.method(performance, 'now', () => now)
   const metrics = new Metrics()
   const cutoffs: string[] = []
-  const coordinator = new TurnCoordinator({
+  const coordinator = new TurnRuntime({
     initialSettings: baseSettings,
     initialStageState: {},
     config: makeDummyConfig(),
