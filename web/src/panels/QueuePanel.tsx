@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { ListOrdered, ReceiptText, ShieldCheck } from 'lucide-react'
-import { basicReplyWords } from '../../../contracts/wire'
+import { basicReplyWords } from '../../../contracts/replyWords'
 import { settingsWrite, type PanelContext } from './shared'
 import { replyLimits, type OperatorStatus, type PaidOutcome, type ReplyItem } from '../../../contracts/diagnostics'
 import type { TelemetryStore } from '../state/telemetryStore'

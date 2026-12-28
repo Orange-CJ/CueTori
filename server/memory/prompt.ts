@@ -1,5 +1,5 @@
 import type { MemoryOp, Settings, WorldEvent } from '../../contracts/index'
-import { DEFAULT_PERSONA } from '../config'
+import { DEFAULT_PERSONA } from '../defaultPersona'
 import { clip, normalizeEventId, viewerKind, type ChatPair, type Prompt } from '../types'
 import type { ViewerProfiles } from './ViewerProfiles'
 
