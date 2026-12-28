@@ -5,6 +5,7 @@ import { type ServerResponse } from 'node:http'
 import { audioFormat } from '../contracts/index'
 import { Metrics } from '../server/Metrics'
 import { DeviceSink } from '../server/DeviceSink'
+import { WorkerProcess } from '../server/WorkerProcess'
 import { TurnTextStream } from '../server/TurnTextStream'
 import { baseSettings, makeDummyConfig, makeEvent } from './fixtures'
 import { writeDelta, finishStream } from './fixtures/sse'
@@ -170,6 +171,50 @@ for (const fault of ['none', 'observe', 'publish', 'trace', 'reject', 'missing']
     assert.ok((await turn.start(makeEvent({ uid: '2002' }))).ok)
   })
 }
+
+for (const hook of ['ended', 'speech_end']) test('playback ends before priority re-entry from ' + hook, async t => {
+  const tail = deferred()
+  t.after(tail.resolve)
+  let cuts = 0
+  let requests = 0
+  const device = new DeviceSink(makeDummyConfig(), new Metrics(),
+    event => { turn.coordinator.emit(event) },
+    event => { if (event.type === 'ended') turn.notices.emit('ended') })
+  const worker = Object.create(WorkerProcess.prototype)
+  worker.send = async ({ type, id }: { type: string; id: string }) => {
+    if (type === 'end') await device['receive'](worker, { type: 'ended', id, ts: Date.now() })
+    if (type === 'cutoff') {
+      cuts++
+      await device['receive'](worker, { type: 'cutoff_done', id })
+    }
+  }
+  device['worker'] = worker
+  await device['receive'](worker, { type: 'ready' })
+  await device['receive'](worker, { type: 'capacity', samples: 960 })
+  const turn = await setupTurn(t, async (req, res) => {
+    req.resume()
+    if (++requests > 1) {
+      writeDelta(res, secondSentence)
+      return finishStream(res)
+    }
+    res.write('data: {"choices":[{"delta":{"content":"已播完。"},"finish_reason":"stop"}]}\n\n')
+    await tail.promise
+    res.end('data: [DONE]\n\n')
+  }, { device })
+  turn.notices.once(hook, () => {
+    turn.window.accept(makeEvent({ id: 'paid', uid: '2002', tags: ['sc'] }))
+    turn.window.flush()
+    tail.resolve()
+  })
+  const first = await turn.start()
+  assert.equal(cuts, 0)
+  assert.equal(first.ok, true)
+  await once(turn.notices, 'speak_done', { signal: AbortSignal.timeout(2000) })
+  await turn.coordinator.waitForActiveTurn()
+  assert.equal(requests, 2)
+  assert.deepEqual(turn.context.getMemorySnapshot().pairs.map(p => p.said), ['已播完。', secondSentence])
+  assert.deepEqual(turn.coordinator.operatorStatus.recentPaid.map(p => p.outcome), ['replied'])
+})
 
 test('an end reply after cutoff cannot confirm the tail sentence', async t => {
   const ending = deferred()

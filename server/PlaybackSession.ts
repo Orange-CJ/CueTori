@@ -7,7 +7,8 @@ import { notify, notifyTrace } from './types'
 export type PlaybackDevice = Pick<DeviceSink, 'ready' | 'pid' | 'filler'> & {
   cutoff(id: string): Promise<boolean | void>
   submit(chunk: AudioChunk, sentence: Sentence, signal: AbortSignal, onFirstWrite?: () => void): Promise<boolean | void>
-  end(id: string): Promise<boolean | void>
+  // A device that publishes end notifications must confirm the receipt first.
+  end(id: string, onEnded: () => void): Promise<boolean | void>
 }
 
 // Attach the failure handler at dispatch, even when a provider tail delays the waiter.
@@ -141,11 +142,14 @@ export class PlaybackSession {
 
   async finish(pipeline: TTSPipeline): Promise<boolean> {
     if (this.stopped || this.firstPcm === null || pipeline.playbackSignal.aborted) return false
-    const ended = await this.device.end(this.id)
-    // A cutoff can win while end() is waiting for the device.
-    if (this.stopped || pipeline.playbackSignal.aborted) return false
-    this.ended = ended !== false
-    notifyTrace(this.traces, this.id, this.ended ? 'ended' : 'end_failed')
+    const confirm = (ok: boolean) => {
+      if (!this.canCutoff || pipeline.playbackSignal.aborted) return
+      this.ended = ok
+      notifyTrace(this.traces, this.id, ok ? 'ended' : 'end_failed')
+    }
+    const ended = await this.device.end(this.id, () => confirm(true))
+    // Devices without notifications may only return the receipt.
+    confirm(ended !== false)
     // Callers must check for a cutoff again in the same tick that publishes the result.
     return this.ended && !this.stopped && !pipeline.playbackSignal.aborted && !pipeline.hasSentenceFailure && this.device.ready
   }

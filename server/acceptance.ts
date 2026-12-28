@@ -331,7 +331,8 @@ export async function runLatencyAcceptance(options: LatencyAcceptanceOptions = {
           }
           return true
         },
-        async end(id) {
+        async end(id, onEnded) {
+          onEnded()
           coordinator.emit({ type: 'speech_end', id, ts: Date.now() })
           return true
         },

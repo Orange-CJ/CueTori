@@ -16,7 +16,7 @@ export class DeviceSink {
   private capacity = 0
   private waiters: (() => void)[] = []
   private cutoffs = new Map<string, { promise: Promise<boolean>; resolve: (ok: boolean) => void }>()
-  private ends = new Map<string, { resolve: (ok: boolean) => void; progressAt: number }>()
+  private ends = new Map<string, { resolve: (ok: boolean) => void; onEnded?: () => void; progressAt: number }>()
   private turnWorkers = new Map<string, WorkerProcess>()
   private submitted = new Map<string, number>()
   private sentenceEmotions = new Map<string, EmotionTag>()
@@ -111,6 +111,24 @@ export class DeviceSink {
     if (e === null || typeof e !== 'object' || typeof e.type !== 'string')
       throw new Error('invalid device frame')
     if (e.type === 'tap_end') return
+    if (e.type === 'ended') {
+      if (typeof e.id !== 'string' || typeof e.ts !== 'number' || !Number.isFinite(e.ts))
+        throw new Error('invalid device end frame')
+      const { id, ts } = e
+      const end = this.ends.get(id)
+      if (!end) return this.observe(e) // Duplicate or late, diagnostics only.
+      this.submitted.delete(id)
+      this.clearTurnTracking(id)
+      this.ends.delete(id)
+      this.turnWorkers.delete(id)
+      // Either observer can synchronously admit another turn, before end() resumes.
+      const played = !this.revoked.has(id)
+      end.resolve(played)
+      if (played) end.onEnded?.()
+      this.observe(e)
+      if (played) this.emit({ type: 'speech_end', id, ts })
+      return
+    }
     this.observe(e.type === 'ready' ? { ...e, devicePid: this.pid, launchCount: this.launchCount } : e)
     if (e.type === 'ready') {
       clearTimeout(this.readyTimer)
@@ -210,18 +228,6 @@ export class DeviceSink {
         this.ends.delete(id)
         end.resolve(false)
       }
-    } else if (e.type === 'ended') {
-      if (typeof e.id !== 'string' || typeof e.ts !== 'number' || !Number.isFinite(e.ts))
-        throw new Error('invalid device end frame')
-      const { id, ts } = e
-      const end = this.ends.get(id)
-      if (!end) return // A duplicate or late receipt no longer owns a playback.
-      this.submitted.delete(id)
-      this.clearTurnTracking(id)
-      this.ends.delete(id)
-      this.turnWorkers.delete(id)
-      end.resolve(true)
-      if (!this.revoked.has(id)) this.emit({ type: 'speech_end', id, ts })
     } else if (e.type === 'underrun' && e.active === true) this.metrics.count('audio.underrun')
     else if (e.type === 'error') {
       console.error(JSON.stringify(e))
@@ -415,7 +421,7 @@ export class DeviceSink {
       clearTimeout(timer)
     }
   }
-  async end(id: string): Promise<boolean> {
+  async end(id: string, onEnded?: () => void): Promise<boolean> {
     const owner = this.turnWorkers.get(id)
     if (!this.ready || this.worker === null || this.revoked.has(id)) return false
     if (owner !== undefined && owner !== this.worker) return false
@@ -424,13 +430,12 @@ export class DeviceSink {
     if (previous !== undefined) previous.resolve(false)
     let resolve!: (ok: boolean) => void
     const done = new Promise<boolean>(r => { resolve = r })
-    const pending = { resolve, progressAt: performance.now() }
+    const pending = { resolve, onEnded, progressAt: performance.now() }
     this.ends.set(id, pending)
     const unwatch = this.watchProgress(worker, () => pending.progressAt, 'device end timeout')
     try {
       await worker.send({ type: 'end', id })
-      const ok = await done
-      return ok && !this.revoked.has(id)
+      return await done
     } catch (error) {
       this.stall(worker, String(error))
       return false
