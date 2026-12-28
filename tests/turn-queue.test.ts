@@ -26,6 +26,51 @@ test('a coordinator can report pending count and close before attachment', () =>
   c.close()
 })
 
+test('a model hold during manual reply wins even with a filler stop outstanding', async t => {
+  const stop = deferred()
+  const { coordinator: c, window, metrics, events } = await setupTurn(t, () => assert.fail('model entered hold'), {
+    device: { ready: true, pid: 1, filler: () => true, cutoff: () => stop.promise,
+      async submit() { assert.fail('audio entered hold') }, async end() {} },
+  })
+  window.accept(makeEvent({ tags: ['sc'] }))
+  await c.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  window.flush()
+  const id = c.operatorStatus.waiting[0].id
+  let hold: Promise<void> | undefined
+  const note = metrics.traces.note.bind(metrics.traces)
+  t.mock.method(metrics.traces, 'note', (...args: Parameters<typeof note>) => {
+    note(...args)
+    if (args[1] === 'reply') hold = c.holdForModelChange()
+  })
+  await c.handleCommand({ type: 'QUEUE_CONTROL', op: 'reply', id, requestId: 'r' })
+  stop.resolve()
+  assert.ok(hold)
+  await hold
+  assert.equal(c.operatorStatus.busy, false)
+  assert.equal(c.operatorStatus.waiting[0].id, id)
+  assert.equal(events.some(e => e.type === 'STATE_THINKING' || e.type === 'speak_done'), false)
+})
+
+test('cross-window gift aliases exist before the first merge can clear the queue', async t => {
+  const { coordinator: c, window, metrics } = await setupTurn(t, () => assert.fail())
+  await c.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  const gift = (id: string) => window.accept(makeEvent({ id, uid: 'giver', tags: ['gift'], text: '送出 鲜花 ×1' }))
+  gift('A')
+  window.flush()
+  const merge = metrics.traces.merge.bind(metrics.traces)
+  t.mock.method(metrics.traces, 'merge', (...args: Parameters<typeof merge>) => {
+    merge(...args)
+    c.close()
+  }, { times: 1 })
+  gift('B')
+  gift('C')
+  window.flush()
+  const [row] = c.operatorStatus.recentPaid
+  assert.equal(row.outcome, 'cancelled')
+  assert.equal(metrics.traces.read(row.id)?.outcome, row.outcome)
+  assert.equal(window.inputs['inFlight'].size, 0)
+})
+
 test('B3 cooldown preserves pending priority and delays run without empty UI events', async () => {
   const c = unattachedCoordinator()
   const internal = c as any
@@ -890,6 +935,33 @@ for (const source of ['queue', 'filter'] as const) {
     }
   })
 }
+
+for (const action of ['close', 'clear', 'revoke']) test('direct SC belongs to the run at first link: ' + action, async t => {
+  const { coordinator: c, window, metrics, events } = await setupTurn(t, () => assert.fail('stopped SC reached the model'))
+  const link = metrics.traces.link.bind(metrics.traces)
+  t.mock.method(metrics.traces, 'link', (...args: Parameters<typeof link>) => {
+    link(...args)
+    if (action === 'close') c.close()
+    else if (action === 'revoke') c.revokeEvents(['A'])
+    else void c.handleCommand({ type: 'BARGE_IN', scope: 'all', requestId: 'clear' })
+  }, { times: 1 })
+  window.accept(makeEvent({ id: 'A', tags: ['sc'] }))
+  window.flush()
+  await c.waitForActiveTurn()
+  assert.equal(events.filter(e => e.type === 'speak_done').length, 1)
+  assert.deepEqual(c.operatorStatus.recentPaid.map(row => row.outcome), [action === 'revoke' ? 'revoked' : 'interrupted'])
+  assert.equal(window.inputs['inFlight'].size, 0)
+})
+
+test('clearing a merged gift during its count cannot reinsert the last member', async t => {
+  const { coordinator, window, metrics } = await setupTurn(t, () => assert.fail('cancelled gift reached the model'))
+  t.mock.method(metrics, 'count', (name: string) => {
+    if (name === 'window.gift_merged') coordinator.close()
+  })
+  for (const id of ['G1', 'G2']) window.accept(makeEvent({ id, uid: 'B', text: '送出 鲜花 ×1', tags: ['gift'] }))
+  assert.equal(window.hasCandidates, false)
+  assert.deepEqual(coordinator.operatorStatus.recentPaid.map(row => row.outcome), ['cancelled'])
+})
 
 test('direct launch owns its SC before a merged gift notification clears the batch', async t => {
   const { coordinator, window, metrics, events } = await setupTurn(t, () => assert.fail('cleared SC reached the model'))

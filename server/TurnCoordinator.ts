@@ -147,10 +147,10 @@ export class TurnCoordinator {
     this.hub = hub
     this.window = window
     this.queue = new ReplyQueue(this.deps.metrics, window.inputs, window.viewers, this.deps.context.isEventRevoked)
-    this.window.onActivity?.(this.noteViewerActivity, () => this.resetIdleTimer(), (event, reason) => {
+    this.window.onActivity?.(this.noteViewerActivity, () => this.resetIdleTimer(), (event, reason, reports) => {
       if (priority(event) < 3) return
-      this.queue.recordReceipt(event, reason)
-      if (reason === 'filtered' || reason === 'expired') this.publishOperatorStatus()
+      this.queue.recordReceipt(event, reason, reports)
+      if (reason === 'filtered' || reason === 'expired') return () => this.publishOperatorStatus()
     })
   }
 
@@ -527,7 +527,8 @@ export class TurnCoordinator {
         mode === 'shutdown' || mode === 'llm_auth' ? 'operator' : 'priority')
       try {
         const result = plan.commit()
-        if (mode !== 'shutdown') this.finishScheduling(result, selection, gate, result.admitted ? this.pending : null)
+        if (mode !== 'shutdown') this.finishScheduling(result, selection, plan.direct ? 'direct' : 'pending',
+          result.admitted ? this.pending : null)
         if (plan.direct && !result.take) this.stopFiller(batch.id, 'priority')
         return result.removed
       } finally {
@@ -647,17 +648,21 @@ export class TurnCoordinator {
     // Occupancy and gate changes notify at their source. An empty refresh
     // must not spend a mixed-window check on an unchanged queue.
     if (result.changed) this.window?.changed?.()
-    if (result.applied) this.finishScheduling(result, selection, gate, wake === 'resume' ? this.pending : null)
+    if (result.applied) this.finishScheduling(result, selection, change?.op === 'reply' ? 'manual' : 'pending',
+      wake === 'resume' ? this.pending : null)
     return result
   }
 
   private finishScheduling(
     result: QueueHandoff,
-    selection: Selection, gate: ReturnType<TurnCoordinator['admission']>, challenger: PendingReply | null
+    selection: Selection, trigger: 'direct' | 'pending' | 'manual', challenger: PendingReply | null
   ) {
     if (!result.current) return
     if (this.shuttingDown) return this.queue.clear('operator')
-    if (!result.take || this.local.busy) {
+    // Reports may acquire a hold without replacing the queue. A direct launch
+    // has not published anything yet. Never run a second election here.
+    const gate = trigger === 'direct' ? 'start' : this.admission(trigger, selection.now)
+    if (!result.take || gate !== 'start') {
       if (gate === 'occupied' && challenger) this.considerPreemption(selection.now, challenger)
       return this.finishWaiting(gate === 'backoff')
     }
