@@ -54,6 +54,49 @@ test('basic reply filter is opt-in, switches between turns and preserves custom 
   assert.deepEqual(turn.spokenSentences.map(s => s.text), ['开盒他。', '换个话题吧。', '换个话题吧。', '开盒他。'])
 })
 
+for (const beforeRetry of [true, false]) {
+  test('gift retry uses the filter at launch, switch before retry=' + beforeRetry, { timeout: 5000 }, async t => {
+    const started = deferred(), sc = deferred(), retry = deferred()
+    let requests = 0
+    let response!: ServerResponse
+    const turn = await setupCoordinator(t, (req, res) => {
+      req.resume()
+      response = res
+      if (++requests === 1) started.resolve()
+      else if (requests === 2) sc.resolve()
+      else retry.resolve()
+    }, { configOverrides: { blockedWords: [], blockedReply: '' } })
+    const { coordinator, window } = turn
+    const enable = () => coordinator.handleCommand({ type: 'SETTINGS_SET', requestId: 'filter',
+      revision: coordinator.currentSettings.revision, patch: { basicReplyFilter: true } })
+    window.accept(makeEvent({ id: 'gift', uid: 'A', tags: ['gift'] }))
+    window.flush()
+    await started.promise
+    window.accept(makeEvent({ id: 'sc', uid: 'B', tags: ['sc'] }))
+    window.flush()
+    await sc.promise
+    assert.equal(coordinator.operatorStatus.recentPaid.length, 0)
+    if (beforeRetry) await enable()
+    writeDelta(response, secondSentence)
+    finishStream(response)
+    await retry.promise
+    if (!beforeRetry) await enable()
+    writeDelta(response, '开盒')
+    writeDelta(response, '他。')
+    finishStream(response)
+    await coordinator.waitForActiveTurn()
+    const done = turn.events.filter(e => e.type === 'speak_done')
+    assert.equal(done.length, 3)
+    assert.equal(new Set(done.map(e => e.id)).size, 3)
+    assert.equal(requests, 3)
+    assert.equal(coordinator.pendingCount, 0)
+    assert.deepEqual(coordinator.operatorStatus.recentPaid.map(row => [row.kind, row.outcome]),
+      [['gift', beforeRetry ? 'filtered' : 'replied'], ['sc', 'replied']])
+    assert.deepEqual(turn.spokenSentences.map(s => s.text), beforeRetry ? [secondSentence] : [secondSentence, '开盒他。'])
+    assert.deepEqual(turn.context.getMemorySnapshot().pairs.map(p => p.eventId), beforeRetry ? ['sc'] : ['sc', 'gift'])
+  })
+}
+
 test('TurnCoordinator safety gate deflects blocked start with pout fallback and cuts off mid-turn blocks', async t => {
   const startTurn = await setupCoordinator(
     t,
