@@ -1,8 +1,10 @@
-import { useEffect, useState, useSyncExternalStore } from 'react'
-import { ListOrdered, ReceiptText } from 'lucide-react'
-import { replyLimits, type PaidOutcome, type ReplyItem } from '../../../contracts/diagnostics'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { ListOrdered, ReceiptText, ShieldCheck } from 'lucide-react'
+import { basicReplyWords } from '../../../contracts/wire'
+import { settingsWrite, type PanelContext } from './shared'
+import { replyLimits, type OperatorStatus, type PaidOutcome, type ReplyItem } from '../../../contracts/diagnostics'
 import type { TelemetryStore } from '../state/telemetryStore'
-import { StatusPill, StudioButton, StudioCard } from '../ui/primitives'
+import { StatusPill, StudioButton, StudioCard, StudioSwitch } from '../ui/primitives'
 
 const kinds = { chat: '弹幕', gift: '礼物', guard: '上舰', sc: 'SC' }
 export const results: Record<PaidOutcome, string> = {
@@ -41,7 +43,44 @@ function ClearQueue({ store, paid, paidKey }: { store: TelemetryStore; paid: num
   </div>
 }
 
-export function QueuePanel({ store, openTrace }: { store: TelemetryStore; openTrace?: (id: string) => void }) {
+const filterLabels = {
+  off: '未启用', basic: '基础词表', custom: '自定义词表', combined: '基础 + 自定义',
+}
+
+function ReplyFilter({ ctx, mode }: { ctx: PanelContext; mode: OperatorStatus['replyFilter'] }) {
+  const request = useRef<string | null>(null)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  useEffect(() => ctx.bus.on('ack', ack => {
+    if (ack.requestId !== request.current) return
+    request.current = null
+    setSaving(false)
+    setError(ack.ok ? '' : ack.message)
+  }), [ctx.bus])
+
+  function toggle(enabled: boolean) {
+    if (request.current) return
+    request.current = settingsWrite(ctx, { basicReplyFilter: enabled })
+    setSaving(!!request.current)
+    setError(request.current ? '' : '等待内核同步设置后再试。')
+  }
+
+  return <StudioCard title="AI 回复关键词过滤" icon={<ShieldCheck size={16} />}
+    badge={<StatusPill label={mode ? filterLabels[mode] : '状态未知'} tone={!mode || mode === 'off' ? 'muted' : 'info'} />}
+    hint="只检查 AI 回复和口播文本。弹幕仍会发给模型，改写或谐音也可能漏过。">
+    <StudioSwitch label="启用基础词表" checked={mode === 'basic' || mode === 'combined'}
+      disabled={!mode || saving} onChange={toggle}
+      hint={saving ? '正在保存…' : '自动保存，下一轮生效。关闭后保留自定义词表。'} />
+    {error && <p role="alert" className="studio-error">{error}</p>}
+    <details>
+      <summary className="cursor-pointer">查看基础词表（{basicReplyWords.length} 条）</summary>
+      <p className="mt-2 leading-relaxed">{basicReplyWords.join('、')}</p>
+    </details>
+    <p>无人值守时可能误播。离开前请暂停接话，正在播报的内容需另点「打断」。</p>
+  </StudioCard>
+}
+
+export function QueuePanel({ store, ctx, openTrace }: { store: TelemetryStore; ctx: PanelContext; openTrace?: (id: string) => void }) {
   const getOperator = () => store.getSnapshot().operator
   const live = useSyncExternalStore(store.subscribe, getOperator, getOperator)
   if (!live) return <StudioCard title="待回复"><p>等待内核同步队列…</p></StudioCard>
@@ -80,6 +119,7 @@ export function QueuePanel({ store, openTrace }: { store: TelemetryStore; openTr
         {!live.waiting.length && <p>暂无待回复消息</p>}
       </div>
     </StudioCard>
+    <ReplyFilter ctx={ctx} mode={live.replyFilter} />
     <StudioCard title="付费互动记录" icon={<ReceiptText size={16} />}
       hint={`本次运行最近 ${replyLimits.history} 条已处理记录，合并礼物按一条计算。撤回后隐藏观众和内容。`}>
       <div className="queue-list">

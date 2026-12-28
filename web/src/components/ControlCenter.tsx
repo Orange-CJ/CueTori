@@ -178,7 +178,7 @@ export function ControlCenter({
             <VtsPanel status={vts} desktop={desktopControl} overview={active === 'viewport'} />
           </div>
         ) : active === 'viewport' && <ViewportPanel store={stores.viewport} ctx={ctx} visible={!collapsed} />}
-        {active === 'queue' && operatorTools && <QueuePanel store={stores.telemetry}
+        {active === 'queue' && operatorTools && <QueuePanel ctx={ctx} store={stores.telemetry}
           openTrace={id => { setTrace(id); setActive('diagnostics') }} />}
         {modelVisited && (
           <div style={{ display: active === 'model' ? 'contents' : 'none' }}>

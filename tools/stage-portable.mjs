@@ -83,6 +83,7 @@ async function desktop() {
   check(guide)
   const instructions = (await readFile(await checkedFile(root, guide), 'utf8'))
     .replaceAll('../tools/vts-bridge/README.md', 'VTS.zh-CN.md')
+    .replaceAll('](USAGE.zh-CN.md', '](https://github.com/Orange-CJ/CueTori/blob/' + revision + '/docs/USAGE.zh-CN.md')
   const vtsGuide = 'tools/vts-bridge/README.md'
   check(vtsGuide)
   const vtsText = (await readFile(await checkedFile(root, vtsGuide), 'utf8'))

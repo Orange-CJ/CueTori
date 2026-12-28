@@ -1,4 +1,4 @@
-import { astraLoginStates, astraStates, llmStates, paidOutcomes, replyLimits, timingStages, type OperatorDiagnostics, type OperatorStatus } from '../../../contracts/diagnostics'
+import { astraLoginStates, astraStates, llmStates, paidOutcomes, replyFilterModes, replyLimits, timingStages, type OperatorDiagnostics, type OperatorStatus } from '../../../contracts/diagnostics'
 import { astraModelPattern } from '../../../contracts/wire'
 import { decodeStageModelPath } from '../../../contracts/modelAssets.mjs'
 import { watchOperatorResource, type OperatorContext, type ReadStatus } from './operatorPolling'
@@ -38,6 +38,7 @@ export function isOperatorStatus(v: unknown): v is OperatorStatus {
     typeof x.kind === 'string' && ['chat', 'sc', 'gift', 'guard'].includes(x.kind) &&
     typeof x.nickname === 'string' && typeof x.text === 'string'
   return record(v) && validLlm(v.llm) && count(v.cooldownMs) && count(v.failures) &&
+    (v.replyFilter === undefined || replyFilterModes.some(mode => v.replyFilter === mode)) &&
     (v.astra === undefined || isAstraStatus(v.astra)) &&
     typeof v.paused === 'boolean' && typeof v.busy === 'boolean' && (v.current === null || item(v.current)) &&
     Array.isArray(v.waiting) && v.waiting.length <= replyLimits.pending &&

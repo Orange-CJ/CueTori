@@ -201,6 +201,23 @@ TTS worker 按 `LIVE2D_CUDA_BIN` 环境变量、`cudaBin` 配置项、项目内 
 
 `config.example.json` 用 `danmakuSource: "web"` 启动 Web 弹幕输入，使用身份码时改为 `"blivechat"` 并设置 `blivechatConfig`。`ttsEmotionGainDb` 按情绪覆盖默认增益，允许 −12 到 +12 dB。`cosyVoices` 默认留空，添加音色时可填写 `{"id":"custom","prompt":"assets/voices/custom/prompt.gguf","instruction":"请用自然口语说话。"}`。每个 ID 须唯一且与 `voiceId` 不同，`prompt` 指向本地参考文件。
 
+### 回复词表
+
+在控制台「队列 → AI 回复关键词过滤」选择是否启用基础词表。开关默认关闭，保存在当前运行目录的 `settings.json`（`basicReplyFilter`），从下一轮生效。词表状态以当前连接的内核为准。新版默认人设会提示模型避免恶意复读、现实攻击和立场动员。升级只替换旧版原样默认人设，已自定义的人设请自行检查。
+
+要增加自己的短语，退出程序后在所用配置文件顶层填写以下字段，保存并重启。示例只演示匹配，换成适合直播间的具体短语。
+
+```json
+{
+  "blockedWords": ["一起去刷屏", "去围攻他"],
+  "blockedWordsFile": ""
+}
+```
+
+也可将 `blockedWordsFile` 设为 UTF-8 文本文件的绝对路径，每行一条，空行和以 `#` 开头的行会被忽略。两处词表在启动时合并去重。文件路径非空却无法读取时，启动会报错。关闭基础词表不影响这两项。要完全停用，关闭开关并清空这两项后重启。
+
+过滤复用本地流式检查，无额外模型请求。命中时如果还未输出字幕，会尝试用 `blockedReply` 转场。已有输出时会打断，播出的内容无法收回。词表无法判断语义，长词可能使流式输出等待更多字符。建议先试短语，并按[开播前的注意事项](PORTABLE.zh-CN.md#ai-回复关键词过滤)安排值守。
+
 ### 运行数据与回放
 
 内核与桌面入口启动时统一到仓库根目录；相对配置、输入、录制和 `--runtime-dir` 路径均相对仓库根解释。

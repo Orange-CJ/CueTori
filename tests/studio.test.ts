@@ -113,8 +113,21 @@ test('operator renders ten panels and isolates operator tools from viewers and s
     waiting: [{ kind: 'sc', id: 'turn', text: '<SC>', nickname: '观众', remainingMs: 1900, pinned: true }],
     recentPaid: [{ kind: 'gift', id: 'row', text: '不可显示', nickname: '已删除', outcome: 'revoked', at: 1 }],
   })
-  const panel = renderToStaticMarkup(createElement(QueuePanel, { store: stores.telemetry }))
+  const panel = renderToStaticMarkup(createElement(QueuePanel, { store: stores.telemetry, ctx }))
   assert.match(panel, /恢复接话/)
+  assert.match(panel, /状态未知/)
+  assert.equal(isOperatorStatus({ ...status, replyFilter: 'unknown' }), false)
+  for (const [replyFilter, label, checked] of [
+    ['off', '未启用', false], ['custom', '自定义词表', false],
+    ['basic', '基础词表', true], ['combined', '基础 + 自定义', true],
+  ] as const) {
+    assert.ok(isOperatorStatus({ ...status, replyFilter }))
+    bus.emit('operator_status', { ...status, replyFilter })
+    const html = renderToStaticMarkup(createElement(QueuePanel, { store: stores.telemetry, ctx }))
+    assert.ok(html.includes('>' + label + '<'))
+    assert.ok(html.includes('aria-checked="' + checked + '"'))
+    assert.match(html, /无人值守/)
+  }
   assert.match(panel, /&lt;SC&gt;/)
   const astra = { state: 'off', runningModel: '', login: 'stored', enabled: false, model: '', revision: 0, issue: '' } as const
   const renderRouting = () => renderToStaticMarkup(createElement(RoutingPanel, { store: stores.routing }))
