@@ -131,7 +131,7 @@ test('loadConfig defaults to cosy, rejects vox/DSP, and tolerates legacy fields'
   const defaults = await loadConfig(path)
   assert.equal(defaults.ttsEngine, 'cosy')
   const example = JSON.parse(await readFile('config.example.json', 'utf8'))
-  for (const key of ['ttsModel', 'ttsSha256', 'cosyPrompt'] as const)
+  for (const key of ['ttsModel', 'ttsSha256', 'cosyPrompt', 'cosyPromptMode'] as const)
     assert.equal(defaults[key], example[key], key)
   assert.equal(defaults.python, process.platform === 'win32' ? example.python : 'python')
 
@@ -229,6 +229,11 @@ test('loadConfig validates loudness normalization settings and cosyVoices gainDb
 
   await writeFile(path, '{}')
   const defaults = await loadConfig(path)
+  assert.equal(defaults.cosyPromptMode, 'original')
+  for (const cosyPromptMode of [null, 'custom', true]) {
+    await writeFile(path, JSON.stringify({ cosyPromptMode }))
+    await assert.rejects(loadConfig(path), /cosyPromptMode/u)
+  }
   assert.equal(defaults.ttsLoudnessNormalize, true)
   assert.equal(defaults.ttsTargetRmsDbfs, -28.5)
   assert.equal(defaults.ttsEmotionGainDb.neutral, 0)
@@ -239,6 +244,7 @@ test('loadConfig validates loudness normalization settings and cosyVoices gainDb
     path,
     JSON.stringify({
       ttsLoudnessNormalize: false,
+      cosyPromptMode: 'mandarin',
       ttsTargetRmsDbfs: -26,
       ttsEmotionGainDb: { neutral: 1.5 },
       cosyVoices: [
@@ -260,6 +266,7 @@ test('loadConfig validates loudness normalization settings and cosyVoices gainDb
   )
   const custom = await loadConfig(path)
   assert.equal(custom.ttsLoudnessNormalize, false)
+  assert.equal(custom.cosyPromptMode, 'mandarin')
   assert.equal(custom.ttsTargetRmsDbfs, -26)
   assert.equal(custom.ttsEmotionGainDb.neutral, 1.5)
   assert.equal(custom.ttsEmotionGainDb.happy, 1)

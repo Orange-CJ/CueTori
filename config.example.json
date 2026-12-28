@@ -16,6 +16,7 @@
   "ttsModel": "assets/tts/cosy/CosyVoice3-2512_F16.gguf",
   "ttsSha256": "66f77746c066c6144ad48deae30c06b38a98bec2835aeb5bfe827b70c9254c24",
   "cosyPrompt": "assets/tts/cosy/reference.gguf",
+  "cosyPromptMode": "original",
   "cosyVoices": [],
   "cosyBufferSeconds": 3,
   "cosyFirstBufferSeconds": 0.5,

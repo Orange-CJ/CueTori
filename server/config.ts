@@ -46,6 +46,7 @@ function isCosyReference(value: unknown): value is CosyReference {
 export interface Config {
   ttsEngine: 'cosy'
   cosyPrompt: string
+  cosyPromptMode?: 'original' | 'mandarin'
   cosyVoices?: CosyVoiceProfile[]
   cosyBufferSeconds: number
   cosyFirstBufferSeconds: number
@@ -108,6 +109,7 @@ const voiceDir = portableDataDir ? '../../data/assets/tts/cosy/' : 'assets/tts/c
 const configDefaults: Omit<Config, 'port' | 'blivechatPort'> = {
   ttsEngine: 'cosy',
   cosyPrompt: voiceDir + 'reference.gguf',
+  cosyPromptMode: 'original',
   cosyBufferSeconds: 3,
   cosyFirstBufferSeconds: 0.5,
   cosyBackend: 'CUDA0',
@@ -244,6 +246,8 @@ export async function loadConfig(localPath?: string, portOverride?: number): Pro
     throw new Error('config.cosyChunkTokens invalid')
   if (typeof c.cosyPrompt !== 'string' || !c.cosyPrompt.trim())
     throw new Error('config.cosyPrompt invalid')
+  if (c.cosyPromptMode !== 'original' && c.cosyPromptMode !== 'mandarin')
+    throw new Error('config.cosyPromptMode invalid')
   for (const key of [
     'ttsExecutable',
     'ttsModel',
