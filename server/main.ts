@@ -200,7 +200,7 @@ const inputManager = new DanmakuInputManager({
     if (needsSave) void memory.force()
   },
   blivechatConfigPath,
-  replay,
+  replay: replay && { ...replay, signal: shutdown.signal },
 })
 metrics.readDanmakuState = () => inputManager.state
 

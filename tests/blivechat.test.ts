@@ -571,11 +571,32 @@ test('DanmakuInputManager supports hot-switching round-trip, preserves active so
     recorder: null,
     onEvent: () => {},
     blivechatConfigPath: bridgePath,
-    replay: { path: replayPath, speed: 10 },
+    replay: { path: replayPath, speed: 10, signal: new AbortController().signal },
   })
   t.after(() => replayManager.close())
   assert.equal(await replayManager.start('web', false), 'replay')
   await assert.rejects(() => replayManager.switchTo('blivechat'), /回放模式/)
+})
+
+test('replay shutdown stops the clock before the control plane drains', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'vtuber-replay-stop-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const path = join(dir, 'replay.jsonl')
+  const raw = { cmd: 'SUPER_CHAT_MESSAGE', data: { id: '42', uid: 7, uname: 'n', message: 'hello' } }
+  await writeFile(path, [raw, { cmd: 'SUPER_CHAT_MESSAGE_DELETE', data: { ids: ['42'] } }, raw]
+    .map((raw, offsetMs) => JSON.stringify({ schemaVersion: 1, source: 'bilibili', room: '123', ts: 1, offsetMs, raw }))
+    .join('\n'))
+  const stop = new AbortController(), seen: string[] = []
+  const manager = new DanmakuInputManager({
+    config: makeDummyConfig(), metrics: new Metrics(), observe() {}, recorder: null, blivechatConfigPath: null,
+    replay: { path, speed: 1, signal: stop.signal },
+    onEvent(event) { seen.push(event.id); stop.abort() },
+    onRevoke(ids) { seen.push(...ids) },
+  })
+  t.after(() => manager.close())
+  await manager.start('web', false)
+  await manager['activeLoop']
+  assert.deepEqual(seen, ['bilibili:123:sc:42'])
 })
 
 test('diagnostics distinguish replay EOF from an unreadable recording', async t => {
@@ -587,7 +608,7 @@ test('diagnostics distinguish replay EOF from an unreadable recording', async t 
     const metrics = new Metrics()
     const manager = new DanmakuInputManager({
       config: makeDummyConfig(), metrics, observe() {}, recorder: null, onEvent() {},
-      blivechatConfigPath: null, replay: { path, speed: 1 },
+      blivechatConfigPath: null, replay: { path, speed: 1, signal: new AbortController().signal },
     })
     metrics.readDanmakuState = () => manager.state
     try {

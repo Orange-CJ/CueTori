@@ -21,7 +21,7 @@ export interface DanmakuInputManagerDeps {
   onEvent: (event: WorldEvent) => void
   onRevoke?: (ids: readonly string[]) => void
   blivechatConfigPath: string | null
-  replay?: { path: string; speed: number } | null
+  replay?: { path: string; speed: number; signal: AbortSignal } | null
   createWeb?: () => DanmakuStream
   createBliveChat?: (bridge: BliveChatBridgeConfig) => BliveChatStream
 }
@@ -72,12 +72,14 @@ export class DanmakuInputManager {
 
   private launch(stream: DanmakuStream): void {
     const abort = new AbortController()
+    // Stop the replay clock immediately. Live inputs still drain accepted deletes on shutdown.
+    const signal = this.deps.replay ? AbortSignal.any([abort.signal, this.deps.replay.signal]) : abort.signal
     this.replayEnded = false
     this.activeAbort = abort
     this.activeLoop = (async () => {
       try {
-        for await (const event of stream.events(abort.signal)) {
-          if (abort.signal.aborted) break
+        for await (const event of stream.events(signal)) {
+          if (signal.aborted) break
           try {
             this.deps.onEvent(event)
           } catch (error) {
@@ -85,9 +87,9 @@ export class DanmakuInputManager {
             console.error('input.delivery_failed', event.id, error)
           }
         }
-        if (this.current === 'replay' && !abort.signal.aborted) this.replayEnded = true
+        if (this.current === 'replay' && !signal.aborted) this.replayEnded = true
       } catch (error) {
-        if (!abort.signal.aborted) {
+        if (!signal.aborted) {
           this.deps.metrics.faults.add('bili_down')
           console.error('input.io', String(error))
         }
