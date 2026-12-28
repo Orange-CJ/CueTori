@@ -8,6 +8,7 @@ import { audioFormat, type Sentence } from '../contracts/index'
 import { makeDummyConfig } from './fixtures'
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { PlaybackSession } from '../server/PlaybackSession'
 import { TTSPipeline } from '../server/TTSPipeline'
 import {
   runFaultsAcceptance,
@@ -581,7 +582,7 @@ test('P3-4: accept.mjs inspects honestly as INCOMPLETE, covers open(target), rou
         }, 400)
         req.on('close', () => clearTimeout(timer))
       } else {
-        res.write('data: {"choices":[{"delta":{"content":"链路正常！"},"finish_reason":null}]}\n\n')
+        res.write('data: {"choices":[{"delta":{"content":"[emotion:sad]现在播报第二段内容。"},"finish_reason":null}]}\n\n')
         res.end('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
       }
     })
@@ -600,7 +601,11 @@ test('P3-4: accept.mjs inspects honestly as INCOMPLETE, covers open(target), rou
   const prevKey = process.env.DEEPSEEK_API_KEY
   process.env.DEEPSEEK_API_KEY = 'test-live-routing'
   try {
+    const played = t.mock.method(PlaybackSession.prototype, 'played')
     const liveLatency = await runLatencyAcceptance({ eligible: 2, cold: 1, live: true, configPath: liveCfgPath })
+    // One cold and two warm replies precede the separate preemption slice.
+    const starts = played.mock.calls.slice(0, 6).map(call => call.arguments[1])
+    assert.deepEqual(starts, [0, 1, 0, 1, 0, 1])
     assert.equal(liveLatency.status, 'INCOMPLETE')
     assert.equal((liveLatency.observed as any).mode, 'live-llm-replay-audio')
     assert.equal((liveLatency.observed as any).orchestrationOk, true)

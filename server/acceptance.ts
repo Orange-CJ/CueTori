@@ -303,24 +303,35 @@ export async function runLatencyAcceptance(options: LatencyAcceptanceOptions = {
       const notices = new EventEmitter()
       const traces = new Map<string, TurnTrace>()
       const targetOpenTurns = new Set<string>()
-      const seenSubmit = new Set<string>()
+      let onPlayed!: (id: string, ts: number, index: number) => void
+      let lastPlayed: Sentence | undefined
       let coordinator!: TurnRuntime
 
       const device: CoordinatorDeps['device'] = {
         ready: true,
         pid: process.pid,
         filler: () => false,
-        async submit(_chunk, sentence) {
-          const now = performance.now()
-          if (!seenSubmit.has(sentence.id)) {
-            seenSubmit.add(sentence.id)
+        bindPlayback(played) { onPlayed = played },
+        async submit(_chunk, sentence, signal, onFirstWrite) {
+          if (signal.aborted) return false
+          // PCM arrives in segment order. Confirm each start once, even when the stage stays unchanged.
+          if (lastPlayed?.id === sentence.id && lastPlayed.index === sentence.index) return true
+          const first = lastPlayed?.id !== sentence.id
+          lastPlayed = sentence
+          if (first) {
             const trace = traces.get(sentence.id)
-            if (trace && trace.firstPcmAt === null) trace.firstPcmAt = now
-            if (trace && trace.audibleAt === null) trace.audibleAt = performance.now()
+            if (trace) trace.firstPcmAt = performance.now()
+            onFirstWrite?.()
+            if (signal.aborted) return false
+            if (trace) trace.audibleAt = performance.now()
+          }
+          const ts = Date.now()
+          onPlayed(sentence.id, ts, sentence.index)
+          if (first && !signal.aborted) {
             coordinator.emit({
               type: 'playback_start',
               id: sentence.id,
-              ts: Date.now(),
+              ts,
               latencyMs: 0,
               index: sentence.index,
               emotion: sentence.emotion,
@@ -333,9 +344,7 @@ export async function runLatencyAcceptance(options: LatencyAcceptanceOptions = {
           coordinator.emit({ type: 'speech_end', id, ts: Date.now() })
           return true
         },
-        async cutoff(id) {
-          seenSubmit.add(id)
-        },
+        async cutoff() {}, // Replay consumes PCM immediately and has no device buffer to drain.
       }
 
       coordinator = new TurnRuntime({
@@ -427,7 +436,6 @@ export async function runLatencyAcceptance(options: LatencyAcceptanceOptions = {
           throw new Error(`turn ${idx} missing timing markers`)
         }
         traces.delete(thinkingEvt.id)
-        seenSubmit.delete(thinkingEvt.id)
         stratum.arrivalToDecisionMs.push(Math.max(0, trace.decisionAt - acceptAt))
         stratum.decisionToFirstTokenMs.push(Math.max(0, trace.firstTokenAt - trace.decisionAt))
         stratum.firstTokenToPcmMs.push(Math.max(0, trace.firstPcmAt - trace.firstTokenAt))
