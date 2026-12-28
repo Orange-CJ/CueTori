@@ -301,7 +301,7 @@ function failure(event: Extract<StreamEvent, { type: 'error' }>): Extract<Stream
 export class LLMStreamWorker implements StreamEngine {
   readonly trace = 'http'
   get selectTools() {
-    return llmToolsEnabled(this.endpoint, this.settings.thinking) ? this.select.bind(this) : undefined
+    return llmToolsEnabled(this.endpoint, this.settings.thinking) ? this.select : undefined
   }
 
   constructor(

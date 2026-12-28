@@ -108,6 +108,29 @@ test('fragmented tool calls reach the real wiki, only the continuation ends TTS,
   assert.equal(await old.invoke({ query: '行波管' }, new AbortController().signal), null)
 })
 
+test('tool selection preserves the model instance', async t => {
+  const turn = await setupTurn(t, () => assert.fail('unexpected HTTP'), {
+    plugins: {
+      async references() { return [] },
+      modelTools: () => [{ name: 'test__find', description: 'find', parameters: {}, async invoke() { assert.fail() } }],
+    },
+  })
+  let reads = 0
+  const engine = {
+    answer: firstSentence,
+    stream() { assert.fail('expected tool selection') },
+    get selectTools() { reads++; return this.select },
+    async *select() {
+      yield { type: 'text', delta: this.answer } as const
+      yield { type: 'done', finishReason: 'stop' } as const
+    },
+  }
+  t.mock.method(turn.coordinator['deps'].completion, 'open', () => engine)
+  assert.equal((await turn.start()).ok, true)
+  assert.deepEqual(turn.sentences.map(s => s.text), [firstSentence])
+  assert.equal(reads, 1)
+})
+
 for (const enabled of [false, true]) test('Chat rejects ambiguous tool frames before delivery, tools=' + enabled, async t => {
   const tool_calls = [{ id: 'a', type: 'function', function: { name: 'test__find', arguments: '{}' } }]
   const draft = { content: '未确认草稿。', tool_calls }

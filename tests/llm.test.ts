@@ -5,7 +5,7 @@ import { createServer, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { setTimeout as delay } from 'node:timers/promises'
 import { normalizeChunk, promptCacheRate } from '../contracts/wire'
-import { sumUsage, withTools } from '../server/turn/ModelCompletion'
+import { sumUsage, toolSelector, withTools } from '../server/turn/ModelCompletion'
 import { summaryUpdate, SummaryFormatError } from '../server/Summary'
 import { summaryText, supportsPlan } from '../server/SummaryFilter'
 import { formatSummary, parseSummary } from '../contracts/summary'
@@ -505,7 +505,7 @@ test('tool selection releases a direct answer once at stop before waiting for us
   const worker = new LLMStreamWorker('test', { ...baseSettings, thinking: 'disabled' }, AbortSignal.timeout(3000), {
     url: 'http://127.0.0.1:' + address.port, model: 'fixture',
   })
-  const stream = withTools(worker.selectTools!, [], () => {
+  const stream = withTools(toolSelector(worker)!, [], () => {
     waiting = true
     tail.end('data: {"choices":[],"usage":{"completion_tokens":5}}\n\ndata: [DONE]\n\n')
   }, [{ name: 'test__find', description: 'find', parameters: {}, async invoke() { assert.fail() } }], AbortSignal.timeout(3000), () => {})
@@ -544,7 +544,7 @@ test('invalid tool selection never executes a call or leaks unfinished text on E
   const tools = [{ name: 'test__find', description: 'find', parameters: {}, async invoke() { invocations++; return 'ok' } }]
   while (cases.length) {
     const events = []
-    for await (const event of withTools(worker.selectTools!, [], () => {}, tools, AbortSignal.timeout(3000), () => {})) events.push(event.type)
+    for await (const event of withTools(toolSelector(worker)!, [], () => {}, tools, AbortSignal.timeout(3000), () => {})) events.push(event.type)
     assert.deepEqual(events, ['error'])
     assert.equal(invocations, 0)
   }
@@ -591,7 +591,7 @@ test('native tools reject a truncated terminal, replaced final arguments and uns
       { url: 'http://127.0.0.1:' + port, model: 'fixture', dialect })
     const tools = [{ name: 'lookup', description: 'lookup', parameters: {}, async invoke() { calls++; return 'ok' } }]
     const events = []
-    for await (const e of withTools(worker.selectTools!, prompt, () => {}, tools, AbortSignal.timeout(3000), () => {})) events.push(e.type)
+    for await (const e of withTools(toolSelector(worker)!, prompt, () => {}, tools, AbortSignal.timeout(3000), () => {})) events.push(e.type)
     assert.deepEqual(events, ['error'])
     assert.equal(calls, 0)
   }

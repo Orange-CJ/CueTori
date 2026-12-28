@@ -33,6 +33,11 @@ export interface StreamEngine {
     definitions: readonly ToolDefinition[]) => AsyncIterable<ModelEvent | ToolRequest>
 }
 
+// Snapshot the capability once, with its receiver, before advertising tools in the prompt.
+export function toolSelector(engine?: StreamEngine) {
+  return engine?.selectTools?.bind(engine)
+}
+
 export interface CompletionSource {
   readonly ready: boolean
   open(settings: Settings, signal: AbortSignal, progress: (event: RequestProgress) => void,

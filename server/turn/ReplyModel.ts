@@ -1,5 +1,5 @@
 import type { OperatorDiagnostics, TurnMetrics } from '../../contracts/index'
-import { withTools, type ModelEvent, type ModelFailure, type StreamEngine } from './ModelCompletion'
+import { toolSelector, withTools, type ModelEvent, type ModelFailure, type StreamEngine } from './ModelCompletion'
 import { TurnWatchdog } from '../TurnWatchdog'
 import type { Window } from '../Window'
 import { notify, notifyTrace, readDiagnostic, viewerKind, viewerText, type Prompt, type RequestProgress } from '../types'
@@ -117,7 +117,7 @@ export class ReplyModel {
       const references = lookup ? await lookup(decision.selected, modelAbort.signal) : undefined
       if (modelAbort.signal.aborted) return
       if (lookup) notifyTrace(traces, decision.id, 'references_done')
-      const select = decision.kind !== 'idle' && !replyProvider ? engine?.selectTools : undefined
+      const select = decision.kind !== 'idle' && !replyProvider ? toolSelector(engine) : undefined
       const tools = select ? this.deps.modelTools?.() ?? [] : []
       const peers = this.host.refreshInputs(turn)
       if (modelAbort.signal.aborted) return
