@@ -108,7 +108,7 @@ test('fragmented tool calls reach the real wiki, only the continuation ends TTS,
   assert.equal(await old.invoke({ query: '行波管' }, new AbortController().signal), null)
 })
 
-for (const mode of ['interrupt', 'revoke history', 'delete pair']) test(mode + ' during a tool round cancels continuation and leaves no text or memory', async t => {
+for (const mode of ['interrupt', 'revoke history', 'delete pair', 'delete pair with failed trace']) test(mode + ' during a tool round cancels continuation and leaves no text or memory', async t => {
   const invoked = deferred()
   let requests = 0
   const turn = await setupTurn(t, (req, res) => {
@@ -133,8 +133,16 @@ for (const mode of ['interrupt', 'revoke history', 'delete pair']) test(mode + '
   if (mode !== 'interrupt') turn.context.commit({ id: 'old', eventId: 'old-sc', ask: 'old', said: 'reply', ending: 'done' })
   const result = turn.start()
   await Promise.race([invoked.promise, result.then(() => assert.fail('tool was not invoked'))])
+  if (mode === 'delete pair with failed trace') {
+    const { traces } = turn.metrics
+    const note = traces.note.bind(traces)
+    traces.note = (event, code, fields) => {
+      if (code === 'invalidated') throw new Error('trace unavailable')
+      note(event, code, fields)
+    }
+  }
   if (mode === 'revoke history') turn.coordinator.revokeEvents(['old-sc'])
-  else if (mode === 'delete pair') await turn.coordinator.handleCommand({ type: 'MEMORY_OP', requestId: 'forget', op: 'delete_pair', id: 'old' })
+  else if (mode.startsWith('delete pair')) await turn.coordinator.handleCommand({ type: 'MEMORY_OP', requestId: 'forget', op: 'delete_pair', id: 'old' })
   else await turn.coordinator.handleCommand({ type: 'BARGE_IN', requestId: 'cancel-plugin' })
   assert.equal((await result).cancelled, true)
   assert.equal(requests, 1)

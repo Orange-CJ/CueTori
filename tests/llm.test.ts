@@ -437,6 +437,13 @@ test('an explicit attempt budget is shared across turns and caps the requested c
     for await (const event of worker.stream([{ role: 'user', content: 'hi' }])) last = event.type
     return last
   }
+  // Invalidation during request dispatch must leave the single attempt available.
+  const abort = new AbortController()
+  const cancelled = new LLMStreamWorker('test', baseSettings, abort.signal, endpoint, event => {
+    if (event.type === 'request') abort.abort()
+  })
+  assert.equal((await cancelled.stream([]).next()).done, true)
+  assert.equal(endpoint.budget.remaining, 1)
   assert.equal(await run(), 'done')
   assert.equal(await run(), 'error')
   assert.deepEqual(limits, [384])

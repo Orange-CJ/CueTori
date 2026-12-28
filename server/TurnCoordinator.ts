@@ -541,9 +541,10 @@ export class TurnCoordinator {
   private invalidatePrompt(): void {
     if (!this.active || this.active.abort.signal.aborted) return
     // The selected event is still eligible for a fresh prompt under the paid queue guards.
-    this.deps.metrics.traces.note(this.active.decision.selected, 'invalidated')
+    const { selected } = this.active.decision
     this.active.retryUnplayedPaid = true
     this.interrupt('priority')
+    notifyTrace(this.deps.metrics.traces, selected, 'invalidated')
   }
 
   revokeEvents = (ids: readonly string[]): void => {

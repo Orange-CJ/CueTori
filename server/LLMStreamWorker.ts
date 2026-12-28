@@ -193,12 +193,11 @@ function requestCompletion(
     }
     signal.addEventListener('abort', abort, { once: true })
     const send = (): void => {
-      // Count attempts at the transport boundary so a retry consumes the same allowance.
-      if (budget) {
-        if (budget.remaining <= 0) return finish(() => reject(new Error('模型请求额度已用完')))
-        budget.remaining--
-      }
+      if (budget && budget.remaining <= 0) return finish(() => reject(new Error('模型请求额度已用完')))
       trace({ type: 'request', attempt: attempt + 1 })
+      // A synchronous callback can revoke the prompt before a socket or retry exists.
+      if (settled) return
+      if (budget) budget.remaining--
       let socketAssigned = false
       let responseReceived = false
       const req = sendRequest(
@@ -230,6 +229,7 @@ function requestCompletion(
       req.on('error', (error: NodeJS.ErrnoException) => {
         if (settled) return
         trace({ type: 'transport_error', code: error.code ?? error.name })
+        if (settled) return
         // Retry only when the request failed before socket assignment OR on a stale reused keep-alive socket before any response.
         if (
           error.code === 'ECONNRESET' &&
