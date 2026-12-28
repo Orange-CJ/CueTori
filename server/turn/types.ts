@@ -1,12 +1,12 @@
 import type { Mood, OperatorStatus, PaidOutcome, ServerPayloads, Settings, StreamEvent, WorldEvent } from '../../contracts/index'
 import type { Config } from '../config'
 import type { ContextManager, PromptSources } from '../ContextManager'
-import type { LlmEndpoint, RequestTrace } from '../LLMStreamWorker'
+import type { LlmEndpoint } from '../LlmEndpoint'
 import type { Metrics } from '../Metrics'
 import type { OperatorDeps } from '../OperatorCommands'
 import type { PlaybackDevice, PlaybackSession } from '../PlaybackSession'
 import type { PluginHost } from '../PluginHost'
-import type { Prompt, SentenceEngine, StreamEngine, Submit } from '../types'
+import type { Prompt, RequestProgress, SentenceEngine, StreamEngine, Submit } from '../types'
 import type { Decision } from '../ReplyCandidates'
 
 type TtsWorker = SentenceEngine & { ready: boolean; voice: string }
@@ -18,7 +18,7 @@ interface ReplyProvider {
   recover(persona: string): number
   invalidate(): void
   stream(prompt: Prompt, selectedText: string | undefined, signal: AbortSignal,
-    trace: (event: RequestTrace) => void, fallback: StreamEngine, tail: (reason: string) => void): AsyncIterable<StreamEvent>
+    progress: (event: RequestProgress) => void, fallback: StreamEngine, tail: (reason: string) => void): AsyncIterable<StreamEvent>
 }
 
 export interface CoordinatorDeps extends OperatorDeps {
@@ -48,7 +48,7 @@ export interface PlaybackHost {
 export interface ActiveTurn {
   decision: Decision
   abort: AbortController
-  tailAbort?: AbortController
+  modelAbort: AbortController
   started: number
   playback: PlaybackSession
   filteredWithoutReply?: boolean

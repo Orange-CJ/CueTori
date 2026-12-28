@@ -402,6 +402,23 @@ for (const [name, mode, chunks, word, blockedReply, expected, allowed = false] o
   })
 }
 
+for (const status of [401, 429]) test('safety keeps the next SSE finish and error frames: ' + status, async t => {
+  const turn = await setupTurn(t, (req, res) => {
+    req.resume()
+    writeDelta(res, '违禁词')
+    writeDelta(res, '后续文字不能再输出。')
+    res.end('data: {"choices":[{"finish_reason":"stop"}]}\n\ndata: ' +
+      JSON.stringify({ error: { code: status } }) + '\n\ndata: [DONE]\n\n')
+  }, { blockedWords: ['违禁词'], blockedReply: '' })
+  await turn.start(makeEvent({ tags: ['sc'] }))
+  assert.equal(turn.coordinator.llmState, status === 401 ? 'auth_failed' : 'cooldown')
+  assert.deepEqual(turn.deviceCalls, ['speak_done'])
+  assert.deepEqual(turn.coordinator.operatorStatus.recentPaid.map(p => p.outcome), ['filtered'])
+  assert.equal(turn.coordinator.pendingCount, 0)
+  assert.equal(turn.context.getMemorySnapshot().pairs.length, 0)
+  assert.ok(!turn.events.some(e => e.type === 'control' && e.text_chunk))
+})
+
 for (const tail of [401, 429, 'usage', 'interrupt', 'shutdown'] as const) {
   test('speech safety cuts audio but keeps the bounded SSE tail for ' + tail, async t => {
     let response!: ServerResponse
@@ -524,6 +541,21 @@ test('M25 safety tail clamped after stop remains truncated in memory', async t =
   assert.equal(turn.events.flatMap(e => e.type === 'control' ? e.text_chunk ?? '' : []).join('').length, initial.maxReplyChars)
   assert.equal(turn.context.getMemorySnapshot().pairs[0].ending, 'truncated')
   assert.deepEqual(turn.context.exportState().profiles, {})
+})
+
+test('a successful local cap clears the previous model error without claiming a provider stop', async t => {
+  let requests = 0
+  const turn = await setupTurn(t, (req, res) => {
+    req.resume()
+    if (++requests === 1) res.writeHead(500).end()
+    else writeDelta(res, '甲'.repeat(initial.maxReplyChars + 1))
+  })
+  assert.equal((await turn.start()).ok, false)
+  assert.equal(turn.coordinator.llmState, 'error')
+  assert.equal((await turn.start(makeEvent({ uid: 'cap' }))).ok, true)
+  assert.equal(turn.coordinator.llmState, 'idle')
+  assert.equal(turn.metrics.faults.has('llm_http'), false)
+  assert.equal(turn.context.getMemorySnapshot().pairs[0].ending, 'truncated')
 })
 
 test('TurnCoordinator maxReplyChars clamp finishes with ok=true and marks viewer replied', async t => {

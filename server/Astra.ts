@@ -3,9 +3,8 @@ import { homedir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { Writable } from 'node:stream'
 import { astraModelPattern, promptCacheCounts, type AstraStatus, type StreamEvent, type Usage } from '../contracts/index'
-import type { RequestTrace } from './LLMStreamWorker'
 import { record } from './NativeStream'
-import { Channel, type Prompt, type StreamEngine } from './types'
+import { Channel, type Prompt, type RequestProgress, type StreamEngine } from './types'
 import { WorkerProcess } from './WorkerProcess'
 
 type AstraOptions = { home: string; model: string; keywords: string[] }
@@ -98,7 +97,6 @@ const object = (value: unknown) => record(value) ? value : {}
 const count = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : undefined
 type Frame = Record<string, unknown>
 type Lane = { id: string; uses: number; revision?: number; persona?: string; scene?: string }
-type Trace = (e: RequestTrace) => void
 export type GameFrames = { scene: string; images: string[]; valid: () => boolean }
 
 export function gameRoute(text: string, keywords: readonly string[] = []): 0 | 1 | 2 {
@@ -441,7 +439,7 @@ export class Astra {
     return next
   }
 
-  async *stream(prompt: Prompt, selectedText: string | undefined, signal: AbortSignal, trace: Trace,
+  async *stream(prompt: Prompt, selectedText: string | undefined, signal: AbortSignal, progress: (event: RequestProgress) => void,
     fallback: StreamEngine, tail: (reason: string) => void): AsyncGenerator<StreamEvent> {
     const persona = prompt[0].content
     const c = this.connection
@@ -457,8 +455,8 @@ export class Astra {
     signal.addEventListener('abort', abort, { once: true })
     const deadline = setTimeout(() => { timedOut = true; abort() }, 6500)
     try {
-      trace({ type: 'request', attempt: 1 })
-      trace({ type: 'request_flushed' })
+      progress({ type: 'request', attempt: 1 })
+      progress({ type: 'request_flushed' })
       if (c.exhaustedUntil > Date.now()) throw new Limit()
       const route = selectedText ? gameRoute(selectedText, this.options.keywords) : 0
       let view = route ? await this.frames(route === 2, signal) : null
@@ -488,7 +486,6 @@ export class Astra {
         if (event.type === 'text') sent = true
         if (event.type === 'done') {
           done = true
-          trace({ type: 'content_finished' })
           tail('stop')
           if (view) void c.refill(persona, this.countMetric)
         }

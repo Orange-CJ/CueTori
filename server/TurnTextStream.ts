@@ -13,7 +13,7 @@ interface TextOutput {
   sentences: Pick<SentenceStream, 'setEmotion' | 'switchEmotion' | 'append'>
   signal: AbortSignal
   modelSignal: AbortSignal
-  stopContent: () => void
+  onBufferOverflow: () => void
   safety: ContentSafetyFilter
   blockedReply: string
   emitText: (text: string) => void
@@ -54,7 +54,6 @@ export class TurnTextStream {
     if (!this.blocked) {
       this.blocked = true
       this.output.onBlocked()
-      this.output.stopContent()
     }
     if (this.captionChars > 0 && !this.output.signal.aborted) {
       this.midTurnBlocked = true
@@ -131,7 +130,7 @@ export class TurnTextStream {
     if (checked.matched !== null) return null
     this.safetyBuffer = checked.hold
     if (Array.from(this.safetyBuffer).length + this.captionChars > initial.maxReplyChars + 512) {
-      this.output.stopContent()
+      this.output.onBufferOverflow()
     }
     return checked.safe
   }

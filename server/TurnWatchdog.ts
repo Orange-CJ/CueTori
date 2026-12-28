@@ -1,5 +1,5 @@
 import { timing } from '../contracts/index'
-import type { RequestTrace } from './LLMStreamWorker'
+import { notify, type RequestProgress } from './types'
 import type { Metrics } from './Metrics'
 
 type TimeoutReason = 'turn_deadline' | 'request_not_sent' | 'first_token' | 'first_text' | 'stream_idle'
@@ -36,7 +36,7 @@ export class TurnWatchdog {
     clearInterval(this.timer)
   }
 
-  trace(event: RequestTrace, now: number): void {
+  progress(event: RequestProgress, now: number): void {
     if (event.type === 'request' || event.type === 'transport_error') {
       // ECONNRESET retries share the send budget of the current completion.
       if (event.type === 'request' && event.attempt === 1) this.requestStartedAt = now
@@ -58,7 +58,8 @@ export class TurnWatchdog {
     if (this.firstToken === null) {
       this.firstToken = performance.now()
       this.options.metrics.faults.delete('llm_slow')
-      this.options.metrics.sample('decisionToFirstToken', this.firstToken - this.options.started)
+      const latency = this.firstToken - this.options.started
+      notify('llm.firstToken', () => this.options.metrics.sample('decisionToFirstToken', latency))
     }
     this.lastContent = performance.now()
     if (type === 'text') {

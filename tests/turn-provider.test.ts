@@ -541,6 +541,26 @@ for (const status of [401, 403, 429, '401', '429']) {
   })
 }
 
+for (const content of ['', firstSentence]) test('final content survives a failed request observer: ' + content.length, async t => {
+  const turn = await setupTurn(t, (req, res) => {
+    req.resume()
+    res.end('data: ' + JSON.stringify({ choices: [{ delta: { content }, finish_reason: 'stop' }] }) +
+      '\n\ndata: {"error":{"code":429}}\n\ndata: [DONE]\n\n')
+  })
+  const errors = t.mock.method(console, 'error', () => {})
+  turn.metrics.traces.requestObserver = () => event => {
+    if (event.type === 'content_finished') throw new Error('observer failed')
+  }
+  const result = await turn.start(makeEvent({ tags: ['sc'] }))
+  await turn.coordinator.waitForActiveTurn()
+  assert.equal(result.ok, false)
+  assert.equal(turn.coordinator.llmState, 'cooldown')
+  assert.equal(turn.coordinator.pendingCount, 0)
+  assert.deepEqual(turn.coordinator.operatorStatus.recentPaid.map(p => p.outcome), ['failed'])
+  assert.deepEqual(turn.sentences.map(s => s.text), content ? [content] : [])
+  assert.ok(errors.mock.calls.some(call => call.arguments.join(' ').includes('observer failed')))
+})
+
 test('a stalled usage tail cannot turn a completed reply into a cut stream', async t => {
   const turn = await setupTurn(t, (request, response) => {
     request.resume()

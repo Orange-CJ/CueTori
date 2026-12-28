@@ -11,7 +11,6 @@ import type { ActiveTurn, ReplyContext, ReplyDeps, ReplyHost } from './types'
 export class ReplyOutput {
   readonly sentences: SentenceStream
   readonly text: TurnTextStream
-  readonly modelAbort = new AbortController()
   private thinkingEnded = false
 
   constructor(
@@ -38,13 +37,12 @@ export class ReplyOutput {
           ? initial.firstSentenceGraceMs : undefined,
       }
     )
-    const { modelAbort } = this
+    const { modelAbort } = turn
     this.text = new TurnTextStream(emotion, {
       sentences: this.sentences,
       signal: turn.abort.signal,
       modelSignal: modelAbort.signal,
-      // A safety cutoff during the final flush must not discard the provider's tail.
-      stopContent: () => { if (!turn.tailAbort) modelAbort.abort() },
+      onBufferOverflow: () => modelAbort.abort(),
       safety: this.safety,
       blockedReply: this.deps.config.blockedReply,
       emitText: visible => this.host.emit({ type: 'control', ...this.control(), text_chunk: visible }),
@@ -60,17 +58,18 @@ export class ReplyOutput {
         this.host.emit({ type: 'BARGE_IN', id: decision.id, reason: 'safety' })
       },
     })
-    turn.abort.signal.addEventListener('abort', this.cancelModel, { once: true })
+    turn.abort.signal.addEventListener('abort', this.cancelSentences, { once: true })
   }
 
-  readonly cancelModel = () => {
-    // A safety cutoff after finish_reason still owes the provider's error/usage tail.
-    if (!this.text.midTurnBlocked || !this.turn.tailAbort) this.modelAbort.abort()
+  private readonly cancelSentences = () => this.sentences.cancel()
+
+  cancelModel(): void {
+    this.turn.modelAbort.abort()
     this.sentences.cancel()
   }
 
   dispose(): void {
-    this.turn.abort.signal.removeEventListener('abort', this.cancelModel)
+    this.turn.abort.signal.removeEventListener('abort', this.cancelSentences)
   }
 
   private control() {

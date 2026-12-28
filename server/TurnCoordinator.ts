@@ -282,10 +282,9 @@ export class TurnCoordinator {
     }
     if (this.local.busy) return this.local.interrupt(reason)
     if (this.active !== null) {
-      if (this.active.abort.signal.aborted) {
-        this.active.tailAbort?.abort()
-        return
-      }
+      // A safety cutoff can have stopped playback while the provider is still sending its tail.
+      this.active.modelAbort.abort()
+      if (this.active.abort.signal.aborted) return
       if (reason === 'operator' && !this.active.revoked)
         notifyTrace(this.deps.metrics.traces, this.active.decision.selected, reason)
       if (this.lastFillerId === this.active.decision.id) this.lastFillerId = null
@@ -662,7 +661,7 @@ export class TurnCoordinator {
       if (!abort.signal.aborted) return this.emit({ type: 'speech_end', id: decision.id, ts: Date.now() })
     }, this.deps.metrics.traces)
     const turn: ActiveTurn = {
-      decision, abort, playback,
+      decision, abort, modelAbort: new AbortController(), playback,
       started: performance.now(),
       revoked: false,
       retryUnplayedPaid: false,

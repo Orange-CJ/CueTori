@@ -44,6 +44,13 @@ export function sanitizeChildEnv(baseEnv: NodeJS.ProcessEnv = process.env): Node
   return env
 }
 export type ChatPair = Omit<MemoryChatPair, 'bucket'>
+// Transport progress drives timeouts and prompt reuse. The final delta is consumed before onTailWait.
+export type RequestProgress =
+  | { type: 'request'; attempt: number }
+  | { type: 'socket'; reused: boolean }
+  | { type: 'tls_ready' | 'request_flushed' | 'first_bytes' | 'response_progress' | 'tool_tail' | 'tools_start' | 'tools_done' }
+  | { type: 'response_headers'; status: number | undefined }
+  | { type: 'transport_error'; code: string }
 export interface StreamEngine {
   stream(messages: Prompt, onTailWait?: (reason: string) => void): AsyncIterable<StreamEvent>
 }

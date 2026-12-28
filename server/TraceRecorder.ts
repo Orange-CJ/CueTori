@@ -5,8 +5,7 @@ import {
   type TraceFilter, type TraceState, type TraceStep, type TraceSummary,
 } from '../contracts/trace'
 import type { RecapTicket, StreamRecap } from './StreamRecap'
-import type { RequestTrace } from './LLMStreamWorker'
-import { viewerKind } from './types'
+import { viewerKind, type RequestProgress } from './types'
 
 const retentionMs = 15 * 60_000
 // The open window can hold one ID history of provisional inputs in addition
@@ -180,16 +179,14 @@ export class TraceRecorder {
   // Project the existing request observer onto a fixed schema. Never spread a worker event.
   requestObserver(event: WorldEvent) {
     let round = 1
-    return (signal: RequestTrace) => {
+    return (signal: RequestProgress | { type: 'content_finished' }) => {
       switch (signal.type) {
-        case 'request': this.note(event, 'request', { round, requestAttempt: signal.attempt }); break
-        case 'response_headers': this.note(event, signal.type, { round, status: signal.status }); break
+        case 'request': return this.note(event, 'request', { round, requestAttempt: signal.attempt })
+        case 'response_headers': return this.note(event, signal.type, { round, status: signal.status })
         case 'tools_done':
-          this.note(event, signal.type, { round })
-          round++
-          break
+          return this.note(event, signal.type, { round: round++ })
         case 'request_flushed': case 'first_bytes': case 'tool_tail': case 'tools_start':
-        case 'transport_error': case 'content_finished': this.note(event, signal.type, { round })
+        case 'transport_error': case 'content_finished': return this.note(event, signal.type, { round })
       }
     }
   }

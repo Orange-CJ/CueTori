@@ -10,17 +10,9 @@ import { responsesRequest, ResponsesStream } from './ResponsesStream'
 import { check, nativeJson, record, type NativeContext, type NativeHistory } from './NativeStream'
 import { chatProfile, llmToolsEnabled, type LlmEndpoint } from './LlmEndpoint'
 export type { LlmEndpoint } from './LlmEndpoint'
-import type { ChatPair, Prompt, StreamEngine } from './types'
-import { SummaryAuthError, SummaryUnavailable } from './types'
+import { notify, SummaryAuthError, SummaryUnavailable, type ChatPair, type Prompt, type RequestProgress, type StreamEngine } from './types'
 import { parseRetryAfterMs } from './retryAfter'
 import { ToolRound, sumUsage, type CompletionMessage, type ModelTool } from './PluginTools'
-export type RequestTrace =
-  | { type: 'request'; attempt: number }
-  | { type: 'socket'; reused: boolean }
-  | { type: 'tls_ready' | 'request_flushed' | 'first_bytes' | 'response_progress' | 'tool_tail' | 'tools_start' | 'tools_done' | 'content_finished' }
-  | { type: 'response_headers'; status: number | undefined }
-  | { type: 'transport_error'; code: string }
-type TraceRequest = (event: RequestTrace) => void
 const PRE_SOCKET_ECONNRESET_RETRY_DELAYS_MS = [250, 500, 1000] as const
 // Speech often outlasts Node's 5 s free-socket timeout. Keep a small pool across turns
 // without changing other HTTPS users or replacing a custom global proxy agent.
@@ -164,7 +156,7 @@ function requestCompletion(
   auth: Record<string, string>,
   body: string,
   signal: AbortSignal,
-  trace: TraceRequest,
+  progress: (event: RequestProgress) => void,
   budget?: LlmEndpoint['budget']
 ): Promise<IncomingMessage> {
   return new Promise((resolve, reject) => {
@@ -194,7 +186,7 @@ function requestCompletion(
     signal.addEventListener('abort', abort, { once: true })
     const send = (): void => {
       if (budget && budget.remaining <= 0) return finish(() => reject(new Error('模型请求额度已用完')))
-      trace({ type: 'request', attempt: attempt + 1 })
+      progress({ type: 'request', attempt: attempt + 1 })
       // A synchronous callback can revoke the prompt before a socket or retry exists.
       if (settled) return
       if (budget) budget.remaining--
@@ -212,7 +204,7 @@ function requestCompletion(
           },
         },
         response => {
-          trace({ type: 'response_headers', status: response.statusCode })
+          progress({ type: 'response_headers', status: response.statusCode })
           activeReq = null
           responseReceived = true
           finish(() => resolve(response))
@@ -221,14 +213,14 @@ function requestCompletion(
       activeReq = req
       req.once('socket', socket => {
         socketAssigned = true
-        trace({ type: 'socket', reused: req.reusedSocket })
+        progress({ type: 'socket', reused: req.reusedSocket })
         if (socket.connecting && target.protocol === 'https:')
-          socket.once('secureConnect', () => trace({ type: 'tls_ready' }))
+          socket.once('secureConnect', () => progress({ type: 'tls_ready' }))
       })
-      req.once('finish', () => trace({ type: 'request_flushed' }))
+      req.once('finish', () => progress({ type: 'request_flushed' }))
       req.on('error', (error: NodeJS.ErrnoException) => {
         if (settled) return
-        trace({ type: 'transport_error', code: error.code ?? error.name })
+        progress({ type: 'transport_error', code: error.code ?? error.name })
         if (settled) return
         // Retry only when the request failed before socket assignment OR on a stale reused keep-alive socket before any response.
         if (
@@ -287,7 +279,7 @@ export class LLMStreamWorker implements StreamEngine {
     private readonly settings: Readonly<Settings>,
     private readonly signal: AbortSignal,
     private readonly endpoint: LlmEndpoint = { url: llmUrl, model: modelId },
-    private readonly trace: TraceRequest = () => {},
+    private readonly progress: (event: RequestProgress) => void = () => {},
     private readonly tools: readonly ModelTool[] = [],
   ) {}
   async summarize(messages: Prompt): Promise<string> {
@@ -328,9 +320,9 @@ export class LLMStreamWorker implements StreamEngine {
       if (this.signal.aborted) return
       let continuation: CompletionMessage[]
       try {
-        this.trace({ type: 'tools_start' })
+        this.progress({ type: 'tools_start' })
         continuation = await round.continue(messages, this.signal)
-        this.trace({ type: 'tools_done' })
+        this.progress({ type: 'tools_done' })
       } catch {
         if (!this.signal.aborted) yield invalidToolRound()
         return
@@ -355,10 +347,11 @@ export class LLMStreamWorker implements StreamEngine {
       usage: Usage | undefined
     let responseReceived = false
     try {
+      const observeUsage = policy.kind === 'turn' ? this.endpoint.onProviderUsage : undefined
       const ctx: NativeContext = {
         round, history: policy.kind === 'turn' ? policy.history ?? [] : [], tools: this.tools,
-        progress: () => this.trace({ type: 'response_progress' }),
-        onUsage: policy.kind === 'turn' ? this.endpoint.onProviderUsage : undefined,
+        progress: () => this.progress({ type: 'response_progress' }),
+        onUsage: observeUsage && (usage => notify('llm.usage', () => observeUsage(usage))),
       }
       const { dialect } = this.endpoint
       const auth: Record<string, string> = dialect === 'anthropic'
@@ -369,7 +362,7 @@ export class LLMStreamWorker implements StreamEngine {
       const body = dialect === 'anthropic' ? anthropicRequest(this.endpoint, this.settings, messages, ctx) :
         dialect === 'responses' ? responsesRequest(this.endpoint, this.settings, messages, ctx) :
           chatRequest(this.endpoint, this.settings, messages, round?.tools)
-      const response = await requestCompletion(this.endpoint.url, auth, body, this.signal, this.trace, this.endpoint.budget)
+      const response = await requestCompletion(this.endpoint.url, auth, body, this.signal, this.progress, this.endpoint.budget)
       const status = response.statusCode
       if (status === undefined) throw new Error('HTTP response status missing')
       responseReceived = true
@@ -466,10 +459,10 @@ export class LLMStreamWorker implements StreamEngine {
         if (round && finishReason === undefined) {
           const advanced = round.observe(raw, structured)
           if (advanced !== undefined) events.push(...flushQuote())
-          if (advanced) this.trace({ type: 'response_progress' })
+          if (advanced) this.progress({ type: 'response_progress' })
         }
         // Only the isolated acceptance runner opts in. Keep raw fields off the UI channel.
-        const onUsage = !embedded && !plain && policy.kind === 'turn' ? this.endpoint.onProviderUsage : undefined
+        const onUsage = !embedded && !plain ? ctx.onUsage : undefined
         for (const event of normalizeChunk(raw, onUsage)) {
           if (event.type === 'done') {
             events.push(...flushQuote())
@@ -484,8 +477,7 @@ export class LLMStreamWorker implements StreamEngine {
               if (round && (!choiceFrame || (event.finishReason === 'tool_calls' && !structured)))
                 return [invalidToolRound()]
               finishReason = event.finishReason
-              if (round && finishReason === 'tool_calls') this.trace({ type: 'tool_tail' })
-              else this.trace({ type: 'content_finished' })
+              if (round && finishReason === 'tool_calls') this.progress({ type: 'tool_tail' })
             }
             if (event.usage !== undefined) usage = { ...usage, ...event.usage }
           } else if (event.type === 'usage') {
@@ -562,7 +554,7 @@ export class LLMStreamWorker implements StreamEngine {
             doneMarker = true
             usage = event.usage
             finishReason = event.finishReason
-            this.trace({ type: finishReason === 'tool_calls' ? 'tool_tail' : 'content_finished' })
+            if (round && finishReason === 'tool_calls') this.progress({ type: 'tool_tail' })
           } else {
             if (event.type === 'error' && event.status !== null && isUnavailableHttpStatus(event.status))
               onUnavailable?.(parseRetryAfterMs(undefined))
@@ -581,7 +573,7 @@ export class LLMStreamWorker implements StreamEngine {
           if (event.type !== 'text') output.push(event)
           else {
             if (!round.text(event.delta)) return [invalidToolRound()]
-            this.trace({ type: 'response_progress' })
+            this.progress({ type: 'response_progress' })
           }
         }
         if (finishReason === 'stop') {
@@ -606,7 +598,7 @@ export class LLMStreamWorker implements StreamEngine {
         for await (const chunk of response.iterator({ destroyOnReturn: false })) {
           if (doneMarker || this.signal.aborted) break
           if (firstBytes) {
-            this.trace({ type: 'first_bytes' })
+            this.progress({ type: 'first_bytes' })
             firstBytes = false
           }
           const decoded = decoder.decode(chunk, { stream: true })
