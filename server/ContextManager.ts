@@ -13,7 +13,7 @@ import { clip, isRecord, normalizeEventId, notify, SummaryAuthError, SummaryUnav
 import { formatSummary, layeredLimit, legacySummaryLimit, parseSummary, summarySections, validSummary } from '../contracts/summary'
 import { SummaryFormatError } from './Summary'
 import { summaryBatch } from './SummaryFilter'
-import { assemblePrompt, replyForModel, type LiveTurn, type PromptOptions } from './memory/prompt'
+import { assemblePrompt, replyForModel, type LiveTurn, type PromptOptions, type PromptSources } from './memory/prompt'
 import { ViewerProfiles, type PersistedProfile } from './memory/ViewerProfiles'
 
 export type { PromptSources } from './memory/prompt'
@@ -60,6 +60,8 @@ export class ContextManager {
   private discussionRevision = 0
   private pending: ChatPair[] = []
   private readonly profiles: ViewerProfiles
+  // Keep only source IDs for live conversation keys, never the prompt or its edit callback.
+  private sessions?: WeakMap<object, Pick<PromptSources, 'events' | 'unattributedSummary'>>
   private readonly revocations = new Map<string, { saved: boolean }>()
   private summary = ''
   private summarizedEventIds = new Set<string>()
@@ -395,6 +397,20 @@ export class ContextManager {
     this.discussionRevision = revision
   }
 
+  clearPromptSessions(): void { this.sessions = undefined }
+
+  attachPromptSession(session: object, reused: boolean, prompt: PromptSources, selectedId: string): PromptSources | undefined {
+    const prior = this.sessions?.get(session)
+    if (reused && !prior) return
+    const events = new Set(prior?.events)
+    for (const id of prompt.events) events.add(id)
+    events.add(normalizeEventId(selectedId))
+    const sources = { events, unattributedSummary: prompt.unattributedSummary || !!prior?.unattributedSummary }
+    this.sessions ??= new WeakMap()
+    this.sessions.set(session, sources)
+    return { ...prompt, ...sources }
+  }
+
   assemble(
     selected: WorldEvent, others: readonly WorldEvent[], settings: Readonly<Settings>, options?: PromptOptions,
   ): Prompt {
@@ -488,6 +504,8 @@ export class ContextManager {
   }
 
   private removeRevoked(normalizedIds: ReadonlySet<string>): number {
+    // Abort and memory change listeners can synchronously start the next prompt.
+    this.clearPromptSessions()
     const keep = (item: ChatPair) => item.eventId === undefined || !normalizedIds.has(item.eventId)
     const before = this.history.length + this.pending.length
     this.history = this.history.filter(keep)

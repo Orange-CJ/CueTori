@@ -6,7 +6,7 @@ import type { Metrics } from '../Metrics'
 import type { OperatorDeps } from '../OperatorCommands'
 import type { PlaybackDevice, PlaybackSession } from '../PlaybackSession'
 import type { PluginHost } from '../PluginHost'
-import type { Prompt, RequestProgress, SentenceEngine, StreamEngine, Submit } from '../types'
+import type { AttachProviderSession, Prompt, RequestProgress, SentenceEngine, StreamEngine, Submit } from '../types'
 import type { Decision } from '../ReplyCandidates'
 
 type TtsWorker = SentenceEngine & { ready: boolean; voice: string }
@@ -18,7 +18,7 @@ interface ReplyProvider {
   recover(persona: string): number
   invalidate(): void
   stream(prompt: Prompt, selectedText: string | undefined, signal: AbortSignal,
-    progress: (event: RequestProgress) => void, fallback: StreamEngine, tail: (reason: string) => void): AsyncIterable<StreamEvent>
+    progress: (event: RequestProgress) => void, fallback: StreamEngine, tail: (reason: string) => void, attach: AttachProviderSession): AsyncIterable<StreamEvent>
 }
 
 export interface CoordinatorDeps extends OperatorDeps {

@@ -208,7 +208,7 @@ test('Astra failed save releases the writer without advancing the revision', asy
   assert.equal(control.status().revision, 1)
 })
 
-async function setupAstra(t: TestContext, rotationMs = 0) {
+async function setupAstra(t: TestContext, rotationMs = 0, onFrames?: () => void) {
   const home = await fixtureDir(t)
   const bin = await fixtureDir(t)
   useCliPath(t, bin)
@@ -280,6 +280,7 @@ async function setupAstra(t: TestContext, rotationMs = 0) {
   const changes: string[] = []
   const ready = { notify: () => {} }
   const astra = new Astra({ home, model: 'fixture-vision', keywords: [] }, async () => {
+    onFrames?.()
     const captured = now - 350
     return { scene: state.scene, images: ['jpeg'], valid: () => now - captured < 750 }
   }, key => metrics.push(key), next => {
@@ -290,7 +291,7 @@ async function setupAstra(t: TestContext, rotationMs = 0) {
   await astra.warm('host')
   const turn = async (persona = 'host', expected = state.fail ? 'backup' : 'ok') => {
     const stream = astra.stream([{ role: 'system', content: persona }], '画面', new AbortController().signal,
-      () => {}, { async *stream() { yield { type: 'text', delta: 'backup' } } }, () => {})
+      () => {}, { async *stream() { yield { type: 'text', delta: 'backup' } } }, () => {}, () => true)
     let text = ''
     for await (const event of stream) if (event.type === 'text') {
       if (!text && expected === 'ok') assert.equal(event.delta, 'o')
@@ -468,6 +469,30 @@ test('a disconnect does not bypass Astra quota', async t => {
   assert.equal(astra.state, 'quota')
   assert.equal(start.mock.callCount(), 1)
 })
+
+for (const phase of ['frames', 'playback', 'unrelated']) {
+  test('Astra implicit sources after shared history eviction: ' + phase, async t => {
+    let onFrames: (() => void) | undefined
+    const { astra, calls } = await setupAstra(t, 0, () => onFrames?.())
+    const { coordinator, context, notices, start } = await setupTurn(t, () => assert.fail('unexpected HTTP'), {
+      replyProvider: astra,
+    })
+    const ask = (id: string) => start(makeEvent({ id, uid: id, tags: ['sc'], text: '看看画面' + id }))
+    await ask('old')
+    await coordinator.waitForActiveTurn()
+    for (let i = 0; i < initial.contextTurns; i++)
+      context.commit({ id: String(i), eventId: String(i), ask: '其他问题', said: '回答', ending: 'done' })
+    const revoke = () => coordinator.revokeEvents([phase === 'unrelated' ? 'other' : 'old'])
+    if (phase === 'frames') onFrames = revoke
+    else notices.once('end', revoke)
+    const result = await ask('new')
+    await coordinator.waitForActiveTurn()
+    assert.equal(calls.length, 2)
+    assert.equal(calls[0][0] !== calls[1][0], phase === 'frames')
+    assert.equal(result.cancelled, phase === 'playback')
+    assert.equal(context.getMemorySnapshot().pairs.some(p => p.eventId === 'new'), phase !== 'playback')
+  })
+}
 
 test('Astra shutdown during rotation cannot start a fallback request', async t => {
   const fixture = await setupAstra(t)

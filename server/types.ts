@@ -4,6 +4,9 @@ import type { TraceRecorder } from './TraceRecorder'
 export type Submit = (event: Payload<ServerPayloads>, audience?: 'stage' | 'operator' | 'all') => void
 export type Prompt = readonly Message[]
 
+// Call before dispatch with a stable, opaque conversation key. False requires a fresh thread.
+export type AttachProviderSession = (session: object, reused: boolean) => boolean
+
 // Optional observers can throw or return a rejected promise even when typed as void.
 // Run synchronous callbacks in order, without making acknowledgements wait for them.
 export function notify(label: string, send: () => unknown): void {

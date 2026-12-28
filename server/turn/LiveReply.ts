@@ -45,6 +45,7 @@ export class LiveReply {
   invalidateProvider(): void {
     const provider = this.deps.replyProvider
     if (!provider) return
+    this.deps.context.clearPromptSessions()
     notify('provider.invalidate', () => provider.invalidate())
   }
 

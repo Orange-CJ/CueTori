@@ -150,8 +150,10 @@ export class ReplyModel {
       const selectedText = replyProvider && decision.kind !== 'idle' && ['chat', 'sc'].includes(viewerKind(decision.selected))
         ? decision.selected.text : undefined
       notifyTrace(traces, decision.id, replyProvider ? 'astra' : 'http')
+      const explicit = turn.promptSources!
       const stream = replyProvider ? replyProvider.stream(prompt, selectedText, modelAbort.signal, progress, {
         async *stream(messages, onTail) {
+          turn.promptSources = explicit
           request.usedFallback = true
           notifyTrace(traces, decision.id, 'fallback')
           notify('llm.fallback', () => recap.alert('fallback', session))
@@ -160,7 +162,12 @@ export class ReplyModel {
           // A ready provider declined this input. Requeueing would immediately pick the same route.
           else yield { type: 'error', status: null, code: 'fallback_unavailable', message: 'no HTTP fallback', retriable: false }
         },
-      }, onTail) : worker!.stream(prompt, onTail)
+      }, onTail, (session, reused) => {
+        const sources = this.deps.context.attachPromptSession(session, reused, explicit, decision.selected.id)
+        if (!sources) return false
+        turn.promptSources = sources
+        return true
+      }) : worker!.stream(prompt, onTail)
       for await (const event of stream) {
         if (modelAbort.signal.aborted) break
         if (event.type === 'text' || event.type === 'reasoning') {
