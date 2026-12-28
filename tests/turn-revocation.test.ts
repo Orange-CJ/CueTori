@@ -25,6 +25,37 @@ test('capacity rejection leaves the waiting SC and its receipt untouched', async
   assert.equal(coordinator.pendingCount, 1)
   assert.deepEqual(coordinator.operatorStatus.recentPaid, [])
   assert.equal(metrics.counters.has('sc.deleted'), false)
+  assert.equal(coordinator.revokeEvents(['other'], 'message').rejected.size, 1)
+  assert.equal(metrics.counters.has('message.revoked'), false)
+})
+
+test('message revocations count newly accepted targets independently of SC deletions', async t => {
+  const audit: unknown[] = []
+  const { window, coordinator, metrics } = await setupTurn(t, () => assert.fail(), {
+    observe(source, event) { if (source === 'danmaku' && event.type === 'revoked') audit.push(event) },
+  })
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'pause' })
+  window.accept(makeEvent({ id: 'sc', uid: '1', tags: ['sc'] }))
+  for (const id of ['A', 'B']) window.accept(makeEvent({ id, uid: id, text: '同问？' }))
+  window.flush()
+  coordinator.revokeEvents(['A', 'B', 'A'], 'message')
+  assert.equal(metrics.counters.get('message.revoked'), 2)
+  assert.equal(metrics.counters.has('sc.deleted'), false)
+  assert.equal(coordinator.pendingCount, 1)
+
+  coordinator.revokeEvents(['B', 'late'], 'message')
+  coordinator.revokeEvents(['late'], 'message')
+  window.accept(makeEvent({ id: 'late' }))
+  assert.equal(metrics.counters.get('drop.revoked'), 1)
+  coordinator.revokeEvents(['sc'])
+  coordinator.revokeEvents(['sc'])
+  assert.equal(metrics.counters.get('message.revoked'), 3)
+  assert.equal(metrics.counters.get('sc.deleted'), 1)
+  assert.deepEqual(audit, [
+    { type: 'revoked', ids: ['A', 'B'], removed: 2 },
+    { type: 'revoked', ids: ['late'], removed: 1 },
+    { type: 'revoked', ids: ['sc'], removed: 1 },
+  ])
 })
 
 test('SC withdrawal stops the live reply even when provider and trace notifications fail', async t => {

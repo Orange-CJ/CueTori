@@ -562,13 +562,13 @@ export class TurnCoordinator {
     return true
   }
 
-  revokeEvents = (ids: readonly string[]) => {
+  revokeEvents = (ids: readonly string[], kind: 'sc' | 'message' = 'sc') => {
     const outer = this.revoking
     this.revoking = true
     let result
     try {
       result = this.deps.context.revoke(ids)
-      if (result.added.size) this.applyRevocation(result.added, result.removed)
+      if (result.added.size) this.applyRevocation(result.added, result.removed, kind)
     } finally {
       this.revoking = outer
     }
@@ -585,7 +585,7 @@ export class TurnCoordinator {
     return 1
   }
 
-  private applyRevocation(idSet: Set<string>, historyRemoved: number): void {
+  private applyRevocation(idSet: Set<string>, historyRemoved: number, kind: 'sc' | 'message'): void {
     const rawIds = [...idSet]
     const corrected = this.queue.revokeReceipts(idSet)
     const matchesId = (id: string) => idSet.has(normalizeEventId(id))
@@ -613,9 +613,13 @@ export class TurnCoordinator {
     const windowRemoved = this.window?.revoke?.(rawIds, id => this.stopFiller(id, 'operator'), release) ?? 0
     queueRemoved ??= this.scheduleNextPending({ op: 'revoke', ids: idSet }, now)!.removed
     const removed = corrected + windowRemoved + queueRemoved + activeRemoved
-    const counted = removed > 0 ? removed : historyRemoved > 0 ? 1 : 0
-    for (let i = 0; i < counted; i++) this.deps.metrics.count('sc.deleted')
-    if (counted > 0) this.deps.observe('danmaku', { type: 'revoked', ids: rawIds, removed: counted })
+    // idSet contains only newly accepted targets, including peers and deletions before arrival.
+    const scDeleted = removed > 0 ? removed : historyRemoved > 0 ? 1 : 0
+    const counted = kind === 'message' ? idSet.size : scDeleted
+    if (counted > 0) {
+      notify('turn.revoked', () => this.deps.metrics.count(kind === 'sc' ? 'sc.deleted' : 'message.revoked', counted))
+      this.deps.observe('danmaku', { type: 'revoked', ids: rawIds, removed: counted })
+    }
   }
 
   private clearPendingTimer(): void {
