@@ -16,7 +16,7 @@ import {
   loadMemory,
   writeStageReady,
 } from './config'
-import { parseLaunchArgs, portableDataDir } from './config-source.mjs'
+import { parseLaunchArgs, portableDataDir, usesBlivechat } from './config-source.mjs'
 import { modelAssetRoots, validateModelAssets } from './modelAssets'
 import { readNativeStage } from './nativeStage'
 import { decodeControl, StandaloneWSServer } from './StandaloneWSServer'
@@ -81,7 +81,7 @@ const metrics = new Metrics()
 const modelRoots = modelAssetRoots(dev)
 await loadDotEnv()
 const eventTokens = replay === null ? externalTokens(process.env.VTUBER_EVENT_TOKENS) : new Map<string, Buffer>()
-const config = await loadConfig(options.get('--config'), explicitPort)
+const config = await loadConfig(options.get('--config'), explicitPort, danmakuSource)
 if (manifest) {
   const { verifyRuntime } = await import('./acceptanceManifest')
   const check = await verifyRuntime(manifest, config.ttsExecutable)
@@ -179,7 +179,8 @@ let hub: StandaloneWSServer | null = null
 const acceptEvent = (event: WorldEvent): void => {
   if (!shutdown.signal.aborted) window.accept(event)
 }
-const blivechatHost = new BliveChatHostManager({
+// Keep explicit manual access to an external host on a separate port.
+const blivechatHost = replay !== null || config.blivechatPort === config.port ? null : new BliveChatHostManager({
   executablePath: resolveBliveChatExecutable(config.blivechatExecutable, blivechatConfigPath),
   port: config.blivechatPort,
   runtimeDirectory,
@@ -267,7 +268,7 @@ const coordinator: TurnRuntime = new TurnRuntime({
   validateModelUrl: url => validateModelAssets(url, modelRoots),
   switchDanmakuSource: replay !== null ? undefined : source => inputManager.switchTo(source),
   controlBlivechatHost:
-    replay !== null
+    !blivechatHost
       ? undefined
       : async action => {
           if (action === 'start') {
@@ -324,7 +325,7 @@ hub = new StandaloneWSServer({
   desktopToken: attachToken,
   dev,
   blivechatAvailable: inputManager.blivechatAvailable,
-  blivechatHost: blivechatHost.status,
+  blivechatHost: blivechatHost?.status,
   onStageEvent: pluginHost?.publishStage,
 })
 window = coordinator.attach(hub)
@@ -373,7 +374,7 @@ async function close(): Promise<void> {
     const activeHub = hub
     const drained = activeHub === null ? Promise.resolve() : clean('hub.drain', () => activeHub.drainControlWrites())
     const pluginsClosed = pluginHost === null ? Promise.resolve() : drained.then(() => clean('plugins', () => pluginHost.close()))
-    const blivechatClosed = clean('blivechat', () => blivechatHost.close())
+    const blivechatClosed = blivechatHost && clean('blivechat', () => blivechatHost.close())
     const rendererClosed = vts && clean('vts', async () => {
       if (await vts.close() !== 'unconfirmed') return
       console.warn('vts.release_unconfirmed', '请在 VTS 中检查嘴部和映射表情')
@@ -447,7 +448,7 @@ try {
   signal.throwIfAborted()
   await writeTokenFile(runtimeDirectory, 'desktop-token', attachToken)
   signal.throwIfAborted()
-  void blivechatHost.refreshProbe()
+  if (usesBlivechat(config, danmakuSource)) void blivechatHost?.refreshProbe()
   context.resumePendingSummary()
   hub.setTokensReady(true)
   if (vts && managed && process.send) {

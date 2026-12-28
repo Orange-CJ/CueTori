@@ -193,7 +193,7 @@ export function RoutingPanel({ store, children }: { store: RoutingStore; childre
                 onClick={() => store.controlHost('start')}
               >
                 <Play className="w-3 h-3 fill-current" />
-                <span>启动 BliveChat</span>
+                <span>检测或启动 BliveChat</span>
               </StudioButton>
               <StudioButton
                 variant="danger"

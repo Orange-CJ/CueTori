@@ -316,7 +316,8 @@ TTS worker 按 `LIVE2D_CUDA_BIN` 环境变量、`cudaBin` 配置项、项目内 
    .\启动桌面.cmd --config config.blivechat-candidate.local.json --runtime-dir runtime/blivechat-candidate --danmaku-source web
    ```
 
-5. **控制台热切换与一键启停**：在 `config.local.json` 配置 `blivechatConfig` 后，可在操作员控制台「路由 → 弹幕输入源」直接热切换 `Web 直连` 与 `BliveChat 身份码`，切换结果会保存至 `runtime/settings.json`（显式命令行 `--danmaku-source` 优先级更高）。若同时配置 `blivechatExecutable` 与 `blivechatPort`（默认 `12450`，或将桥接配置放在原生宿主插件目录以便自动推导 `blivechat.exe`），控制台还会提供「启动 BliveChat / 停止 BliveChat / 打开 BliveChat 页面」按钮；由内核拉起的受管 BliveChat 进程树会在内核退出时自动一并终止。
+5. **控制台热切换与一键启停**。配置 `blivechatConfig` 后，在「路由 → 弹幕输入源」切换 Web 直连与 BliveChat 身份码。选择会保存到 `runtime/settings.json`，显式命令行 `--danmaku-source` 优先。仅用 Web 且未配置桥接和可执行文件时，启动不会探测 BliveChat，内核可以使用默认的 12450 端口。
+6. **检测或启动 BliveChat**。内核端口和 `blivechatPort`（默认 12450）分开时，可点击此按钮检测外部实例。若要从控制台启动本地服务，请配置 `blivechatExecutable`，或把桥接配置放在原生宿主插件目录以便推导程序路径。退出时内核只停止自己启动的进程树。
 
 BliveChat 与 Web 直连共用聚合窗口、回复优先级和抢占限频。只有金瓜子金额大于零的礼物进入付费队列。免费礼物使用普通弹幕的名额和有效期，排在提问之后，不计入付费结算。`open_id` 保留在独立的观众标识空间，`--record` 写入的 BliveChat 消息可用现有 `--input` 回放。实际礼物和舰长都要验到回复前队列与声卡播放，再决定切生产。
 

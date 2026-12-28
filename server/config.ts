@@ -7,7 +7,7 @@ import { randomBytes } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { emotionTags, initial, llmUrl as defaultLlmUrl, modelId as defaultModelId } from '../contracts/index'
 import type { EmotionTag, LiveDanmakuSource, Settings, KernelTuning, StageSync } from '../contracts/index'
-import { findCudaDirectory, parsePort, portableDataDir, readConfigSource, resolveBlivechatPort } from './config-source.mjs'
+import { findCudaDirectory, parsePort, portableDataDir, readConfigSource, resolveBlivechatPort, usesBlivechat } from './config-source.mjs'
 import { DEFAULT_EMOTION_GAIN_DB, DEFAULT_TARGET_RMS_DBFS } from './LoudnessNormalizer'
 import { llmKeyEnv, type LlmConfig } from './LlmEndpoint'
 import { DEFAULT_PERSONA } from './defaultPersona'
@@ -172,7 +172,7 @@ export async function loadDotEnv(filePath = portableDataDir ? resolve(portableDa
   }
 }
 
-export async function loadConfig(localPath?: string, portOverride?: number): Promise<Config> {
+export async function loadConfig(localPath?: string, portOverride?: number, requested?: LiveDanmakuSource): Promise<Config> {
   const local = await readConfigSource(localPath)
   if ('ttsEngine' in local && local.ttsEngine !== undefined && local.ttsEngine !== 'cosy') {
     throw new Error('config.ttsEngine must be cosy (vox has been removed)')
@@ -183,7 +183,7 @@ export async function loadConfig(localPath?: string, portOverride?: number): Pro
   const port = portOverride === undefined ? local.port : parsePort(portOverride)
   const c: Config = {
     ...structuredClone(configDefaults), ...local, port, ttsEngine: 'cosy',
-    blivechatPort: resolveBlivechatPort(local.blivechatPort, port),
+    blivechatPort: resolveBlivechatPort(local.blivechatPort, port, usesBlivechat(local, requested)),
   }
   c.cosyPrompt ??= configDefaults.cosyPrompt
   c.cosyBufferSeconds ??= configDefaults.cosyBufferSeconds

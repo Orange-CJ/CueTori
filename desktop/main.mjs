@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { shutdownMs } from '../contracts/shutdown.mjs'
 import { vtsPreflightMs } from '../contracts/vts.mjs'
 import { voiceSetupBase } from './setupCheck.mjs'
-import { isNativeStart, portableDataDir, readConfigSource, resolveBlivechatPort } from '../server/config-source.mjs'
+import { isNativeStart, portableDataDir, readConfigSource, resolveBlivechatPort, usesBlivechat } from '../server/config-source.mjs'
 import { controlExternalUrl, createOperatorHeaderFilter, exchangeVerifiedSession, probeKernelHealth } from './auth.mjs'
 import { buildManagedKernelArgs, buildRelaunchArgs, desktopAppArgs, nativeCheckMessage, parseDesktopArgs, vtsCheckMessage } from './cli.mjs'
 import { desktopExitCode, releaseControlCapture, stopManagedKernel } from './shutdown.mjs'
@@ -106,6 +106,8 @@ function checkRenderer(target, port, signal, { candidateDir, nativeStart } = {})
       '--stage-port', String(port), ...(candidateDir ? ['--check-id'] : [])]
     : ['--import', 'tsx', 'server/checkNativeStage.ts', '--runtime-dir', runtimeDir, '--renderer', 'live2d',
       ...(nativeStart ? ['--native-start', nativeStart] : []),
+      ...(danmakuSource === 'web' ? ['--danmaku-source', 'web'] : []),
+      ...(cli.blivechatConfig ? ['--danmaku-source', 'blivechat', '--blivechat-config', cli.blivechatConfig] : []),
       ...(configPath === undefined ? [] : ['--config', configPath]),
       ...(explicitPort === null ? [] : ['--port', String(port)])]
   return new Promise(resolveCheck => {
@@ -293,7 +295,7 @@ if (owner) app.whenReady().then(async () => {
     })
   }
   const port = explicitPort === null ? configSource.port : Number(explicitPort)
-  const blivechatPort = resolveBlivechatPort(configSource.blivechatPort, port)
+  const blivechatPort = resolveBlivechatPort(configSource.blivechatPort, port, usesBlivechat(configSource, danmakuSource))
   const origin = new URL(`http://127.0.0.1:${port}`).origin
   const blivechatOrigin = new URL(`http://127.0.0.1:${blivechatPort}`).origin
   const localSession = session.fromPartition(`persist:live2d-${port}`)

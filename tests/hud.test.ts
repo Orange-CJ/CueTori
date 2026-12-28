@@ -536,6 +536,11 @@ test('RoutingStore controls local BliveChat host process and opens web page safe
   assert.equal(store.getSnapshot().stopBliveDisabled, true)
   assert.equal(store.getSnapshot().openBliveDisabled, true)
 
+  // A Web-only startup does not probe. Manual discovery still works without an executable.
+  ctx.confirmed = { ...ctx.confirmed!, blivechatHost: { ...ctx.confirmed!.blivechatHost!, available: false } }
+  bus.emit('settings', ctx.confirmed)
+  assert.equal(store.getSnapshot().startBliveDisabled, false)
+  assert.equal(store.getSnapshot().stopBliveDisabled, true)
   store.controlHost('start')
   const startReq = sent.at(-1)!
   assert.equal(startReq.type, 'BLIVECHAT_HOST_SET')

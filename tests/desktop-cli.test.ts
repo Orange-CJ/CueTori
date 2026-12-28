@@ -124,9 +124,9 @@ test('renderer selection is opt-in and survives managed desktop launch', () => {
 
 test('native preflight checks the saved character and only requires Core for Live2D', async t => {
   const dir = await fixtureDir(t)
-  const check = async (expected: string, start?: 'config' | 'bird') => {
+  const check = async (expected: string, start?: 'config' | 'bird', ...args: string[]) => {
     const child = spawn(process.execPath, ['--import', import.meta.resolve('tsx'), resolve('server/checkNativeStage.ts'),
-      '--runtime-dir', dir, '--config', 'test.json', ...(start ? ['--renderer', 'live2d', '--native-start', start] : [])],
+      '--runtime-dir', dir, '--config', 'test.json', ...args, ...(start ? ['--renderer', 'live2d', '--native-start', start] : [])],
       { cwd: dir, windowsHide: true, timeout: 8000 })
     let output = ''
     child.stdout.on('data', chunk => { output += chunk })
@@ -137,6 +137,8 @@ test('native preflight checks the saved character and only requires Core for Liv
   await writeFile(join(dir, 'test.json'), '{}')
   await check('empty')
   await check('ready', 'bird')
+  await writeFile(join(dir, 'test.json'), JSON.stringify({ danmakuSource: 'blivechat', port: 12450 }))
+  await check('ready', 'bird', '--danmaku-source', 'web')
   assert.deepEqual(await readNativeStage(dir, '', 'bird'), { modelUrl: 'builtin:cuetori' })
   await writeFile(join(dir, 'test.json'), JSON.stringify({ modelUrl: 'builtin:cuetori' }))
   await check('ready')
@@ -653,6 +655,9 @@ test('P2-4 desktop forwards --port to managed kernel and loadConfig / server enf
   const cfgPath = join(dir, 'config.json')
   await writeFile(cfgPath, JSON.stringify({ port: 8787, blivechatPort: 12450 }))
   assert.equal((await loadConfig(cfgPath, 19888)).port, 19888)
+  assert.equal((await loadConfig(cfgPath, 12450)).port, 12450)
+  await assert.rejects(loadConfig(cfgPath, 12450, 'blivechat'), /cannot match/u)
+  await writeFile(cfgPath, JSON.stringify({ port: 8787, blivechatPort: 12450, blivechatExecutable: 'fixture.exe' }))
   await assert.rejects(loadConfig(cfgPath, 12450), /cannot match/u)
 
   // Keep main's chdir inside the fixture so its dotenv lookup cannot reach the checkout.

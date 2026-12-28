@@ -13,6 +13,7 @@ const service = 'local-live2d-vtuber'
 test('D01 control opens only the local subtitle preview, BliveChat home and official Live2D links', () => {
   const origin = 'http://127.0.0.1:8787'
   const chat = 'http://127.0.0.1:12450'
+  assert.equal(controlExternalUrl(origin + '/', origin, origin), null)
   const preview = origin + '/subtitle?preview=1'
   for (const link of ['https://www.live2d.com/zh-CHS/sdk/download/web/',
     'https://www.live2d.com/eula/live2d-open-software-license-agreement_cn.html']) {

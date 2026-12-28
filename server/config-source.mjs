@@ -175,12 +175,21 @@ export function parsePort(value) {
   return value
 }
 
+/** The example config contains the default port even for Web-only users.
+ * @param {{port:number, danmakuSource?:unknown, blivechatConfig?:unknown, blivechatExecutable?:unknown}} config
+ * @param {string} [requested]
+ */
+export function usesBlivechat(config, requested) {
+  return (requested ?? config.danmakuSource) === 'blivechat' ||
+    [config.blivechatConfig, config.blivechatExecutable].some(value => typeof value === 'string' && value.trim())
+}
+
 /** @param {unknown} value @param {number} kernelPort */
-export function resolveBlivechatPort(value, kernelPort) {
+export function resolveBlivechatPort(value, kernelPort, enabled = true) {
   const port = value === undefined ? defaultBlivechatPort : value
   if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535)
     throw new Error('config.blivechatPort invalid')
-  if (port === kernelPort) throw new Error('config.blivechatPort cannot match config.port')
+  if (enabled && port === kernelPort) throw new Error('config.blivechatPort cannot match config.port')
   return port
 }
 

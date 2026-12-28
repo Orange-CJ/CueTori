@@ -572,7 +572,7 @@ export class RoutingStore {
     this.pendingHostReqId = requestId
     this.snapshot = {
       ...this.snapshot,
-      hostAck: { tone: 'pending', text: action === 'start' ? '正在启动 BliveChat…' : '正在停止 BliveChat…' },
+      hostAck: { tone: 'pending', text: action === 'start' ? '正在检测或启动 BliveChat…' : '正在停止 BliveChat…' },
     }
     this.sync()
     this.ctx.client.send({ type: 'BLIVECHAT_HOST_SET', requestId, action })
@@ -710,8 +710,10 @@ export class RoutingStore {
       let hostStatus: string
       if (replay) {
         hostStatus = 'BliveChat 服务：回放模式下不可启停'
-      } else if (!host || (!host.available && state !== 'external')) {
-        hostStatus = `BliveChat 服务：未配置或未找到本地 blivechat.exe${errSuffix}`
+      } else if (!host) {
+        hostStatus = 'BliveChat 服务不可用'
+      } else if (!host.available && state === 'stopped') {
+        hostStatus = '未找到本地 blivechat.exe，可手动检测已启动的外部实例' + errSuffix
       } else if (state === 'starting') {
         hostStatus = 'BliveChat 服务：启动中…'
       } else if (state === 'stopping') {
@@ -740,7 +742,7 @@ export class RoutingStore {
         bliveDisabled: busySource || replay || !available || active === 'blivechat',
         hostState: state,
         hostStatus,
-        startBliveDisabled: replay || busyHost || !host?.available || state !== 'stopped',
+        startBliveDisabled: replay || busyHost || !host || state !== 'stopped',
         stopBliveDisabled: replay || busyHost || !host?.managed || (state !== 'running' && state !== 'error'),
         openBliveDisabled: !isSafeLocalBliveUrl(host?.url) || (state !== 'running' && state !== 'external'),
         engineInfo: `LLM：${confirmed.models.join('、')}（只读） · TTS：${tts}`,

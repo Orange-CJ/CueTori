@@ -3,7 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 
 /** @param {string} url @param {string} origin @param {string} blivechatOrigin */
 export function controlExternalUrl(url, origin, blivechatOrigin) {
-  if (url === blivechatOrigin || url === `${blivechatOrigin}/`) return `${blivechatOrigin}/`
+  if (blivechatOrigin !== origin && (url === blivechatOrigin || url === `${blivechatOrigin}/`)) return `${blivechatOrigin}/`
   if (url === `${origin}/subtitle?preview=1`) return url
   if (url === 'https://www.live2d.com/zh-CHS/sdk/download/web/' ||
       url === 'https://www.live2d.com/eula/live2d-open-software-license-agreement_cn.html') return url

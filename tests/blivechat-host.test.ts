@@ -319,12 +319,14 @@ test('isTaskkillProcessNotFound matches numeric exit code 128 only', () => {
   assert.equal(isTaskkillProcessNotFound(undefined), false)
 })
 
-test('B06 original omitted port and 404 fixture reject collision and identify only BliveChat', async t => {
+test('B06 only enabled hosts reserve their port and 404 does not identify BliveChat', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'vtuber-p2-blivechat-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
   const configPath = join(dir, 'fixture.json')
   for (const config of [{ port: 12450 }, { port: 12450, blivechatPort: 12450 }]) {
-    await writeFile(configPath, JSON.stringify(config))
+    await writeFile(configPath, JSON.stringify({ ...config, danmakuSource: 'web', blivechatConfig: '', blivechatExecutable: '' }))
+    assert.equal((await loadConfig(configPath)).port, 12450)
+    await writeFile(configPath, JSON.stringify({ ...config, blivechatConfig: 'bridge.json' }))
     await assert.rejects(loadConfig(configPath), /cannot match/u)
   }
   await writeFile(configPath, JSON.stringify({ port: 12450, blivechatPort: 12451 }))
@@ -347,5 +349,5 @@ test('B06 original omitted port and 404 fixture reject collision and identify on
   payload = { plugins: [{ id: 'fixture', enabled: true, isStarted: true, isConnected: false }] }
   assert.equal((await manager.refreshProbe()).state, 'external')
   await assert.rejects(manager.stop(), /外部/u)
-  t.diagnostic('default and explicit collisions rejected, 404 and unrelated JSON rejected, BliveChat schema recognized')
+  t.diagnostic('Web-only collision allowed, enabled collision rejected, 404 and unrelated JSON rejected, BliveChat schema recognized')
 })
