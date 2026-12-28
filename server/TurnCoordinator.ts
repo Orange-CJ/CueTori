@@ -133,7 +133,7 @@ export class TurnCoordinator {
       backoff: until => { this.mutedUntil = until },
       canRetryPaid: () => !this.shuttingDown && !this.llmAuthBlocked,
       hasFiller: id => this.lastFillerId === id,
-      settled: (turn, outcome, requeue) => this.settle(turn, outcome, requeue),
+      settled: (turn, outcome) => this.settle(turn, outcome),
     })
   }
 
@@ -153,7 +153,7 @@ export class TurnCoordinator {
   // A viewer can stop idle talk at admission. Regular replies need a committed queue head.
   private considerPreemption(now: number, head?: PendingReply): void {
     const turn = this.active
-    if (!turn || turn.abort.signal.aborted || !turn.playback.canCutoff || turn.filteredWithoutReply) return
+    if (!turn || turn.interruptedBy || !turn.playback.canCutoff || turn.filteredWithoutReply) return
     if (turn.decision.kind === 'idle') {
       this.interrupt('priority')
       notify('idle.preempted', () => this.deps.metrics.count('idle.preempted'))
@@ -165,7 +165,6 @@ export class TurnCoordinator {
       this.deps.metrics.count('priority.interrupt_rate_limited')
       return
     }
-    turn.retryUnplayedPaid = true
     this.interrupt('priority')
     notify('turn.preempt', () => this.deps.metrics.traces.preempt(turn.decision.selected, head.selected))
   }
@@ -291,20 +290,24 @@ export class TurnCoordinator {
   }
 
   interrupt(reason: 'priority' | 'operator'): void {
-    if (reason === 'operator' && this.active !== null) {
-      this.active.retryUnplayedPaid = false
-    }
     if (this.local.busy) return this.local.interrupt(reason)
-    if (this.active !== null) {
+    const turn = this.active
+    if (turn) {
+      // Model cancellation can synchronously admit another viewer. Claim the stop first.
+      if (turn.interruptedBy) {
+        if (reason === 'operator') turn.interruptedBy = reason
+        return
+      }
+      turn.interruptedBy = reason
       // A safety cutoff can have stopped playback while the provider is still sending its tail.
-      this.active.modelAbort.abort()
-      if (this.active.abort.signal.aborted) return
-      if (this.lastFillerId === this.active.decision.id) this.lastFillerId = null
-      void this.active.playback.cutoff(this.active.abort)
-      if (this.active.playback.isReleased) return
-      if (reason === 'operator' && !this.active.revoked)
-        notifyTrace(this.deps.metrics.traces, this.active.decision.selected, reason)
-      this.emit({ type: 'BARGE_IN', id: this.active.decision.id, reason })
+      turn.modelAbort.abort()
+      if (turn.abort.signal.aborted) return
+      if (this.lastFillerId === turn.decision.id) this.lastFillerId = null
+      void turn.playback.cutoff(turn.abort)
+      if (turn.playback.isReleased) return
+      if (reason === 'operator' && !turn.revoked)
+        notifyTrace(this.deps.metrics.traces, turn.decision.selected, reason)
+      notify('turn.interrupt', () => this.emit({ type: 'BARGE_IN', id: turn.decision.id, reason }))
       return
     }
     if (reason === 'operator' && this.lastFillerId !== null) this.stopFiller(this.lastFillerId, reason)
@@ -338,7 +341,7 @@ export class TurnCoordinator {
     }
     // A preempted, unwritten paid reply is already stopping. Only an explicit
     // queue clear may cancel its retry while the device cutoff is pending.
-    if (clear || !this.active?.abort.signal.aborted || !this.active.retryUnplayedPaid) this.interrupt('operator')
+    if (clear || this.active?.interruptedBy !== 'priority') this.interrupt('operator')
     if (this.pendingCutoff) await this.pendingCutoff
     this.scheduleNextPending()
   }
@@ -546,13 +549,12 @@ export class TurnCoordinator {
     if (this.queue.count) this.armPendingTimer(this.queue.nextExpiry)
   }
 
-  private invalidatePrompt(): void {
-    if (!this.active || this.active.abort.signal.aborted) return
-    // The selected event is still eligible for a fresh prompt under the paid queue guards.
-    const { selected } = this.active.decision
-    this.active.retryUnplayedPaid = true
+  private invalidatePrompt(): boolean {
+    const turn = this.active
+    if (!turn || turn.interruptedBy || turn.abort.signal.aborted || turn.playback.isReleased) return false
     this.interrupt('priority')
-    notifyTrace(this.deps.metrics.traces, selected, 'invalidated')
+    notifyTrace(this.deps.metrics.traces, turn.decision.selected, 'invalidated')
+    return true
   }
 
   revokeEvents = (ids: readonly string[]): void => {
@@ -584,18 +586,15 @@ export class TurnCoordinator {
     if (this.active !== null && matchesId(this.active.decision.selected.id)) {
       // Stopping playback does not acknowledge a deletion. Count the first withdrawal, even during cutoff.
       if (!this.active.revoked) {
-        this.queue.recordOutcome(this.active.decision.selected, 'revoked')
         this.active.revoked = true
+        this.queue.recordOutcome(this.active.decision.selected, 'revoked')
         activeRemoved = 1
       }
       this.interrupt('operator')
     } else if (this.active !== null && stale) {
       // Even an already interrupted reply can still commit its confirmed, partial audio.
       this.active.sourceRevoked = true
-      if (!this.active.abort.signal.aborted) {
-        this.invalidatePrompt()
-        activeRemoved = 1
-      }
+      if (this.invalidatePrompt()) activeRemoved = 1
     }
     // Releasing a filter can close one or more windows synchronously.
     // Let the first actual commit consume the deletion, never a preview.
@@ -690,23 +689,21 @@ export class TurnCoordinator {
       decision, abort, modelAbort: new AbortController(), playback,
       started: performance.now(),
       revoked: false,
-      retryUnplayedPaid: false,
     }
     this.active = turn
     return this.live.run(turn, this.window)
   }
 
-  private settle(turn: ActiveTurn, paidOutcome: PaidOutcome, requeue: boolean): void {
+  private settle(turn: ActiveTurn, outcome: PaidOutcome | 'retry'): void {
     const { decision } = turn
     if (this.lastFillerId === decision.id) this.lastFillerId = null
     this.active = null
     this.window?.changed?.()
     this.lastActivityAt = performance.now()
-    if (requeue) {
-      notifyTrace(this.deps.metrics.traces, decision.id, 'retry')
+    if (outcome === 'retry') {
       this.scheduleNextPending({ op: 'retry', decision }, this.lastActivityAt)
     } else {
-      this.queue.settle(decision, paidOutcome, turn.revoked)
+      this.queue.settle(decision, outcome, turn.revoked)
       this.scheduleNextPending()
     }
   }

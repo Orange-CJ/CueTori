@@ -722,6 +722,51 @@ test('paused queue expires chat before paid replies and exposes capped overflow 
   assert.equal(c.operatorStatus.busy, false)
 })
 
+test('operator stop wins when cancelling model work admits a fresh SC', async t => {
+  const turn = await setupTurn(t, (req, res) => {
+    req.resume()
+    writeDelta(res, firstSentence)
+    finishStream(res)
+  }, { plugins: {
+    modelTools: () => [],
+    async references(event, signal) {
+      if (event.id === 'gift') signal.addEventListener('abort', () => {
+        turn.window.accept(makeEvent({ id: 'sc', uid: 'B', tags: ['sc'] }))
+        turn.window.flush()
+      }, { once: true })
+      return []
+    },
+  } })
+  const done = turn.start(makeEvent({ id: 'gift', uid: 'A', tags: ['gift'] }))
+  await turn.coordinator.handleCommand({ type: 'BARGE_IN', scope: 'all', requestId: 'clear' })
+  const first = await done
+  await turn.coordinator.waitForActiveTurn()
+  assert.deepEqual(turn.events.flatMap(e => e.type === 'BARGE_IN' ? [e.reason] : []), ['operator'])
+  assert.equal(turn.metrics.traces.read(String(first.id))?.attempts, 1)
+  assert.deepEqual(turn.coordinator.operatorStatus.recentPaid.map(p => [p.kind, p.outcome]),
+    [['sc', 'replied'], ['gift', 'interrupted']])
+})
+
+for (const at of ['metrics', 'speak_done'] as const) {
+  test('a late history withdrawal cannot reopen a settled SC at ' + at, async t => {
+    let requests = 0
+    const turn = await setupTurn(t, (req, res) => {
+      req.resume()
+      requests++
+      writeDelta(res, firstSentence)
+      finishStream(res)
+    }, { async *synthesize() {} })
+    turn.context.commit({ id: 'old', eventId: 'history', ask: '旧问题', said: '旧回答', ending: 'done' })
+    turn.notices.once(at, () => turn.coordinator.revokeEvents(['history']))
+    const done = await turn.start(makeEvent({ id: 'paid', tags: ['sc'] }))
+    await turn.coordinator.waitForActiveTurn()
+    assert.equal(done.captionOnly, true)
+    assert.equal(requests, 1)
+    assert.deepEqual(turn.context.getMemorySnapshot().pairs.map(p => [p.eventId, p.delivery]), [['paid', 'caption_only']])
+    assert.deepEqual(turn.coordinator.operatorStatus.recentPaid.map(row => row.outcome), ['failed'])
+  })
+}
+
 test('an expired SC retry cannot displace a fresh paid reply from a full queue', async t => {
   let now = 100_000
   t.mock.method(performance, 'now', () => now)

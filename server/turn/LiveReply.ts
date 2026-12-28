@@ -133,11 +133,14 @@ export class LiveReply {
 
   async run(turn: ActiveTurn, window: Pick<Window, 'markReplied' | 'tryFiller'>): Promise<void> {
     const { decision, playback } = turn
+    // Queue notifications can withdraw a claimed turn before model setup.
+    const cancelledBeforeSetup = turn.abort.signal.aborted
     let output: ReplyOutput | undefined
     let request: ReplyRequest | undefined
     let settlement: ReplySettlement | undefined
 
     try {
+      if (cancelledBeforeSetup) return
       const context = this.prepareContext(turn)
       const filter = context.settings.basicReplyFilter ? this.withBasic : this.safety
       output = new ReplyOutput(turn, context, this.deps, this.host, filter)
@@ -158,13 +161,11 @@ export class LiveReply {
           retryIfUndelivered: request.retryIfUndelivered, canRetryPaid: this.host.canRetryPaid(),
         })
         playback.release()
-        turn.retryUnplayedPaid = settlement.retryRequested
         this.commit(request, settlement, said, window)
         const { ok, cancelled, delivery } = settlement
         this.recordTimings(request, audio.pipeline, ok ? 'ok' : cancelled ? 'interrupted' : 'incomplete', delivery)
       }
     } finally {
-      // Setup can fail before the provider or audio pump starts. Always release the admitted turn.
       try {
         if (!settlement) {
           request?.watchdog.stop()
@@ -185,9 +186,12 @@ export class LiveReply {
         })
       } finally {
         output?.dispose()
-        // An operator clear or revocation during publication can still cancel a pending retry.
-        const retry = shouldRetryPaid(turn, !!output?.text.blocked, this.host.canRetryPaid())
-        this.host.settled(turn, settlement?.paidOutcome ?? 'failed', retry)
+        // Publication can veto the decision made before commit, never reopen it.
+        const retry = () => shouldRetryPaid(turn, !!output?.text.blocked, this.host.canRetryPaid(), settlement?.requeue)
+        // Even the trace can re-enter an operator command. Keep the turn visible until handoff.
+        if (retry()) notifyTrace(this.deps.metrics.traces, decision.id, 'retry')
+        const outcome = settlement?.paidOutcome ?? (cancelledBeforeSetup ? 'interrupted' : 'failed')
+        this.host.settled(turn, retry() ? 'retry' : outcome)
       }
     }
   }

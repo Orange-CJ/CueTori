@@ -57,7 +57,7 @@ export interface ActiveTurn {
   promptSources?: PromptSources
   promptSealed?: boolean
   sourceRevoked?: boolean
-  retryUnplayedPaid?: boolean
+  interruptedBy?: 'priority' | 'operator'
 }
 
 export interface ReplyHost extends PlaybackHost {
@@ -67,7 +67,7 @@ export interface ReplyHost extends PlaybackHost {
   backoff(until: number): void
   canRetryPaid(): boolean
   hasFiller(id: string): boolean
-  settled(turn: ActiveTurn, outcome: PaidOutcome, requeue: boolean): void
+  settled(turn: ActiveTurn, outcome: PaidOutcome | 'retry'): void
 }
 
 export type ReplyDeps = Pick<CoordinatorDeps, 'config' | 'tts' | 'context' | 'plugins' | 'metrics' | 'observe'
