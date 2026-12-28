@@ -7,10 +7,14 @@ export type Prompt = readonly Message[]
 // Optional observers can throw or return a rejected promise even when typed as void.
 // Run synchronous callbacks in order, without making acknowledgements wait for them.
 export function notify(label: string, send: () => unknown): void {
-  const report = (error: unknown) => console.error(label, String(error))
+  const report = (error: unknown) => {
+    let message: string
+    try { message = String(error) } catch { message = 'unprintable error' }
+    console.error(label, message)
+  }
   try {
     const result = send()
-    if (result instanceof Promise) void result.catch(report)
+    if (result !== undefined) void Promise.resolve(result).catch(report)
   } catch (error) {
     report(error)
   }

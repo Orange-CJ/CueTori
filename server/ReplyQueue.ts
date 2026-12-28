@@ -62,6 +62,10 @@ export class ReplyQueue {
     }
   }
 
+  private linkTrace(event: WorldEvent, id: string): void {
+    notify('queue.link', () => this.metrics.traces.link(event, id))
+  }
+
   private finishTrace(...args: Parameters<Metrics['traces']['finish']>): void {
     notify('queue.finish', () => this.metrics.traces.finish(...args))
   }
@@ -87,7 +91,7 @@ export class ReplyQueue {
     if (outcome === 'revoked') row.nickname = row.text = ''
     this.recent.unshift({ eventId: normalizeEventId(event.id), row })
     if (this.recent.length > replyLimits.history) this.recent.pop()
-    this.metrics.traces.link(event, row.id)
+    this.linkTrace(event, row.id)
     return row
   }
 
@@ -389,7 +393,7 @@ export class ReplyQueue {
       // Install all receipts and release their keys before the first diagnostic can re-enter.
       const reports = paid.commit()
       const dismissal = mode === 'llm_auth' ? mode : 'operator'
-      for (const item of fresh) this.metrics.traces.link(item.selected, item.id)
+      for (const item of fresh) this.linkTrace(item.selected, item.id)
       const publish = () => {
         for (const report of reports) notify('queue.report', report)
         reports.length = 0

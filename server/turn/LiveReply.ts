@@ -42,6 +42,12 @@ export class LiveReply {
     return this.model.state
   }
 
+  invalidateProvider(): void {
+    const provider = this.deps.replyProvider
+    if (!provider) return
+    notify('provider.invalidate', () => provider.invalidate())
+  }
+
   private prepareContext({ decision }: ActiveTurn): ReplyContext {
     const { traces, recap } = this.deps.metrics
     const session = decision.kind === 'idle' ? recap.idle() : traces.start(decision.selected, decision.id)
@@ -62,7 +68,7 @@ export class LiveReply {
     const { ok, ending, delivery, skip } = settlement
     const { traces } = this.deps.metrics
     // A backup failure must not retire an unrelated Astra warmup.
-    if (!request.usedFallback && (!ok || text.blocked || turn.revoked || text.clamped)) this.deps.replyProvider?.invalidate()
+    if (!request.usedFallback && (!ok || text.blocked || turn.revoked || text.clamped)) this.invalidateProvider()
     if (skip) {
       notifyTrace(traces, decision.id, 'skipped', { memory: skip })
     } else {

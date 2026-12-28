@@ -82,7 +82,7 @@ export class TurnCoordinator {
       },
       preview: voice => this.tryLocal(randomUUID(), '你好，这是当前音色的试听。', voice, 'neutral', false),
       memoryChanged: op => {
-        this.deps.replyProvider?.invalidate()
+        this.live.invalidateProvider()
         if (!this.active?.promptSealed && this.active?.promptSources?.invalidatedBy(op)) this.invalidatePrompt()
       },
       settingsChanged: frame => {
@@ -91,7 +91,7 @@ export class TurnCoordinator {
           // A local output filter changes neither the provider prompt nor the idle timer.
           if (Object.keys(frame.patch).length === 1) return
         }
-        this.deps.replyProvider?.invalidate()
+        this.live.invalidateProvider()
         this.lastActivityAt = performance.now()
         this.resetIdleTimer()
       },
@@ -591,7 +591,7 @@ export class TurnCoordinator {
     const matchesId = (id: string) => idSet.has(normalizeEventId(id))
     const now = performance.now()
     if (this.active) this.queue.refreshPeers(this.active.decision, matchesId)
-    this.deps.replyProvider?.invalidate()
+    this.live.invalidateProvider()
     let activeRemoved = 0
     const context = this.active?.promptSources
     const stale = context && (context.unattributedSummary || [...idSet].some(id => context.events.has(id)))

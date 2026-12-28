@@ -181,6 +181,15 @@ export class Window {
     })
   }
 
+  // Withdrawing a held input can synchronously drain the entire filter backlog.
+  private count(name: string): void {
+    notify(name, () => this.metrics.count(name))
+  }
+
+  private finishTrace(...args: Parameters<Metrics['traces']['finish']>): void {
+    notify('window.finish', () => this.metrics.traces.finish(...args))
+  }
+
   private drainFilters(prepare = this.prepare): void {
     while (this.filtering[0]?.result !== undefined) {
       const slot = this.filtering[0]
@@ -192,7 +201,7 @@ export class Window {
         continue
       }
       if (slot.abort) {
-        this.metrics.traces.adopt(original, result)
+        this.inputs.adoptTrace(original, result)
         notifyTrace(this.metrics.traces, result, 'filter_pass')
       }
       // A late timer must not extend an earlier window with the next arrival.
@@ -208,10 +217,10 @@ export class Window {
       this.filtering.shift()
       if (expired) {
         this.removed([result], 'expired')
-        this.metrics.count('drop.pending_expired')
+        this.count('drop.pending_expired')
       } else if (cooling) {
-        this.metrics.traces.finish(result, 'recent_viewer')
-        this.metrics.count('drop.recent_viewer')
+        this.finishTrace(result, 'recent_viewer')
+        this.count('drop.recent_viewer')
       } else this.admit(result, arrived, rank, now, idle, prepare)
     }
     // Coalesce late results with the same original deadline. A later
@@ -230,7 +239,7 @@ export class Window {
     for (const report of reports) notify('window.merge', report)
     for (const event of events) {
       if (reason === 'cancelled') notifyTrace(this.metrics.traces, event, 'clear')
-      notify('window.removed', () => this.metrics.traces.finish(event, reason))
+      this.finishTrace(event, reason)
     }
     if (reason === 'cancelled' && events.length)
       notify('window.cancelled', () => this.metrics.count('drop.window_cancelled', events.length))
@@ -244,20 +253,20 @@ export class Window {
         const merged = this.inputs.combine(this.paid[i], event)
         if (!merged) continue
         this.paid[i] = merged
-        this.metrics.count('window.gift_merged')
-        this.metrics.count('window.compressed')
+        this.count('window.gift_merged')
+        this.count('window.compressed')
         break
       }
       if (i === this.paid.length) this.paid.push(event)
     } else {
       const result = this.chat.collect(event)
       if (!result) {
-        this.metrics.traces.finish(event, 'overflow')
-        this.metrics.count('drop.window_overflow')
+        this.finishTrace(event, 'overflow')
+        this.count('drop.window_overflow')
         return
       }
-      if (result.duplicate || result.dropped) this.metrics.count('window.compressed')
-      if (result.dropped) this.metrics.traces.finish(result.dropped, 'compressed', result.kept)
+      if (result.duplicate || result.dropped) this.count('window.compressed')
+      if (result.dropped) this.finishTrace(result.dropped, 'compressed', result.kept)
       if (result.kept !== event) return
     }
     this.changeAt = now
@@ -313,7 +322,7 @@ export class Window {
       return false
     this.lastFiller = now
     this.filled.add(id)
-    if (id === this.id) this.metrics.sample('arrivalToFiller', now - this.arrived)
+    if (id === this.id) notify('window.filler', () => this.metrics.sample('arrivalToFiller', now - this.arrived))
     if (this.filled.size > 128) this.filled.delete(this.filled.values().next().value!)
     return true
   }
@@ -383,7 +392,7 @@ export class Window {
     const arrived = this.arrived
     this.resetWindow()
     result.commit()
-    this.metrics.sample('arrivalToDecision', performance.now() - arrived)
+    notify('window.decision', () => this.metrics.sample('arrivalToDecision', performance.now() - arrived))
   }
 
   isCoolingDown(uid: string | null, now = performance.now()): boolean {

@@ -27,6 +27,32 @@ test('capacity rejection leaves the waiting SC and its receipt untouched', async
   assert.equal(metrics.counters.has('sc.deleted'), false)
 })
 
+test('SC withdrawal stops the live reply even when provider and trace notifications fail', async t => {
+  const started = deferred(), finish = deferred()
+  const turn = await setupTurn(t, () => assert.fail('unexpected HTTP'), {
+    replyProvider: {
+      ready: true, firstClauseChars: 7, recover: () => Infinity,
+      invalidate() { throw Error('cache unavailable') },
+      async *stream() {
+        started.resolve()
+        await finish.promise
+        yield { type: 'text', delta: firstSentence }
+        yield { type: 'done', finishReason: 'stop' }
+      },
+    },
+  })
+  const done = turn.start(makeEvent({ id: 'active', tags: ['sc'] }))
+  await Promise.race([started.promise, done])
+  t.mock.method(turn.metrics.traces, 'link', () => { throw Error('trace unavailable') })
+  try {
+    assert.equal(turn.coordinator.revokeEvents(['active']).needsSave, true)
+    assert.equal(turn.coordinator.revokeEvents(['active']).added.size, 0)
+  } finally { finish.resolve() }
+  assert.equal((await done).cancelled, true)
+  assert.equal(turn.submissions.length, 0)
+  assert.deepEqual(turn.coordinator.operatorStatus.recentPaid.map(p => [p.outcome, p.nickname, p.text]), [['revoked', '', '']])
+})
+
 test('first SC deletion while an operator stop is pending is audited exactly once', async t => {
   const started = deferred()
   const stop = deferred()

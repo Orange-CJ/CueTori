@@ -1,7 +1,7 @@
 import { initial, type WorldEvent } from '../contracts/index'
 import type { TraceRecorder } from './TraceRecorder'
 import { ChatCandidates, sameViewer } from './ReplyCandidates'
-import { normalizeEventId } from './types'
+import { normalizeEventId, notify } from './types'
 
 const maxGiftMembers = 64
 const giftPattern = /^送出 (.+) ×(\d+)$/u
@@ -18,6 +18,10 @@ export class InputRegistry {
   private readonly provisional = new WeakMap<WorldEvent, readonly Member[]>()
 
   constructor(private readonly traces: TraceRecorder) {}
+
+  adoptTrace(original: WorldEvent, replacement: WorldEvent): void {
+    notify('input.adopt', () => this.traces.adopt(original, replacement))
+  }
 
   remember(id: string): void {
     this.recent.delete(id)
@@ -86,7 +90,7 @@ export class InputRegistry {
     this.keys.set(merged, keys)
     const member = (e: WorldEvent) => ({ event: e, ...this.arrival(normalizeEventId(e.id)) })
     this.provisional.set(merged, [...(this.provisional.get(first) ?? [member(first)]), member(event)])
-    this.traces.adopt(first, merged)
+    this.adoptTrace(first, merged)
     return merged
   }
 
@@ -119,7 +123,7 @@ export class InputRegistry {
     const absorb = (queued: WorldEvent, incoming: WorldEvent, merged: WorldEvent) => {
       this.seal(queued, reports)
       this.seal(incoming, reports)
-      this.traces.adopt(queued, merged)
+      this.adoptTrace(queued, merged)
       reports.push(() => this.traces.merge(queued, incoming))
     }
     const pack = (queued: WorldEvent, incoming: WorldEvent, older: boolean) => {
@@ -144,7 +148,7 @@ export class InputRegistry {
       effects.push(() => {
         for (const part of parts.slice(0, room)) absorb(queued, part.event, filled)
         this.provisional.delete(incoming)
-        this.traces.adopt(rest[0].event, remainder)
+        this.adoptTrace(rest[0].event, remainder)
       })
       return { merged: filled, remainder, firstRemaining: rest[0], lastMerged: parts[room - 1].received }
     }
