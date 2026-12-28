@@ -69,6 +69,7 @@ async function hostFixture(t: TestContext, granted: PluginCapability[], onFrame:
   const load = (path = configPath, directory = runtime) => PluginHost.load(path, directory, {
     onChat: () => null,
     getStagePlayback: () => [],
+    isPlaying: () => false,
     isAudioReady: () => false,
     count: name => metrics.count(name),
     ...options,
@@ -445,7 +446,7 @@ test('Windows plugins never launch unsupervised when Python is missing', { skip:
   const runtime = await tempDir(t)
   const wiki = await PluginHost.load(undefined, runtime, {
     python, count: name => metrics.count(name), onChat: () => assert.fail(),
-    getStagePlayback: () => [], isAudioReady: () => false,
+    getStagePlayback: () => [], isPlaying: () => false, isAudioReady: () => false,
   })
   t.after(() => wiki.close())
   wiki.start()
@@ -518,7 +519,7 @@ test('built-in wiki opts in per runtime and retires old tools without waking sto
   const runtime = await tempDir(t)
   const load = async (path?: string) => {
     const host = await PluginHost.load(path, runtime, {
-      onChat: () => assert.fail(), getStagePlayback: () => [], isAudioReady: () => false, count() {},
+      onChat: () => assert.fail(), getStagePlayback: () => [], isPlaying: () => false, isAudioReady: () => false, count() {},
     })
     t.after(() => host.close())
     host.start()
@@ -575,7 +576,7 @@ test('built-in preferences fail closed and never commit a failed grant change', 
   const runtime = await tempDir(t)
   const file = join(runtime, 'plugins-builtin.json')
   const load = () => PluginHost.load(undefined, runtime, {
-    onChat: () => assert.fail(), getStagePlayback: () => [], isAudioReady: () => false, count() {},
+    onChat: () => assert.fail(), getStagePlayback: () => [], isPlaying: () => false, isAudioReady: () => false, count() {},
   })
   const host = await load()
   t.after(() => host.close())
@@ -595,9 +596,31 @@ test('built-in preferences fail closed and never commit a failed grant change', 
   assert.match(corrupt.status().errors[0], /plugins-builtin.json/)
 })
 
+test('explicit inputs require the bundled entry, interpreter and complete protections', async t => {
+  const root = await tempDir(t)
+  const path = join(root, 'plugins.json')
+  const voice = { manifest: join(process.cwd(), 'plugins', 'voice-input', 'plugin.json'),
+    grant: ['admin.provide', 'context.provide', 'chat.publish'] }
+  const vision = { manifest: join(process.cwd(), 'plugins', 'vision-input', 'plugin.json'),
+    grant: ['admin.provide', 'context.provide'] }
+  await writeFile(join(root, 'fake.json'), JSON.stringify({
+    id: 'voice-input', entry: 'fake.json', apiVersion: 1, permissions: [],
+  }))
+  await writeFile(path, JSON.stringify({ plugins: [
+    { manifest: 'fake.json', grant: [] }, { ...voice, grant: ['chat.publish'] },
+    { ...vision, adminActions: ['begin'] }, { ...vision, interpreter: 'other' }, voice, vision,
+  ] }))
+  const rejected: number[] = []
+  const loaded = await loadPluginConfig(path, { python: 'my-python', onError: index => rejected.push(index) })
+  assert.deepEqual(rejected, [0, 1, 2, 3])
+  assert.deepEqual(loaded.map(p => [p.builtinInput, p.interpreter]), [['voice', 'my-python'], ['vision', 'my-python']])
+})
+
 test('voice playback edges precede finish even with audio_ready queued during a stalled write', async t => {
+  let playing = false
   const host = await PluginHost.load(undefined, await tempDir(t), {
-    onChat: () => assert.fail(), getStagePlayback: () => [], isAudioReady: () => true, count() {},
+    onChat: () => assert.fail(), getStagePlayback: () => assert.fail(), isPlaying: () => playing,
+    isAudioReady: () => true, count() {},
   })
   let resume!: () => void
   const stalled = new Promise<void>(resolve => { resume = resolve })
@@ -612,9 +635,10 @@ test('voice playback edges precede finish even with audio_ready queued during a 
   await host.control('voice-input', 'enable')
   await until(() => writes.length === 2)
   const finish = host.adminCall('voice-input', 'finish', {})
-  for (let i = 0; i < 100; i++)
-    host.publishStage({ type: 'playback_start', id: 'test', ts: Date.now(), latencyMs: 0 })
-  host.publishStage({ type: 'speech_end', id: 'test', ts: Date.now() })
+  playing = true
+  host.playbackChanged()
+  playing = false
+  host.playbackChanged()
   resume()
   assert.equal((await finish).status, 'ok')
   await until(() => writes.includes('chat.audio_ready'))
@@ -626,7 +650,7 @@ test('vision worker opts in independently, receives Cosy gates and shares one co
     const runtime = await tempDir(t)
     const load = async () => {
       const host = await PluginHost.load(undefined, runtime, {
-        onChat: () => assert.fail(), getStagePlayback: () => [], isAudioReady: () => false, count() {},
+        onChat: () => assert.fail(), getStagePlayback: () => [], isPlaying: () => false, isAudioReady: () => false, count() {},
       })
       t.after(() => host.close())
       host.start()
@@ -697,7 +721,7 @@ test('voice worker is opt-in, isolated from wiki grants and never opens input on
   const id = 'voice-input'
   const load = async () => {
     const host = await PluginHost.load(undefined, runtime, {
-      onChat: () => assert.fail(), getStagePlayback: () => [], isAudioReady: () => true, count() {},
+      onChat: () => assert.fail(), getStagePlayback: () => [], isPlaying: () => false, isAudioReady: () => true, count() {},
     })
     t.after(() => host.close())
     host.start()
@@ -836,8 +860,8 @@ test('PluginHost replies to invalid chat and replay without losing the worker, a
   ])
   assert.deepEqual(admitted, ['plugin:fixture::message'])
   audioReady = true
-  host.publishStage(health)
-  host.publishStage(health)
+  host.audioReady()
+  host.audioReady()
   await until(async () => (await frames()).length >= messages.length + 2)
   await host.close()
   assert.deepEqual((await frames()).filter(frame => frame.type === 'chat.audio_ready'), [{ type: 'chat.audio_ready' }])

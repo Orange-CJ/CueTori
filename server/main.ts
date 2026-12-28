@@ -151,14 +151,17 @@ const summarize = llmKey ? makeSummarizer(llmKey, llmEndpoint, () => coordinator
 
 const tts = new CosyEngine(config, metrics, event => audit.observe('tts', event))
 
-const device = new DeviceSink(
+const device: DeviceSink = new DeviceSink(
   config,
   metrics,
   (event, audience) => coordinator.emit(event, audience),
   event => audit.observe('device', event),
   audit.renderTapPath,
   {
-    onWorkerReady: (pid, count) => audit.onDeviceWorkerReady(pid, count),
+    onWorkerReady: (pid, count) => {
+      pluginHost?.audioReady()
+      audit.onDeviceWorkerReady(pid, count)
+    },
   }
 )
 
@@ -226,12 +229,19 @@ const pluginHost = replay !== null && pluginsConfig === undefined ? null : await
     return null
   },
   getStagePlayback: () => hub!.stagePlaybackSnapshot(),
+  isPlaying: () => device.playing,
   isAudioReady: () => tts.ready && device.ready,
   count: name => metrics.count(name),
   sample: (name, ms) => metrics.sample(name, ms),
 })
 
-if (pluginHost) tts.onGpuBusy = busy => pluginHost.pauseVision(busy)
+if (pluginHost) {
+  device.onPlaybackChange = () => pluginHost.playbackChanged()
+  tts.onGpuBusy = busy => {
+    pluginHost.pauseVision(busy)
+    if (!busy) pluginHost.audioReady()
+  }
+}
 const astra = astraConfig && pluginHost ? new Astra(astraConfig, (pair, signal) => pluginHost.gameFrames(pair, signal),
   name => metrics.count(name), state => {
     if (state === 'ready' || state === 'fallback' || state === 'quota') coordinator.providerChanged()

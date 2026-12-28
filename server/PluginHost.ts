@@ -84,6 +84,7 @@ interface PluginHostOptions extends PluginConfigOptions {
   getToolBlock?: () => PluginStatus['toolBlock']
   onChat: (id: string, chat: PluginChat) => 'invalid_chat' | 'replay_read_only' | null
   getStagePlayback: () => Payload<ServerPayloads, 'control' | 'playback_start'>[]
+  isPlaying: () => boolean
   isAudioReady: () => boolean
   sample?: (name: string, ms: number) => void
   writeTimeoutMs?: number
@@ -338,8 +339,7 @@ export class PluginHost {
       console.error(`plugin.${plugin.id} ready`)
       if (plugin.granted.includes('stage.read')) run.stageQueue.push(this.snapshot())
       if (plugin.builtinInput === 'vision') run.pendingVisionPause = this.visionPaused
-      if (plugin.builtinInput === 'voice')
-        run.pendingVoicePlayback = this.options.getStagePlayback().some(event => event.type === 'playback_start')
+      if (plugin.builtinInput === 'voice') run.pendingVoicePlayback = this.options.isPlaying()
       if (this.options.isAudioReady()) this.notifyAudioReady(plugin, run)
       void this.flushWrites(plugin, run)
       return
@@ -481,26 +481,31 @@ export class PluginHost {
     return tools
   }
 
+  audioReady(): void {
+    if (this.closed || !this.options.isAudioReady()) return
+    for (const plugin of this.plugins) {
+      if (plugin.run?.ready) this.notifyAudioReady(plugin, plugin.run)
+    }
+  }
+
+  playbackChanged(): void {
+    const plugin = this.plugins.find(p => p.builtinInput === 'voice')
+    if (this.closed || !plugin?.run?.ready) return
+    const { run } = plugin
+    // Preserve even a brief start ahead of a queued push-to-talk release.
+    if (run.pendingVoicePlayback) run.voiceStartPending = true
+    run.pendingVoicePlayback = this.options.isPlaying()
+    void this.flushWrites(plugin, run)
+  }
+
   publishStage = (source: Payload<ServerPayloads>): void => {
     if (this.closed) return
-    if (source.type === 'health' && this.options.isAudioReady()) {
-      for (const plugin of this.plugins) {
-        const { run } = plugin
-        if (run !== null && run.ready) this.notifyAudioReady(plugin, run)
-      }
-    }
     const event = projectStage(source)
     if (event === null) return
     const frame: PluginStageFrame = { type: 'stage.event', seq: ++this.seq, event }
     for (const plugin of this.plugins) {
       const { run } = plugin
       if (run === null || !run.ready) continue
-      if (plugin.builtinInput === 'voice' && event.type !== 'caption') {
-        // Preserve a brief start even if playback ends before a blocked write completes.
-        if (run.pendingVoicePlayback) run.voiceStartPending = true
-        run.pendingVoicePlayback = event.type === 'playback_start'
-        void this.flushWrites(plugin, run)
-      }
       if (!plugin.granted.includes('stage.read')) continue
       if (run.stageQueue.length === maxStageQueue) {
         run.stageQueue.length = 0

@@ -39,6 +39,8 @@ export class DeviceSink {
   private onPlayed?: (id: string, ts: number, index?: number) => void
   ready = false
   fillerReady = false
+  onPlaybackChange?: () => void
+  get playing(): boolean { return this.startedTurns.size > 0 }
   get pid(): number {
     return this.worker?.child?.pid ?? 0
   }
@@ -119,13 +121,13 @@ export class DeviceSink {
       const end = this.ends.get(id)
       if (!end) return this.observe(e) // Duplicate or late, diagnostics only.
       this.submitted.delete(id)
-      this.clearTurnTracking(id)
       this.ends.delete(id)
       this.turnWorkers.delete(id)
       // Either observer can synchronously admit another turn, before end() resumes.
       const played = !this.revoked.has(id)
       end.resolve(played)
       if (played) end.onEnded?.()
+      this.clearTurnTracking(id)
       this.observe(e)
       if (played) this.emit({ type: 'speech_end', id, ts })
       return
@@ -136,15 +138,27 @@ export class DeviceSink {
         throw new Error('invalid played frame')
       if (e.index !== undefined && (typeof e.index !== 'number' || !Number.isInteger(e.index) || e.index < 0))
         throw new Error('invalid played index')
+      // A duplicate after ended or a frame for another worker cannot reopen the microphone gate.
+      if (this.turnWorkers.get(e.id) !== source) return this.observe(e)
       const end = this.ends.get(e.id)
       if (end !== undefined) end.progressAt = performance.now()
       const index = typeof e.index === 'number' ? e.index : undefined
-      // Commit the device clock before either observer can synchronously cut the turn.
-      if (this.revoked.has(e.id)) return this.observe(e)
-      this.onPlayed?.(e.id, e.ts, index)
-      this.observe(e)
-      const emotion = this.sentenceEmotions.get(`${e.id}#${index ?? 0}`)
+      // A short fade can start after cutoff was sent. Protect the microphone until the
+      // acknowledgement, without crediting a revoked segment to the turn or stage.
+      const revoked = this.revoked.has(e.id)
+      if (revoked && !this.cutoffs.has(e.id)) return this.observe(e)
       const firstForTurn = !this.startedTurns.has(e.id)
+      const wasPlaying = this.playing
+      this.startedTurns.add(e.id)
+      if (this.startedTurns.size > 128) this.startedTurns.delete(this.startedTurns.values().next().value!)
+      try {
+        if (!revoked) this.onPlayed?.(e.id, e.ts, index)
+      } finally {
+        if (!wasPlaying && this.playing) this.playbackChanged()
+      }
+      this.observe(e)
+      if (revoked) return
+      const emotion = this.sentenceEmotions.get(`${e.id}#${index ?? 0}`)
       const submitted = this.submitted.get(e.id)
       this.submitted.delete(e.id)
       if (firstForTurn && submitted !== undefined) {
@@ -153,8 +167,6 @@ export class DeviceSink {
       }
       const emotionChanged = emotion !== undefined && emotion !== this.turnLastEmotion.get(e.id)
       if (!this.revoked.has(e.id) && (firstForTurn || emotionChanged)) {
-        this.startedTurns.add(e.id)
-        if (this.startedTurns.size > 128) this.startedTurns.delete(this.startedTurns.values().next().value!)
         if (emotion !== undefined) {
           this.turnLastEmotion.set(e.id, emotion)
           if (this.turnLastEmotion.size > 128)
@@ -225,6 +237,7 @@ export class DeviceSink {
         this.cutoffs.delete(id)
         this.turnWorkers.delete(id)
         cutoff.resolve(true)
+        this.clearTurnTracking(id)
         notifyTrace(this.metrics.traces, id, 'cutoff_done')
       }
       const end = this.ends.get(id)
@@ -262,12 +275,18 @@ export class DeviceSink {
     this.ends.forEach(end => end.resolve(false))
     this.ends.clear()
     this.sentenceEmotions.clear()
-    this.startedTurns.clear()
     this.turnLastEmotion.clear()
     this.submitted.clear()
+    if (this.playing) {
+      this.startedTurns.clear()
+      this.playbackChanged()
+    }
+  }
+  private playbackChanged(): void {
+    notify('device.playback', () => this.onPlaybackChange?.())
   }
   private clearTurnTracking(id: string): void {
-    this.startedTurns.delete(id)
+    if (this.startedTurns.delete(id) && !this.playing) this.playbackChanged()
     this.turnLastEmotion.delete(id)
     const prefix = `${id}#`
     for (const key of this.sentenceEmotions.keys()) {
@@ -399,10 +418,10 @@ export class DeviceSink {
   async cutoff(id: string): Promise<boolean> {
     const previous = this.cutoffs.get(id)
     if (previous) return previous.promise
+    // Keep the playback gate active until the worker confirms cutoff or exits.
     this.revoked.add(id)
     this.waiters.splice(0).forEach(wake => wake())
     this.submitted.delete(id)
-    this.clearTurnTracking(id)
     if (this.revoked.size > 128) this.revoked.delete(this.revoked.values().next().value!)
     const owner = this.turnWorkers.get(id)
     if (!this.ready || this.worker === null || (owner && owner !== this.worker)) return false

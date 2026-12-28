@@ -13,7 +13,7 @@ async function startWiki(t: TestContext, manifest: string) {
   const dir = await mkdtemp(join(tmpdir(), 'vtuber-wiki-'))
   const host = await PluginHost.load(join('plugins', 'meme-wiki', manifest), dir, {
     onChat: () => assert.fail('wiki may not publish chat'),
-    getStagePlayback: () => [], isAudioReady: () => true, count: () => {},
+    getStagePlayback: () => [], isPlaying: () => false, isAudioReady: () => true, count: () => {},
   })
   t.after(async () => {
     await host.close()

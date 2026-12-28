@@ -63,6 +63,26 @@ test('tracing includes same-emotion playout and only acknowledges a real cutoff 
   assert.equal(steps.at(-1)?.code, 'cutoff_done')
 })
 
+test('a fading first segment still gates input until cutoff, without a turn or stage acknowledgement', async () => {
+  const worker = Object.create(WorkerProcess.prototype)
+  worker.send = async () => {}
+  const events: (string | boolean)[] = []
+  const sink = new DeviceSink(makeDummyConfig(), new Metrics(), e => events.push(e.type))
+  sink['worker'] = worker
+  sink.bindPlayback(() => events.push('played'))
+  sink.onPlaybackChange = () => events.push(sink.playing)
+  await sink['receive'](worker, { type: 'ready' })
+  sink['claimTurn']('fade', worker)
+  const frame = { type: 'played', id: 'fade', ts: 1, latencyMs: 0 }
+  const stop = sink.cutoff('fade')
+  await sink['receive'](worker, frame)
+  assert.deepEqual(events, [true])
+  await sink['receive'](worker, { type: 'cutoff_done', id: 'fade' })
+  assert.ok(await stop)
+  await sink['receive'](worker, frame)
+  assert.deepEqual(events, [true, false])
+})
+
 test('a played observer can cut the turn only after the segment was acknowledged', async () => {
   const worker = Object.create(WorkerProcess.prototype)
   worker.send = async () => {}
@@ -74,6 +94,7 @@ test('a played observer can cut the turn only after the segment was acknowledged
     }
   })
   sink['worker'] = worker
+  sink['claimTurn']('turn', worker)
   sink.bindPlayback((_id, _ts, index) => order.push('played ' + index))
   await sink['receive'](worker, { type: 'ready' })
   await sink['receive'](worker, { type: 'played', id: 'turn', index: 1, ts: Date.now(), latencyMs: 0 })
@@ -119,6 +140,8 @@ test('stage failures leave valid device frames and playout progress intact', asy
   const ended = sink.end('test')
   await sink['receive'](worker, { type: 'ended', id: 'test', ts: 2 })
   assert.ok(await ended)
+  await sink['receive'](worker, { type: 'played', id: 'test', index: 0, ts: 3, latencyMs: 0 })
+  assert.equal(sink.playing, false)
   assert.deepEqual(frames, ['FILLER_TRIGGER', 'envelope', 'playback_start', 'speech_end'])
   assert.deepEqual(errors.mock.calls.map(call => call.arguments[0]),
     ['device.FILLER_TRIGGER', 'device.envelope', 'device.playback_start'])

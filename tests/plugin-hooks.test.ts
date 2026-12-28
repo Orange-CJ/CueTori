@@ -202,7 +202,7 @@ test('real wiki admin writes only an isolated copy, validates before save and up
   const initial = await readFile(seed, 'utf8')
   const original = JSON.parse(initial)
   const load = (runtime: string) => PluginHost.load(join(dir, 'plugins.json'), runtime, {
-    onChat: () => assert.fail(), getStagePlayback: () => [], isAudioReady: () => false, count() {},
+    onChat: () => assert.fail(), getStagePlayback: () => [], isPlaying: () => false, isAudioReady: () => false, count() {},
   })
   const host = await load(dir)
   const second = await load(join(dir, 'other runtime'))

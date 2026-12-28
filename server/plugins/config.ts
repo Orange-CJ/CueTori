@@ -83,15 +83,16 @@ async function readOptOuts(runtime: string, stem: string): Promise<string[] | nu
 }
 
 export async function loadPluginConfig(
-  path: string, options: { onError?: (index: number, error: unknown) => void } = {},
+  path: string, options: { python?: string; onError?: (index: number, error: unknown) => void } = {},
 ): Promise<PluginDefinition[]> {
-  return parsePluginConfig(dirname(path), await readJson(path), options.onError)
+  return parsePluginConfig(dirname(path), await readJson(path), options.onError, options.python)
 }
 
 async function parsePluginConfig(
-  directory: string, config: unknown, onError?: (index: number, error: unknown) => void,
+  directory: string, config: unknown, onError?: (index: number, error: unknown) => void, python?: string,
 ): Promise<PluginDefinition[]> {
   if (!isRecord(config) || !Array.isArray(config.plugins)) throw new Error('plugin config requires a plugins array')
+  const project = await realpath(projectRoot)
   const definitions = new Map<string, PluginDefinition>()
   for (const [index, item] of (config.plugins as unknown[]).entries()) {
     try {
@@ -101,10 +102,6 @@ async function parsePluginConfig(
         throw new Error('unknown plugin config field')
       const manifestFile = item.manifest.trim()
       if (!manifestFile) throw new Error('plugin config requires a manifest path')
-      const { interpreter = process.execPath } = item
-      if (typeof interpreter !== 'string') throw new Error('invalid plugin interpreter')
-      const command = interpreter.trim()
-      if (!command) throw new Error('invalid plugin interpreter')
       const manifestPath = await realpath(resolve(directory, manifestFile))
       const manifest = await readJson(manifestPath)
       if (!isRecord(manifest) || typeof manifest.id !== 'string' || !pluginIdPattern.test(manifest.id) ||
@@ -128,8 +125,25 @@ async function parsePluginConfig(
         throw new Error('adminActions allowlist requires admin.provide')
       const tools = granted.includes('tool.provide') ? manifestTools(id, manifest.tools, item.tools) : undefined
       const admin = granted.includes('admin.provide') ? manifestAdmin(manifest.admin, item.adminActions) : undefined
+      // A reserved ID alone must never opt a custom process into trusted input or shared data.
+      const input = builtinInputs.find(spec => id === spec.id ||
+        !relative(resolve(project, 'plugins', spec.id, 'index.py'), entry))
+      const interpreter = item.interpreter === undefined ? (input ? pluginPython(python) : process.execPath) : item.interpreter
+      if (typeof interpreter !== 'string' || !interpreter.trim()) throw new Error('invalid plugin interpreter')
+      const command = interpreter.trim()
+      if (input) {
+        const expected = resolve(project, 'plugins', input.id)
+        if (id !== input.id || relative(resolve(expected, 'plugin.json'), manifestPath) ||
+            relative(resolve(expected, 'index.py'), entry) || command !== pluginPython(python))
+          throw new Error('invalid bundled input entry or interpreter')
+        if (granted.length !== input.grant.length || !input.grant.every(g => granted.includes(g)) ||
+            !admin || admin.actions.length !== input.adminActions.length ||
+            !input.adminActions.every(a => admin.actions.includes(a)))
+          throw new Error('bundled input requires its complete permissions and admin actions')
+      }
       definitions.set(id, {
         id, root, entry, interpreter: command, granted, ...(tools ? { tools } : {}), ...(admin ? { admin } : {}),
+        ...(input ? { builtinInput: input.kind } : {}),
       })
     } catch (error) {
       console.error(`plugin.config[${index}]`, String(error))
@@ -148,16 +162,19 @@ function pluginPython(python = 'python'): string {
   return /[\\/]/.test(python) ? resolve(projectRoot, python) : python
 }
 
+const builtinInputs = [
+  { kind: 'voice', id: 'voice-input', grant: ['context.provide', 'chat.publish', 'admin.provide'],
+    adminActions: ['status', 'begin', 'pulse', 'finish', 'cancel'] },
+  { kind: 'vision', id: 'vision-input', grant: ['context.provide', 'admin.provide'],
+    adminActions: ['status', 'windows', 'begin', 'stop'] },
+] as const
+
 async function loadBuiltinInput(kind: 'voice' | 'vision', runtime: string, disabled: Set<string>, python: string): Promise<PluginDefinition> {
-  const root = await realpath(projectRoot)
-  const id = kind + '-input'
-  const [input] = await parsePluginConfig(root, { plugins: [{
-    manifest: `plugins/${id}/plugin.json`, interpreter: pluginPython(python),
-    grant: kind === 'voice' ? ['context.provide', 'chat.publish', 'admin.provide'] : ['context.provide', 'admin.provide'],
-    adminActions: kind === 'voice' ? ['status', 'begin', 'pulse', 'finish', 'cancel'] : ['status', 'windows', 'begin', 'stop'],
-  }] }, (_, error) => { throw error })
-  if (input.id !== id || relative(root, input.entry) !== ['plugins', id, 'index.py'].join(sep))
-    throw new Error(`内置插件 ${id} 入口无效`)
+  const { id, grant, adminActions } = builtinInputs.find(spec => spec.kind === kind)!
+  const [input] = await parsePluginConfig(projectRoot, { plugins: [{
+    manifest: `plugins/${id}/plugin.json`, grant, adminActions,
+  }] }, (_, error) => { throw error }, python)
+  if (input.builtinInput !== kind) throw new Error(`内置插件 ${id} 入口无效`)
   disabled.add(id)
   const file = inputStems.get(id) + '.json'
   try {
@@ -167,7 +184,7 @@ async function loadBuiltinInput(kind: 'voice' | 'vision', runtime: string, disab
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
   }
-  return { ...input, builtinInput: kind }
+  return input
 }
 
 async function loadBuiltinWiki(runtime: string, disabled: Set<string>): Promise<PluginDefinition> {
@@ -255,6 +272,7 @@ export async function loadPluginSettings(path: string | undefined, runtime: stri
     const canonical = process.platform === 'win32' ? physical.toLowerCase() : physical
     stem = stateStem(canonical)
     const entries = await loadPluginConfig(physical, {
+      python: options.python,
       onError(index, error) {
         options.count('plugin.config.failed')
         errors.push(`第 ${index + 1} 项 · ${configError(error)}`)

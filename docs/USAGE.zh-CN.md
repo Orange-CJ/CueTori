@@ -335,7 +335,7 @@ BliveChat 与 Web 直连共用聚合窗口、回复优先级和抢占限频。�
 
 [插件接入指南](PLUGIN-HOOKS.zh-CN.md)包含事件订阅与过滤、模型请求前补充资料、具名工具调用与结果回传，以及默认关闭的 `POST /v1/events`。可选清单 `plugins/meme-wiki/with-tools.json` 授予两个查询工具，模型主动调用会多一次请求。原 V1 插件可沿用原有权限和握手。
 
-加 `--plugins-config <文件>` 时仅加载指定清单，保留清单授权和原有开关记录。下面用独立端口和运行目录加载两个示例。启动前按上面的环境准备完成候选配置所需的模型和音色。
+加 `--plugins-config <文件>` 时仅加载指定清单，保留清单授权和原有开关记录。显式加载随包语音、视觉时须保留[完整输入保护](PLUGIN-HOOKS.zh-CN.md#协议与授权)。下面用独立端口和运行目录加载两个示例。启动前按上面的环境准备完成候选配置所需的模型和音色。
 
 ```powershell
 npm run dev -- --config config.local.json --runtime-dir runtime/plugin-v1 --port 18787 --plugins-config plugins/examples/plugins.json
