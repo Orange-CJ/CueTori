@@ -1,5 +1,5 @@
 import { pluginIdentifierPattern } from './chatIdentity'
-import type { EmotionTag, ExternalChatEvent, WorldEvent } from './wire'
+import type { EmotionTag, ExternalChatEvent, ToolArguments, WorldEvent } from './wire'
 
 export const pluginApiVersion = 1
 export const pluginCapabilities = [
@@ -58,16 +58,11 @@ export type PluginChat = ExternalChatEvent['payload']
 
 // No raw platform payload, viewer ID, history, persona or credentials cross these hooks.
 export type PluginEvent = Pick<WorldEvent, 'source' | 'id' | 'ts' | 'nickname' | 'text' | 'tags' | 'intensity'>
-export type PluginArguments = Record<string, string | number | boolean>
-export interface PluginTool {
-  name: string
-  description: string
-  parameters: Record<string, { type: 'string' | 'number' | 'boolean'; description: string }>
-}
+export type { ToolArguments as PluginArguments, ToolDefinition as PluginTool } from './wire'
 export type PluginRequest =
   | { type: 'event.filter'; event: PluginEvent }
   | { type: 'context.request'; text: string; tags: WorldEvent['tags'] }
-  | { type: 'tool.call'; name: string; arguments: PluginArguments }
+  | { type: 'tool.call'; name: string; arguments: ToolArguments }
   | { type: 'admin.call'; action: string; payload?: unknown }
 export type PluginResult =
   | { type: 'event.result'; action: 'pass' | 'drop' }

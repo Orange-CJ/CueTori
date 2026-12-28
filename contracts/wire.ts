@@ -17,6 +17,12 @@ export interface Message {
   role: 'system' | 'user' | 'assistant'
   content: string
 }
+export type ToolArguments = Record<string, string | number | boolean>
+export interface ToolDefinition {
+  name: string
+  description: string
+  parameters: Record<string, { type: 'string' | 'number' | 'boolean'; description: string }>
+}
 export interface Usage {
   prompt_tokens?: number
   completion_tokens?: number

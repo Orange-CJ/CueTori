@@ -12,7 +12,8 @@ import { ExternalEvents, externalTokens } from '../server/ExternalEvents'
 import { Metrics } from '../server/Metrics'
 import { loadPluginConfig, PluginHost } from '../server/PluginHost'
 import { PluginRPC } from '../server/PluginRPC'
-import { manifestTools, ToolRound } from '../server/PluginTools'
+import { manifestTools } from '../server/PluginTools'
+import { ToolRound } from '../server/ModelTools'
 import { StandaloneWSServer } from '../server/StandaloneWSServer'
 import { sanitizeChildEnv } from '../server/types'
 import { observedWindow } from './fixtures/turn'
@@ -57,6 +58,21 @@ test('RPC completes even when sample throws and timeout counting rejects', async
   t.mock.timers.tick(40)
   assert.equal(await expired, null)
   assert.equal(rpc.next(), undefined)
+})
+
+test('tool results stay bound to their original grants while sibling calls finish', async () => {
+  let enabled = true
+  const round = new ToolRound([
+    { name: 'first', description: 'first', parameters: {}, available: () => enabled, async invoke() { return 'old' } },
+    { name: 'second', description: 'second', parameters: {}, async invoke() { await Promise.resolve(); enabled = false; return 'new' } },
+  ])
+  round.addNativeCall('a', 'first', '{}')
+  round.addNativeCall('b', 'second', '{}')
+  const messages = await round.continue([], new AbortController().signal)
+  assert.deepEqual(messages.slice(1), [
+    { role: 'tool', tool_call_id: 'a', content: '{"error":"unavailable"}' },
+    { role: 'tool', tool_call_id: 'b', content: '{"untrustedPluginData":"new"}' },
+  ])
 })
 
 test('admin RPC leaves room for live hooks, checks replies and expires at 2000 ms', async t => {

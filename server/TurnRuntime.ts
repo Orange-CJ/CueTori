@@ -29,7 +29,8 @@ type ContextBinding = {
 export type CoordinatorDeps = ContextBinding & RuntimeDeps
 
 interface RuntimeDeps extends Omit<OperatorDeps, 'context' | 'flushMemory'>,
-  Pick<TurnDeps, 'device' | 'tts' | 'replyProvider' | 'plugins' | 'idleIntervalOverrideMs' | 'shutdownSignal' | 'beforeEvent'> {
+  Pick<TurnDeps, 'device' | 'tts' | 'replyProvider' | 'idleIntervalOverrideMs' | 'shutdownSignal' | 'beforeEvent'> {
+  plugins?: Required<Pick<TurnDeps, 'references' | 'modelTools'>> | null
   config: Config
   metrics: Metrics
   diagnostics?: boolean
@@ -77,7 +78,9 @@ export class TurnRuntime extends TurnCoordinator<OperatorHub> {
       getLlmKey: input.getLlmKey ?? (() => llmApiKey(config)),
       metrics: input.diagnostics === false ? silentDiagnostics(metrics.faults) : metrics,
       context, shutdownSignal, tts: input.tts, device: input.device, voices: input.voices,
-      beforeEvent: input.beforeEvent, plugins: input.plugins, replyProvider: input.replyProvider,
+      beforeEvent: input.beforeEvent, replyProvider: input.replyProvider,
+      references: input.plugins?.references.bind(input.plugins),
+      modelTools: input.plugins?.modelTools.bind(input.plugins),
       idleIntervalOverrideMs: input.idleIntervalOverrideMs,
       observe: input.observe ?? (() => {}),
     }, {

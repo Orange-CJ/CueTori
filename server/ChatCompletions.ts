@@ -1,6 +1,6 @@
 import type { Settings } from '../contracts/index'
 import { chatProfile, type LlmEndpoint } from './LlmEndpoint'
-import { toolSchema, type CompletionMessage, type ModelTool } from './PluginTools'
+import { toolSchema, type CompletionMessage, type ModelTool } from './ModelTools'
 
 function generationOptions(profile: ReturnType<typeof chatProfile>, settings: Readonly<Settings>) {
   const { thinking, temperature, top_p } = settings

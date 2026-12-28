@@ -4,7 +4,7 @@ import type { ContextManager, PromptSources } from '../ContextManager'
 import type { LlmEndpoint } from '../LlmEndpoint'
 import type { TurnDiagnostics } from './diagnostics'
 import type { PlaybackDevice, PlaybackSession } from '../PlaybackSession'
-import type { ModelTool } from '../PluginTools'
+import type { ModelTool } from '../ModelTools'
 import type { AttachProviderSession, BeforeEvent, Prompt, RequestProgress, SentenceEngine, StreamEngine, Submit } from '../types'
 import type { Decision } from '../ReplyCandidates'
 
@@ -29,10 +29,8 @@ export interface TurnDeps {
   config: PlaybackConfig & { cosyBufferSeconds: number; blockedWords: string[]; blockedReply: string; idleTopics: string[] }
   metrics: TurnDiagnostics
   context: ContextManager
-  plugins?: {
-    references(input: WorldEvent, signal: AbortSignal): Promise<string[] | undefined>
-    modelTools(): ModelTool[]
-  } | null
+  references?: (input: WorldEvent, signal: AbortSignal) => Promise<string[] | undefined>
+  modelTools?: () => ModelTool[]
   tts: TtsWorker
   device: PlaybackDevice
   voices: readonly string[]
@@ -76,7 +74,7 @@ export interface ReplyHost extends PlaybackHost {
   settled(turn: ActiveTurn, outcome: PaidOutcome | 'retry'): void
 }
 
-export type ReplyDeps = Pick<TurnDeps, 'config' | 'tts' | 'context' | 'plugins' | 'metrics' | 'observe'
+export type ReplyDeps = Pick<TurnDeps, 'config' | 'tts' | 'context' | 'references' | 'modelTools' | 'metrics' | 'observe'
   | 'replyProvider' | 'endpoint'>
 
 export interface ReplyContext {

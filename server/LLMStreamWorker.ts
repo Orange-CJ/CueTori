@@ -12,7 +12,7 @@ import { chatProfile, llmToolsEnabled, type LlmEndpoint } from './LlmEndpoint'
 export type { LlmEndpoint } from './LlmEndpoint'
 import { notify, SummaryAuthError, SummaryUnavailable, type ChatPair, type Prompt, type RequestProgress, type StreamEngine } from './types'
 import { parseRetryAfterMs } from './retryAfter'
-import { ToolRound, sumUsage, type CompletionMessage, type ModelTool } from './PluginTools'
+import { ToolRound, sumUsage, type CompletionMessage, type ModelTool } from './ModelTools'
 const PRE_SOCKET_ECONNRESET_RETRY_DELAYS_MS = [250, 500, 1000] as const
 // Speech often outlasts Node's 5 s free-socket timeout. Keep a small pool across turns
 // without changing other HTTPS users or replacing a custom global proxy agent.

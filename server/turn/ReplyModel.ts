@@ -112,12 +112,13 @@ export class ReplyModel {
       const key = this.host.requestKey()
       const { replyProvider } = this.deps
       if (!key && !replyProvider) return notifyTrace(traces, decision.id, 'no_key')
-      const plugins = decision.kind === 'idle' ? null : this.deps.plugins
-      if (plugins) notifyTrace(traces, decision.id, 'references')
-      const references = plugins ? await plugins.references(decision.selected, modelAbort.signal) : undefined
+      const lookup = decision.kind === 'idle' ? undefined : this.deps.references
+      if (lookup) notifyTrace(traces, decision.id, 'references')
+      const references = lookup ? await lookup(decision.selected, modelAbort.signal) : undefined
       if (modelAbort.signal.aborted) return
-      if (plugins) notifyTrace(traces, decision.id, 'references_done')
-      const tools = !replyProvider && plugins && llmToolsEnabled(this.llmEndpoint, snapshot.thinking) ? plugins.modelTools() : []
+      if (lookup) notifyTrace(traces, decision.id, 'references_done')
+      const tools = decision.kind !== 'idle' && !replyProvider && llmToolsEnabled(this.llmEndpoint, snapshot.thinking)
+        ? this.deps.modelTools?.() ?? [] : []
       const peers = this.host.refreshInputs(turn)
       if (modelAbort.signal.aborted) return
       const prompt = this.deps.context.assemble(

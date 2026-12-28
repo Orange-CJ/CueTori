@@ -14,7 +14,7 @@ import {
   loadPluginSettings, supervisorError, supervisorPython,
   type PluginConfigOptions, type PluginDefinition, type PluginPreferences,
 } from './plugins/config'
-import type { ModelTool } from './PluginTools'
+import type { ModelTool } from './ModelTools'
 import { WorkerProcess } from './WorkerProcess'
 import { isRecord, normalizeEventId } from './types'
 
