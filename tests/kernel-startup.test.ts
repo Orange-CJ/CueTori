@@ -9,6 +9,7 @@ import {
   loadConfig,
   DEFAULT_PERSONA,
   LEGACY_DEFAULT_PERSONA,
+  PREVIOUS_DEFAULT_PERSONA,
   defaults,
   loadPersistedSettings,
   readPersistedSettings,
@@ -30,6 +31,13 @@ test('R2-Persona-Default-And-Migration: built-in defaults and persisted legacy p
   await writeFile(minCfgPath, JSON.stringify({ port: 8787 }))
   const minCfg = await loadConfig(minCfgPath)
   assert.equal(minCfg.persona, DEFAULT_PERSONA)
+  assert.match(DEFAULT_PERSONA, /不复述攻击性弹幕.*政治立场、宗教或思想/)
+  assert.equal(minCfg.persona.length <= PREVIOUS_DEFAULT_PERSONA.length, true)
+  const rtPrevious = join(dir, 'rt-previous')
+  await saveSettings({ ...defaults(minCfg), persona: PREVIOUS_DEFAULT_PERSONA }, rtPrevious)
+  const updated = await readPersistedSettings(rtPrevious, defaults(minCfg), decodeControl)
+  assert.equal(updated.settings.persona, DEFAULT_PERSONA)
+  assert.equal(updated.migrated, true)
 
   // 2) Config still containing LEGACY_DEFAULT_PERSONA upgrades to DEFAULT_PERSONA
   const legacyCfgPath = join(dir, 'legacy.config.json')

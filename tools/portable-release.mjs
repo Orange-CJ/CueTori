@@ -13,6 +13,15 @@ export function portableVersion(pkg, lock) {
   return version
 }
 
+// Re-review the public example before updating this pin. Never derive it during a build.
+export const portableConfigSha256 = 'b29fcf1720f02f0eb0ca76d8364bdb8f9226e63803d7d01f28bbe4de5d4a343f'
+
+export function portableConfigText(config) {
+  const example = { ...config }
+  for (const key of ['ttsModel', 'cosyPrompt']) example[key] = '../../data/' + example[key]
+  return JSON.stringify(example, null, 2) + '\n'
+}
+
 // Inspect the ZIP before extraction. Windows may silently collapse duplicate members.
 // Only directories implied by the staged files are allowed. Directory entries are optional.
 export function checkZipMembers(listing, files) {
