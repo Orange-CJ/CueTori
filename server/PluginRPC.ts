@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { notify } from './types'
 import { pluginIdentifierPattern, type PluginHostFrame, type PluginRequest, type PluginResult } from '../contracts/plugin'
 
 const expected = {
@@ -52,7 +53,9 @@ export class PluginRPC {
     private readonly flush: () => void,
     private readonly count: (name: string) => void,
     private readonly sample: (name: string, ms: number) => void,
-  ) {}
+  ) {
+    this.count = name => notify(name, () => count(name))
+  }
 
   request(request: PluginRequest, signal?: AbortSignal): Promise<PluginResult | { type: 'admin.busy' } | null> {
     if (signal?.aborted) return Promise.resolve(null)
@@ -82,9 +85,9 @@ export class PluginRPC {
         if (admin) this.adminInFlight--
         const queued = queue.indexOf(frame)
         if (queued !== -1) queue.splice(queued, 1)
-        if (reply || timedOut) this.sample(frame.type, performance.now() - started)
-        if (timedOut) this.count(frame.type + '.timeout')
         resolve(reply)
+        if (reply || timedOut) notify(frame.type, () => this.sample(frame.type, performance.now() - started))
+        if (timedOut) this.count(frame.type + '.timeout')
       }
       this.pending.set(requestId, { frame, finish })
       if (admin) this.adminInFlight++

@@ -43,6 +43,22 @@ test('admin grants require a valid manifest and can only narrow its actions', as
   for (const bad of [[], ['other'], ['read', 'read'], 'read']) assert.equal(await load(admin, bad), undefined)
 })
 
+test('RPC completes even when sample throws and timeout counting rejects', async t => {
+  t.mock.method(console, 'error', () => {})
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const rpc = new PluginRPC(() => {}, async () => { throw Error('count') }, () => { throw Error('sample') })
+  const lookup = () => rpc.request({ type: 'context.request', text: 'query', tags: [] })
+  const pending = lookup()
+  const frame = rpc.next()
+  assert.ok(frame?.type === 'context.request')
+  rpc.receive(frame.requestId, { type: 'context.result', entries: ['answer'] })
+  assert.deepEqual(await pending, { type: 'context.result', entries: ['answer'] })
+  const expired = lookup()
+  t.mock.timers.tick(40)
+  assert.equal(await expired, null)
+  assert.equal(rpc.next(), undefined)
+})
+
 test('admin RPC leaves room for live hooks, checks replies and expires at 2000 ms', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const rpc = new PluginRPC(() => {}, () => {}, () => {})
