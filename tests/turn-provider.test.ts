@@ -541,6 +541,35 @@ test('a disconnect does not bypass Astra quota', async t => {
   assert.equal(start.mock.callCount(), 1)
 })
 
+test('Astra cancellation retains account quota until reset across worker retirement', async t => {
+  const { astra, start, ready, turn } = await setupAstra(t)
+  const old = start.mock.calls[0].this as WorkerProcess
+  const abort = new AbortController()
+  const stream = astra.stream([{ role: 'system', content: 'host' }], 'hi', abort.signal, () => {}, () => {}, () => true)
+  assert.equal((await stream.next()).value?.type, 'text')
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const resetsAt = Math.ceil(now / 1000) + 3600
+  await old['onLine']({ method: 'account/rateLimits/updated',
+    params: { rateLimits: { primary: { usedPercent: 100, resetsAt } } } })
+  abort.abort()
+  await stream.return(undefined)
+  assert.equal(astra.state, 'quota')
+  assert.equal(astra.reload('host'), false)
+  const wait = resetsAt * 1000 - now
+  const earliest = performance.now() + wait
+  const wake = astra.recover('host')
+  assert.ok(wake >= earliest && wake <= performance.now() + wait)
+  await turn('host', 'unavailable')
+  assert.equal(start.mock.callCount(), 1)
+  now = resetsAt * 1000
+  const warmed = new Promise<void>(resolve => { ready.notify = resolve })
+  astra.recover('host')
+  await warmed
+  assert.equal(start.mock.callCount(), 2)
+  await turn()
+})
+
 for (const phase of ['frames', 'playback', 'unrelated']) {
   test('Astra implicit sources after shared history eviction: ' + phase, async t => {
     let onFrames: (() => void) | undefined

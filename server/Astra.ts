@@ -332,12 +332,13 @@ export class Astra {
   invalidate() { this.warmupRevision++ }
 
   get ready(): boolean { return this.state === 'ready' }
+  private get retryAt(): number { return Math.max(this.blockedUntil, this.quotaUntil) }
 
   // Called only with work waiting and no usable HTTP fallback. A warmup notifies
   // the scheduler on completion. While rate-limited, wake at the next retry instead.
   recover(persona: string): number {
     if (this.closed || this.warming || this.ready) return Infinity
-    const wait = Math.max(this.blockedUntil, this.connection?.exhaustedUntil ?? 0) - Date.now()
+    const wait = this.retryAt - Date.now()
     if (wait > 0) return performance.now() + wait
     this.retire()
     void this.warm(persona)
@@ -346,7 +347,7 @@ export class Astra {
 
   get state(): AstraStatus['state'] {
     if (this.closed) return 'off'
-    if (Math.max(this.quotaUntil, this.connection?.exhaustedUntil ?? 0) > Date.now()) return 'quota'
+    if (this.quotaUntil > Date.now()) return 'quota'
     if (this.warming) return 'warming'
     return this.connection && !this.connection.disconnected ? 'ready' : 'fallback'
   }
@@ -371,9 +372,9 @@ export class Astra {
   }
 
   private fail(error: unknown) {
-    const quota = error instanceof Limit || (this.connection?.exhaustedUntil ?? 0) > Date.now()
-    this.blockedUntil = Math.max(this.connection?.exhaustedUntil ?? 0, Date.now() + (quota ? 300000 : 30000))
-    if (quota) this.quotaUntil = this.blockedUntil
+    const quota = error instanceof Limit || this.quotaUntil > Date.now()
+    if (quota) this.quotaUntil = Math.max(this.quotaUntil, Date.now() + 300000)
+    else this.blockedUntil = Date.now() + 30000
     this.countMetric(quota ? 'astra.quota' : 'astra.unavailable')
     if (!quota && error instanceof Error && error.message === 'timeout') this.countMetric('astra.timeout')
     console.warn('astra.fallback', quota ? 'quota' : error instanceof Error &&
@@ -383,9 +384,9 @@ export class Astra {
   }
 
   async warm(persona: string) {
-    if (this.closed || this.warming || Date.now() < this.blockedUntil) return
+    if (this.closed || this.warming || Date.now() < this.retryAt) return
     if (this.connection) {
-      if (!this.connection.disconnected || this.connection.exhaustedUntil > Date.now()) return
+      if (!this.connection.disconnected) return
       this.retire()
     }
     this.warming = true
@@ -396,8 +397,10 @@ export class Astra {
       await this.retiring
       if (this.closed) return
       const c = this.connection = new Connection(this.options, source => {
-        // Late events from a replaced worker must not change the new session's badge.
-        if (this.connection === source && !this.warming) this.notify()
+        // Account quota survives cancellation and worker retirement. Ignore late updates from old workers.
+        if (this.connection !== source) return
+        this.quotaUntil = Math.max(this.quotaUntil, source.exhaustedUntil)
+        if (!this.warming) this.notify()
       })
       await c.initialize()
       for (const game of [false, true]) {
