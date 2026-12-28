@@ -523,6 +523,7 @@ test('invalid tool selection never executes a call or leaks unfinished text on E
     'data: ' + JSON.stringify({ choices: [{ delta: { content, tool_calls }, finish_reason }] }) + '\n\ndata: [DONE]\n\n'
   const cases = ['data: "只说半句"\n\n', frame('未完成', 'stop'), frame('字'.repeat(8193), 'tool_calls')]
   const fragment = 'data: ' + JSON.stringify({ choices: [{ delta: { tool_calls } }] }) + '\n\n'
+  cases.push('data: ' + JSON.stringify({ content: '草稿', tool_calls }) + '\n\n' + frame('', 'tool_calls'))
   cases.push('data: "我查一下。"\n\n' + fragment + 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n')
   cases.push('data: "前言\n\ndata: ' + JSON.stringify({ choices: [{ delta: {
     content: '结束"。', tool_calls: [{ ...tool_calls[0], id: 'first' }],

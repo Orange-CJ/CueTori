@@ -17,13 +17,26 @@ type Call = {
   id: string; type: 'function'; function: { name: string; arguments: string }
   extra_content?: { google: { thought_signature: string } }
 }
-// An unsolicited call may carry provisional prose in the same choice.
-export function requestsTools(frame: unknown): boolean {
-  const choice = record(frame) && Array.isArray(frame.choices) ? frame.choices[0] : frame
-  if (!record(choice)) return false
-  const delta = choice.delta ?? choice.message ?? choice
-  const calls = record(delta) ? delta.tool_calls : undefined
-  return choice.finish_reason === 'tool_calls' || (calls != null && (!Array.isArray(calls) || calls.length > 0))
+
+function hasCalls(part: unknown) {
+  return record(part) && part.tool_calls != null && (!Array.isArray(part.tool_calls) || part.tool_calls.length > 0)
+}
+
+// Chat text accepts flat envelopes. Calls must be on the same structured delta/message as the text.
+// Reject shadowed calls too, before a draft can be released or the rest of a batch executed.
+export function observeChatTools(frame: unknown, structured: boolean, round?: ToolRound) {
+  if (!record(frame)) return
+  if (frame.finish_reason === 'tool_calls' || hasCalls(frame) || hasCalls(frame.delta) || hasCalls(frame.message))
+    return 'invalid'
+  const choice = Array.isArray(frame.choices) && frame.choices[0]
+  if (!record(choice)) return
+  if (hasCalls(choice) || (choice.delta != null && hasCalls(choice.message))) return 'invalid'
+  const delta = choice.delta ?? choice.message
+  if (!hasCalls(delta) && choice.finish_reason !== 'tool_calls') return
+  if (!structured || !round) return 'invalid'
+  if (!record(delta) || delta.tool_calls == null) return // A separate tool_calls terminator.
+  if (!Array.isArray(delta.tool_calls) || delta.tool_calls.length > callSlots.length) return 'invalid'
+  return round.observe(delta.tool_calls)
 }
 
 const callSlots = [0, 1, 2, 3]
@@ -48,30 +61,19 @@ export class ToolRound {
 
   // Undefined means no accepted fragment. A placeholder is a real fragment but
   // returns false so repeated empty updates cannot renew the idle timeout.
-  observe(raw: unknown, structured = true): boolean | undefined {
-    if (!record(raw) || !Array.isArray(raw.choices) || this.invalid) return
-    const choice = raw.choices[0]
-    if (!record(choice)) return
-    const delta = choice.delta ?? choice.message
-    if (!record(delta) || delta.tool_calls == null) return
-    // Ignoring an ambiguous fragment could execute only the remaining calls or release a false stop.
-    if (!Array.isArray(delta.tool_calls) || delta.tool_calls.length > callSlots.length ||
-        (!structured && delta.tool_calls.length > 0)) {
-      this.invalid = true
-      return
-    }
-    if (!delta.tool_calls.length) return
+  observe(parts: readonly unknown[]): boolean | undefined {
+    if (this.invalid || !parts.length) return
     const previous = [...this.calls]
-    const reserved = new Set(delta.tool_calls.map(part => record(part) ? part.index : undefined))
+    const reserved = new Set(parts.map(part => record(part) ? part.index : undefined))
     const updated = new Set<number>()
     let advanced = false
-    for (const [position, part] of delta.tool_calls.entries()) {
+    for (const [position, part] of parts.entries()) {
       if (!record(part)) { this.invalid = true; return }
       // A new ID may start a call in a later frame. Keep explicit slots reserved
       // even when their fragments appear later in this same array.
       let index = part.index
       if (index == null) {
-        const single = previous.length === 1 && delta.tool_calls.length === 1
+        const single = previous.length === 1 && parts.length === 1
         if (single && (!part.id || !previous[0][1].id)) index = previous[0][0]
         else if (part.id) {
           index = previous.find(([, call]) => call.id === part.id)?.[0] ??

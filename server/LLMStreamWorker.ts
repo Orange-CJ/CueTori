@@ -12,7 +12,7 @@ import { chatProfile, llmToolsEnabled, type LlmEndpoint } from './LlmEndpoint'
 export type { LlmEndpoint } from './LlmEndpoint'
 import { notify, SummaryAuthError, SummaryUnavailable, type ChatPair, type Prompt, type RequestProgress } from './types'
 import { parseRetryAfterMs } from './retryAfter'
-import { requestsTools, ToolRound, type CompletionMessage } from './ModelTools'
+import { observeChatTools, ToolRound, type CompletionMessage } from './ModelTools'
 import { invalidToolRound, type CompletionSource, type ModelFailure, type StreamEngine, type ToolRequest } from './turn/ModelCompletion'
 const PRE_SOCKET_ECONNRESET_RETRY_DELAYS_MS = [250, 500, 1000] as const
 // Speech often outlasts Node's 5 s free-socket timeout. Keep a small pool across turns
@@ -486,16 +486,15 @@ export class LLMStreamWorker implements StreamEngine {
         const choiceFrame = !embedded && !plain &&
           raw !== null && typeof raw === 'object' && 'choices' in raw && Array.isArray(raw.choices)
         const structured = choiceFrame && !inline.unconfirmed && (!quote || completeQuote) && !partialMarker
-        if (round && finishReason === undefined) {
-          const advanced = round.observe(raw, structured)
-          if (advanced !== undefined) events.push(...flushQuote())
-          if (advanced) this.progress({ type: 'response_progress' })
-        }
         // Only the isolated acceptance runner opts in. Keep raw fields off the UI channel.
         const onUsage = !embedded && !plain ? ctx.onUsage : undefined
         const chunks = normalizeChunk(raw, onUsage)
-        if (!round && finishReason === undefined && chunks[0]?.type !== 'error' && requestsTools(raw))
-          return [invalidToolRound()]
+        if (finishReason === undefined && chunks[0]?.type !== 'error') {
+          const advanced = observeChatTools(raw, structured, round)
+          if (advanced === 'invalid') return [invalidToolRound()]
+          if (advanced !== undefined) events.push(...flushQuote())
+          if (advanced) this.progress({ type: 'response_progress' })
+        }
         for (const event of chunks) {
           if (event.type === 'done') {
             events.push(...flushQuote())
@@ -507,8 +506,7 @@ export class LLMStreamWorker implements StreamEngine {
             }
             if (finishReason === undefined) {
               // A synthetic stop would release provisional tool prose as a final answer.
-              if (round && (!choiceFrame || (event.finishReason === 'tool_calls' && !structured)))
-                return [invalidToolRound()]
+              if (round && !choiceFrame) return [invalidToolRound()]
               finishReason = event.finishReason
               if (round && finishReason === 'tool_calls') this.progress({ type: 'tool_tail' })
             }
@@ -560,8 +558,9 @@ export class LLMStreamWorker implements StreamEngine {
                 if (fromRaw && text.trimStart().startsWith('{')) {
                   let object: unknown
                   try { object = JSON.parse(text) } catch { /* inline object followed by prose */ }
-                  if (object !== undefined) {
-                    events.push(...parse(text, true))
+                  if (record(object)) {
+                    // Bare examples without protocol fields are metadata, never synthetic calls.
+                    if (isProtocolObject(object)) events.push(...parse(text, true))
                     continue
                   }
                 }

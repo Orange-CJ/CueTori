@@ -13,7 +13,7 @@ import { Metrics } from '../server/Metrics'
 import { loadPluginConfig, PluginHost } from '../server/PluginHost'
 import { PluginRPC } from '../server/PluginRPC'
 import { manifestTools } from '../server/PluginTools'
-import { ToolRound } from '../server/ModelTools'
+import { observeChatTools, ToolRound } from '../server/ModelTools'
 import { invokeTools, type ModelTool } from '../server/turn/ModelCompletion'
 import { StandaloneWSServer } from '../server/StandaloneWSServer'
 import { sanitizeChildEnv } from '../server/types'
@@ -412,17 +412,17 @@ test('tool manifest allowlist and argument contract prevent ungranted or invalid
   const call = (index: number, input: unknown, name = 'x__lookup') => ({
     index, id: 'c' + index, type: 'function', function: { name, arguments: JSON.stringify(input) },
   })
-  round.observe({ choices: [{ delta: { tool_calls: [
+  round.observe([
     call(2, { ...args, extra: true }), call(1, { ...args, exact: 'yes' }),
     call(0, args), call(3, args, 'x__other'),
-  ] } }] })
+  ])
   const results = await complete(new AbortController().signal)
   assert.deepEqual(invocations, [args])
   assert.deepEqual(results.slice(1).map(m => JSON.parse(m.content!)), [
     { untrustedPluginData: 'data' }, { error: 'invalid_call' }, { error: 'invalid_call' }, { error: 'invalid_call' },
   ])
   const malformed = new ToolRound([])
-  malformed.observe({ choices: [{ delta: { tool_calls: [call(4, args)] } }] })
+  malformed.observe([call(4, args)])
   assert.throws(() => malformed.selection([]), /invalid tool/)
 })
 
@@ -521,8 +521,8 @@ for (const envelope of ['message', 'delta', 'sequential']) test('unindexed ' + e
     { id: 'three', type: 'function', function: { name: 'wiki__lookup', arguments: '' } },
   ]
   if (envelope === 'sequential') {
-    for (const call of calls) round.observe({ choices: [{ delta: { tool_calls: [call] } }] })
-  } else round.observe({ choices: [{ [envelope]: { tool_calls: calls } }] })
+    for (const call of calls) round.observe([call])
+  } else observeChatTools({ choices: [{ [envelope]: { tool_calls: calls } }] }, true, round)
   const [assistant, ...results] = await complete(new AbortController().signal)
   assert.ok('tool_calls' in assistant)
   assert.equal(assistant.tool_calls[0].function.arguments, '{}')
@@ -540,7 +540,7 @@ test('sparse tool continuations require an index or matching ID before any call 
       name: 'wiki__lookup', description: 'lookup', parameters: { query: { type: 'string', description: 'term' } },
       async invoke(args) { queries.push(String(args.query)); return 'ok' },
     }])
-    const observe = (tool_calls: object[]) => round.observe({ choices: [{ delta: { tool_calls } }] })
+    const observe = (parts: object[]) => round.observe(parts)
     observe([0, 1, 2].map(index => ({
       index, id: 'id' + index, function: { name: 'wiki__lookup', arguments: '{"query":"' + index },
     })))
@@ -558,7 +558,7 @@ test('sparse tool continuations require an index or matching ID before any call 
 
 test('tool fragments only report progress when the call advances', () => {
   const round = new ToolRound([])
-  const observe = (part: object) => round.observe({ choices: [{ delta: { tool_calls: [part] } }] })
+  const observe = (part: object) => round.observe([part])
   assert.equal(observe({ id: 'first', function: { name: 'wiki__lookup' } }), true)
   assert.equal(observe({ id: 'first', function: { arguments: '' } }), false)
   assert.equal(observe({ function: { arguments: '{"query":' } }), true)

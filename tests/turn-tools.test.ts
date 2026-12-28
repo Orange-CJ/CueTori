@@ -108,6 +108,36 @@ test('fragmented tool calls reach the real wiki, only the continuation ends TTS,
   assert.equal(await old.invoke({ query: '行波管' }, new AbortController().signal), null)
 })
 
+for (const enabled of [false, true]) test('Chat rejects ambiguous tool frames before delivery, tools=' + enabled, async t => {
+  const tool_calls = [{ id: 'a', type: 'function', function: { name: 'test__find', arguments: '{}' } }]
+  const draft = { content: '未确认草稿。', tool_calls }
+  const fragments = [
+    { choices: [draft] }, { delta: draft }, { choices: [{ delta: { content: draft.content }, message: draft }] },
+  ]
+  for (const fragment of fragments) {
+    let requests = 0, calls = 0
+    const turn = await setupTurn(t, (req, res) => {
+      req.resume()
+      requests++
+      res.write('data: ' + JSON.stringify(fragment) + '\n\n')
+      finishStream(res)
+    }, {
+      thinking: 'disabled',
+      plugins: {
+        async references() { return [] },
+        modelTools: () => enabled ? [{ name: 'test__find', description: 'find', parameters: {},
+          async invoke() { calls++; return 'data' } }] : [],
+      },
+    })
+    assert.equal((await turn.start()).ok, false)
+    assert.equal(requests, 1)
+    assert.equal(calls, 0)
+    assert.equal(turn.sentences.length, 0)
+    assert.equal(turn.context.getMemorySnapshot().counts.historyCount, 0)
+    assert.doesNotMatch(JSON.stringify(turn.events), /未确认草稿/)
+  }
+})
+
 for (const phase of ['tools_done', 'request', 'transport_error']) {
   test('a tool losing its grant before ' + phase + ' cannot send stale text', async t => {
     let allowed = true, calls = 0
