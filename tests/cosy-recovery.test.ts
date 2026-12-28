@@ -37,6 +37,48 @@ async function cosyFixture(t: TestContext, script: string, timeouts: { readyMs: 
   return { config, metrics, engine, workerEvent, observed, dir }
 }
 
+test('Mandarin guidance only changes synth instructions for the base voice', async t => {
+  const { engine, config, workerEvent, dir } = await cosyFixture(t, `
+import { createInterface } from 'node:readline'
+import { appendFileSync } from 'node:fs'
+const send = x => console.log(JSON.stringify(x))
+send({type:'ready',sampleRate:24000,channels:1})
+for await (const line of createInterface({input:process.stdin})) {
+  const {type,id,index} = JSON.parse(line)
+  if (type !== 'synth') continue
+  appendFileSync(process.argv[2], line + '\\n')
+  send({type:'pcm',id,index,sampleCount:32,data:Buffer.alloc(128).toString('base64')})
+  send({type:'end',id,index,samples:32,activeGenerationMs:1})
+}`, { readyMs: 3000, progressMs: 3000 })
+  config.cosyVoices = [{ id: 'alt', prompt: 'alt.gguf', instruction: '自然',
+    emotions: { happy: { prompt: 'happy.gguf', instruction: '开心' } } }]
+  const ready = workerEvent('ready')
+  await engine.start()
+  await ready
+  async function speak(id: string, voice: string, emotion: 'happy' | 'neutral' = 'neutral') {
+    engine.voice = voice
+    for await (const _ of engine.synthesize({ id, index: 0, text: '你好。', emotion }, t.signal)) { /* drain */ }
+  }
+  await speak('legacy', config.voiceId)
+  config.cosyPromptMode = 'mandarin'
+  await speak('base', config.voiceId, 'happy')
+  await speak('alt', 'alt')
+  await speak('happy', 'alt', 'happy')
+  await speak('unknown', 'other')
+  config.cosyPromptMode = 'original'
+  await speak('original', config.voiceId)
+  const log = await readFile(join(dir, 'first-spawn'), 'utf8')
+  assert.deepEqual(log.trim().split('\n').map(line => {
+    const { id, promptPath, instruction } = JSON.parse(line)
+    return [id, promptPath, instruction]
+  }), [
+    ['legacy', undefined, undefined],
+    ['base', undefined, '请用清晰标准的普通话自然聊天，咬字清楚，语气轻松连贯。'],
+    ['alt', 'alt.gguf', '自然'], ['happy', 'happy.gguf', '开心'],
+    ['unknown', undefined, undefined], ['original', undefined, undefined],
+  ])
+})
+
 test('Cosy guards a sudden slowdown without learning a short final group or reducing the last interval', async t => {
   const script = `
 import { createInterface } from 'node:readline'

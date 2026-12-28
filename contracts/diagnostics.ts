@@ -45,7 +45,9 @@ export interface AstraStatus {
   revision: number
   issue: string
 }
+export const replyFilterModes = ['off', 'basic', 'custom', 'combined'] as const
 export interface OperatorStatus extends ReplyStatus {
+  replyFilter?: typeof replyFilterModes[number]
   astra?: AstraStatus
   llm: typeof llmStates[number]
   cooldownMs: number

@@ -24,9 +24,13 @@ For local CosyVoice3 synthesis, you’ll need an AVX2 CPU, the x64 Visual C++ ru
 2. Choose an authorized CosyVoice3 GGUF voice or click **从 WAV 制作音色** to make one. Use 5–12 seconds of clear speech from one speaker and enter the exact transcript. Use your own recording or get permission for voice synthesis. First-time extraction requires about 253 MB of additional models.
 3. Pick headphones or speakers and click **检查并试听** (check and play). The first preview may take tens of seconds. Once you hear the whole line, click **听到了，保存配置** (save), then **进入控制台** (open console). Keep the selected files in place.
 
+Need a recording? [Tsukuyomi-chan’s official corpus](https://tyc.rei-yumesaki.net/material/corpus/) includes a Japanese transcript for clip 002 in Vol.1 (about 7.5 seconds). Read the creator’s terms, download the files yourself and credit the source when streaming. See the [file and credit guide](docs/PORTABLE.zh-CN.md#月读酱参考音).
+
+In builds from the current source, first-time setup defaults to **普通话引导** (Mandarin guidance). Try **跟随参考音** (no language instruction) for Mandarin recordings or other languages. Preview again after switching. The published beta.5 package predates this option.
+
 ## Go live
 
-Configure your [model service and Bilibili room](docs/PORTABLE.zh-CN.md#配置和资源) before enabling live replies.
+Configure your [model service and Bilibili room](docs/PORTABLE.zh-CN.md#配置和资源) before enabling live replies. In builds from the current source, open **队列** (queue) to review and enable the [optional reply keyword list](docs/PORTABLE.zh-CN.md#ai-回复关键词过滤). It’s off by default. Keep a moderator present because keyword matching can miss harmful replies.
 
 - **Native stage (default).** Use the built-in bird, [your own PNGs](docs/PORTABLE.zh-CN.md#用自己的-png-角色) or a [Live2D character](docs/PORTABLE.zh-CN.md#可选的-live2d-舞台). In OBS, add `http://127.0.0.1:8787/?mode=obs` as a browser source for the character and captions.
 - **VTube Studio (VTS, optional).** In OBS, [use Spout2](tools/vts-bridge/README.md#5-在-obs-加入-spout2) for the transparent character and `http://127.0.0.1:8787/?mode=subtitle` as a browser source for captions.

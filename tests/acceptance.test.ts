@@ -19,7 +19,16 @@ import { measureLoopback, summarizeWarmLoopback } from '../server/acceptanceLoop
 import { cacheStability, recordCacheUsage } from '../server/acceptanceSoak'
 import { isLoopbackEndpoint, runDoctor } from '../server/acceptanceRuntime'
 import { snapshotRuntime, verifyRuntime } from '../server/acceptanceManifest'
-import { checkZipMembers, portableVersion } from '../tools/portable-release.mjs'
+import { checkZipMembers, portableConfigSha256, portableConfigText, portableVersion } from '../tools/portable-release.mjs'
+
+test('portable configuration matches the reviewed example after staging', async () => {
+  const config = JSON.parse(await readFile('config.example.json', 'utf8'))
+  const text = portableConfigText(config)
+  assert.deepEqual(JSON.parse(text), {
+    ...config, ttsModel: '../../data/' + config.ttsModel, cosyPrompt: '../../data/' + config.cosyPrompt,
+  })
+  assert.equal(createHash('sha256').update(text).digest('hex'), portableConfigSha256)
+})
 
 test('portable version must be safe in tags and filenames and match both lockfile entries', async () => {
   const pkg = JSON.parse(await readFile('package.json', 'utf8'))

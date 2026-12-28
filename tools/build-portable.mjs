@@ -5,7 +5,7 @@ import { constants, createReadStream } from 'node:fs'
 import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { parseArgs } from 'node:util'
-import { checkZipMembers, portableVersion } from './portable-release.mjs'
+import { checkZipMembers, portableConfigSha256, portableVersion } from './portable-release.mjs'
 import { runtimeFiles, runtimeSources, supportFiles } from '../server/runtimeFiles.mjs'
 
 const { positionals, values } = parseArgs({
@@ -79,7 +79,7 @@ async function checkDesktop(files) {
   if (required.size) throw Error('Missing application files: ' + [...required].join(', '))
   for (const key of guidesAndLaunchers) if (!files.has(key)) throw Error('Missing ' + key)
   expect(files.get('ffmpeg.dll'), '0b7b23d16bf1ef722fb3c132e1e5a9f0973db0c287630f96122acd6660dc8f27', 'ffmpeg.dll')
-  expect(files.get('data/config.example.json'), 'afe0807e84634626e3b0ee944c539dbce659758d6fc8f988eea3fb3bd9a81168', 'public configuration')
+  expect(files.get('data/config.example.json'), portableConfigSha256, 'public configuration')
   expect(sha(lines(runtime)), '42b0d5b9083e6e834f308faa7d3e04d301e5390d73615450effdcab764442ea2', 'Electron files')
   expect(sha(lines(modules)), 'b0ad76148cfacc55c08eda6b8eb506ce5a05713d93bbf80fd5fbcb5feec6b49e', 'Node dependencies')
 }

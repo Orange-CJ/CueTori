@@ -15,7 +15,13 @@ test('B2 missing saved voice must not block mood or unrelated settings', async (
   try {
     for (const voices of [['bench'], []]) {
       const events: any[] = []
+      let invalidations = 0
       const c = new TurnCoordinator({
+        replyProvider: {
+          firstClauseChars: 7, ready: true, recover: () => 0,
+          invalidate() { invalidations++ },
+          async *stream() { throw Error('unexpected model request') },
+        },
         config: makeDummyConfig(), runtimeDirectory: dir, metrics: new Metrics(),
         context: new ContextManager(async () => ''), tts: {} as any, device: {} as any,
         voices, initialSettings: { ...baseSettings, voice: 'deleted' }, initialStageState: {},
@@ -28,6 +34,16 @@ test('B2 missing saved voice must not block mood or unrelated settings', async (
       assert.equal(events.at(-1).ok, true)
       await c.handleCommand({ type: 'SETTINGS_SET', requestId: 'v', revision: 2, patch: { voice: 'missing' } })
       assert.equal(events.at(-1).ok, false)
+      const before = invalidations
+      await c.handleCommand({ type: 'SETTINGS_SET', requestId: 'filter', revision: 2, patch: { basicReplyFilter: true } })
+      assert.equal(events.at(-1).ok, true)
+      assert.equal(events.at(-2).replyFilter, 'basic')
+      assert.equal(invalidations, before)
+      await c.handleCommand({ type: 'SETTINGS_SET', requestId: 'both', revision: 3,
+        patch: { basicReplyFilter: false, persona: '新主播' } })
+      assert.equal(events.at(-1).ok, true)
+      assert.equal(events.at(-2).replyFilter, 'off')
+      assert.equal(invalidations, before + 1)
     }
   } finally { await rm(dir, { recursive: true, force: true }) }
 })

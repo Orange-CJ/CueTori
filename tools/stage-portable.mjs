@@ -6,7 +6,7 @@ import { copyFile, mkdir, readFile, realpath, rename, writeFile } from 'node:fs/
 import { createRequire } from 'node:module'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { portableVersion } from './portable-release.mjs'
+import { portableConfigText, portableVersion } from './portable-release.mjs'
 import { checkedFile, runtimeFiles, runtimeSources, supportFiles } from '../server/runtimeFiles.mjs'
 
 const [component, destination, source, inventory] = process.argv.slice(2)
@@ -83,6 +83,7 @@ async function desktop() {
   check(guide)
   const instructions = (await readFile(await checkedFile(root, guide), 'utf8'))
     .replaceAll('../tools/vts-bridge/README.md', 'VTS.zh-CN.md')
+    .replaceAll('](USAGE.zh-CN.md', '](https://github.com/Orange-CJ/CueTori/blob/' + revision + '/docs/USAGE.zh-CN.md')
   const vtsGuide = 'tools/vts-bridge/README.md'
   check(vtsGuide)
   const vtsText = (await readFile(await checkedFile(root, vtsGuide), 'utf8'))
@@ -96,8 +97,7 @@ async function desktop() {
   await copy(root, 'tools/VTS.cmd', join(top, 'VTS.cmd'))
   await mkdir(join(top, 'data'))
   const example = await json(join(root, 'config.example.json'))
-  for (const key of ['ttsModel', 'cosyPrompt']) example[key] = '../../data/' + example[key]
-  await writeFile(join(top, 'data/config.example.json'), JSON.stringify(example, null, 2) + '\n', { flag: 'wx' })
+  await writeFile(join(top, 'data/config.example.json'), portableConfigText(example), { flag: 'wx' })
   const manifest = { name: pkg.name, productName: pkg.productName, type: 'module', version,
     main: 'desktop/main.mjs', private: true, revision }
   await writeFile(join(app, 'package.json'), JSON.stringify(manifest, null, 2) + '\n')

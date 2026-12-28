@@ -10,6 +10,8 @@ import { ttsWorkerPath, type Config } from './config'
 import { normalizeCosySpeechText } from './CosyTextNormalizer'
 import type { Metrics } from './Metrics'
 
+const MANDARIN_INSTRUCTION = '请用清晰标准的普通话自然聊天，咬字清楚，语气轻松连贯。'
+
 // cosyvoice-tts.cpp (81a67997) strip_emoji drops whole blocks after JS number
 // expansion, including digits like ❶. Its other symbols already fold out of the filter.
 const NATIVE_EMOJI_BLOCKS = /[\u2600-\u27BF\u2B00-\u2BFF\u{1F000}-\u{1FAFF}]/gu
@@ -584,7 +586,11 @@ export class CosyEngine implements SentenceEngine {
     const command = {
       type: 'synth',
       ...spoken,
-      ...(reference && { promptPath: reference.prompt, instruction: reference.instruction }),
+      ...(reference
+        ? { promptPath: reference.prompt, instruction: reference.instruction }
+        : this.voice === this.config.voiceId && this.config.cosyPromptMode === 'mandarin'
+          ? { instruction: MANDARIN_INSTRUCTION }
+          : {}),
     }
     // The native parser cannot return an id/index for these frames. Reject them
     // before arming the progress timer so one bad sentence cannot retire the worker.

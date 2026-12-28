@@ -197,7 +197,26 @@ powershell -NoProfile -File tools/start.ps1
 
 TTS worker 按 `LIVE2D_CUDA_BIN` 环境变量、`cudaBin` 配置项、项目内 `dependencies/cuda-12.8/bin` 的顺序选择 CUDA DLL 目录。三者均不存在时，Windows 依次检查 `CUDA_PATH_V12_8`、`ProgramFiles` 下的 NVIDIA CUDA 12.8 默认安装位置和 `CUDA_PATH` 的 `bin` 子目录。空白路径会跳过。便携版和离线检查只接受本地实际目录，源码版直接启动的内核仍支持开发环境中的 CUDA 目录联接。`NODE_EXE` 可指定桌面托管内核和 `tools/start.ps1` 使用的 Node 可执行文件。
 
+基础音色 `cosyPrompt` 的说话方式由 `cosyPromptMode` 控制。源码示例和旧配置缺省使用 `"original"`，不附加语言指令。用外语参考音播中文时可选 `"mandarin"`，重启后试听。便携版首次向导预选普通话引导，保存时写入实际试听的模式。该设置不覆盖 `cosyVoices` 的音色或情绪指令。参考音的授权与获取见[月读酱参考音](PORTABLE.zh-CN.md#月读酱参考音)。
+
 `config.example.json` 用 `danmakuSource: "web"` 启动 Web 弹幕输入，使用身份码时改为 `"blivechat"` 并设置 `blivechatConfig`。`ttsEmotionGainDb` 按情绪覆盖默认增益，允许 −12 到 +12 dB。`cosyVoices` 默认留空，添加音色时可填写 `{"id":"custom","prompt":"assets/voices/custom/prompt.gguf","instruction":"请用自然口语说话。"}`。每个 ID 须唯一且与 `voiceId` 不同，`prompt` 指向本地参考文件。
+
+### 回复词表
+
+在控制台「队列 → AI 回复关键词过滤」选择是否启用基础词表。开关默认关闭，保存在当前运行目录的 `settings.json`（`basicReplyFilter`），从下一轮生效。词表状态以当前连接的内核为准。新版默认人设会提示模型避免恶意复读、现实攻击和立场动员。升级只替换旧版原样默认人设，已自定义的人设请自行检查。
+
+要增加自己的短语，退出程序后在所用配置文件顶层填写以下字段，保存并重启。示例只演示匹配，换成适合直播间的具体短语。
+
+```json
+{
+  "blockedWords": ["一起去刷屏", "去围攻他"],
+  "blockedWordsFile": ""
+}
+```
+
+也可将 `blockedWordsFile` 设为 UTF-8 文本文件的绝对路径，每行一条，空行和以 `#` 开头的行会被忽略。两处词表在启动时合并去重。文件路径非空却无法读取时，启动会报错。关闭基础词表不影响这两项。要完全停用，关闭开关并清空这两项后重启。
+
+过滤复用本地流式检查，无额外模型请求。命中时如果还未输出字幕，会尝试用 `blockedReply` 转场。已有输出时会打断，播出的内容无法收回。词表无法判断语义，长词可能使流式输出等待更多字符。建议先试短语，并按[开播前的注意事项](PORTABLE.zh-CN.md#ai-回复关键词过滤)安排值守。
 
 ### 运行数据与回放
 
