@@ -2,7 +2,7 @@
 
 Start in a freshly extracted Windows x64 folder. Launch `CueTori.exe`, choose **English**, then **Interactive test**. Skip voice setup. If you already set up the console, double-click `Interactive-Test.cmd` in the same folder to enter directly. The test opens in its own window. It starts silent, with a fixed model reply, simulated synthesis and simulated playback. No API key, live account, GPU or extra download is needed.
 
-- **Offline rehearsal** plays a script. Local speech there requires a Windows Mandarin voice. If unavailable, continue muted.
+- **Offline rehearsal** plays scripted chat and replies. Choose **English** for English captions. **Local Mandarin** reads the original Chinese lines and shows both languages. If the Windows Mandarin voice is unavailable, the rehearsal continues silently.
 - **Interactive test** runs the reply engine with fictional viewers. Star gifts and paid chats move no money. Closing it ends the test. Reopen the app to return to rehearsal.
 - **Open console** is for the live application. Its model calls can cost money, and its audio can reach your stream. Keep it closed for this walkthrough.
 

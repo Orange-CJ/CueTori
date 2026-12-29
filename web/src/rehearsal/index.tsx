@@ -73,7 +73,7 @@ function Guide({ close }: { close: () => void }) {
             </div>
           </li>
         })}</ol>
-        <p className="extra">{t('在控制台的「皮套」中可选应声雀或自己的 PNG 角色。使用 Live2D 需另外准备授权组件和模型。', 'Choose 应声雀 or your own PNG avatar in the console. Live2D requires separate licensed components and a model.')}</p>
+        <p className="extra">{t('在控制台的「皮套」中可选应声雀或自己的 PNG 角色。使用 Live2D 需另外准备授权组件和模型。', 'Choose CueTori or your own PNG avatar in the console. Live2D requires separate licensed components and a model.')}</p>
       </div>
       <footer>
         <p role="status">{error ? t('检查失败，请核对应用目录的读取权限。', 'Check failed. Verify read access to the app folder.') : window.rehearsal
@@ -87,24 +87,28 @@ function Guide({ close }: { close: () => void }) {
   </dialog>
 }
 
-function Stage() {
+function Stage({ english }: { english: boolean }) {
   const ref = useRef<HTMLDivElement>(null)
   useEffect(() => player.mount(ref.current!), [])
   const caption = useSyncExternalStore(player.subtitles.subscribe, player.subtitles.getSnapshot)
-  const { phase, emotion } = useSyncExternalStore(player.subscribe, player.snapshot)
-  return <div className="scene" aria-label={t('应声雀舞台', '应声雀 stage')}>
+  const { phase, emotion, index, sound } = useSyncExternalStore(player.subscribe, player.snapshot)
+  const name = t('应声雀', 'CueTori')
+  return <div className="scene" aria-label={t('应声雀舞台', 'CueTori stage')}>
     <div className="sky" aria-hidden="true">
       <div className="disc" /><div className="orbit" /><div className="orbit reverse" />
       <i /><i /><i /><i /><Music2 className="note" />
     </div>
     <div className="scene-top">
-      <span className="name"><AudioLines /> 应声雀</span>
+      <span className="name"><AudioLines /> {name}</span>
       <span className="status" data-phase={phase}><i />{phaseNames()[phase]}</span>
     </div>
-    <div className="character" ref={ref} aria-label={'应声雀 · ' + emotionName(emotion)} />
+    <div className="character" ref={ref} aria-label={name + ' · ' + emotionName(emotion)} />
     {phase === 'reading' && <div className="thought" aria-hidden="true"><b /><b /><b /></div>}
     <div className="caption" role="status" aria-live="polite">
-      {caption.visible && <span key={caption.id}>{caption.text}</span>}
+      {caption.visible && <span key={caption.id}>
+        {english && sound === 'voice' && <small lang="zh-CN">{caption.text}</small>}
+        {english ? cues[index].en.reply : caption.text}
+      </span>}
     </div>
   </div>
 }
@@ -159,7 +163,7 @@ function Studio() {
     </header>
     <main>
       <section className="stage-panel">
-        <Stage />
+        <Stage english={locale === 'en'} />
         <div className="transport">
           <button className={'primary' + (running ? ' stop' : '')} aria-keyshortcuts="Space"
             onClick={() => running ? player.stop() : player.play(0, true)}>
@@ -181,12 +185,14 @@ function Studio() {
         <p>{t('点选一条弹幕，试试不同表情', 'Pick a message to try an expression')}</p>
         <ol>{cues.map((cue, i) => {
           const active = i === index && running
+          const { user, text } = locale === 'en' ? cue.en : cue
+          const emotion = emotionName(cue.emotion)
           return <li key={cue.emotion}>
-            <button onClick={() => player.play(i)} aria-pressed={active} aria-label={cue.user + '，' + cue.text + '，' + emotionName(cue.emotion)}>
-              <span aria-hidden="true" className={'avatar user' + (i % 5)}>{cue.user[0]}</span>
+            <button onClick={() => player.play(i)} aria-pressed={active} aria-label={[user, text, emotion].join(t('，', ', '))}>
+              <span aria-hidden="true" className={'avatar user' + (i % 5)}>{user[0]}</span>
               <span className="line">
-                <span className="by">{cue.user}<span>{emotionName(cue.emotion)}</span></span>
-                <strong>{cue.text}</strong>
+                <span className="by">{user}<span>{emotion}</span></span>
+                <strong>{text}</strong>
               </span>
               <span className="trigger">{active ? <AudioLines /> : <Play fill="currentColor" />}</span>
             </button>
@@ -200,7 +206,7 @@ function Studio() {
         : notice === 'noVoice' ? t('本机普通话朗读不可用，继续静音试播。', 'Local Mandarin speech is unavailable. Continuing silently.')
         : notice === 'noAudio' ? t('浏览器无法启用声音，本次静音试播。', 'Audio is unavailable in this browser. Continuing silently.')
         : notice === 'playbackFailed' ? t('无法播放声音，继续静音试播。', 'Playback failed. Continuing silently.')
-        : t('虚构弹幕与预设回复。开启声音后使用系统默认输出，与直播声卡设置无关。', 'Fictional chat and scripted replies in Mandarin. Sound uses your default output, independent of live settings.')}</span>
+        : t('虚构弹幕与预设回复。开启声音后使用系统默认输出，与直播声卡设置无关。', 'Fictional chat and scripted replies. Sound uses your default output, independent of live settings.')}</span>
       <span className="keys"><kbd>Space</kbd> {t('播放 / 打断', 'Play / Stop')}</span>
     </footer>
     {guide && (setup

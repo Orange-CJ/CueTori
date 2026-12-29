@@ -100,6 +100,7 @@ main { display: grid; grid-template-columns: minmax(0, 1.9fr) minmax(304px, 1fr)
 @keyframes dot { 45%,100% { transform: translateY(-4px) } }
 .caption { bottom: 5%; width: 100%; padding: 0 4%; text-align: center; pointer-events: none }
 .caption span { display: inline-block; color: #fff; padding: 11px 24px; font-weight: 600; line-height: 1.5; font-size: clamp(16px,1.55vw,23px); letter-spacing: .5px; border-radius: 16px; background: #30294bf2; box-shadow: 0 6px 14px #5748791c }
+.caption small { display: block; margin-bottom: 3px; color: #e0ddf4; font-size: .85em; font-weight: 500 }
 .transport { flex-wrap: wrap; padding: 19px 22px; gap: 12px; border-top: 1px solid #efecfa }
 .primary { color: white; background: var(--brand); box-shadow: 0 4px 10px #503ed42b; min-width: 128px }
 .primary:hover { background: #5540ca }
