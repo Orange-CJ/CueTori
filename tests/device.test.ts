@@ -9,7 +9,6 @@ import { join } from 'node:path'
 import { audioFormat, type AudioChunk, type Payload, type Sentence, type ServerPayloads } from '../contracts/index'
 import { ContextManager } from '../server/ContextManager'
 import { TurnRuntime } from '../server/TurnRuntime'
-import { Window } from '../server/Window'
 import { Metrics } from '../server/Metrics'
 import { DeviceSink } from '../server/DeviceSink'
 import { WorkerProcess } from '../server/WorkerProcess'
@@ -367,8 +366,7 @@ test('S1 TurnCoordinator playLocal fails when device loses readiness mid-synthes
     auditDirectory: null,
   })
   coordinator.attach(
-    { publish: e => published.push(e), updateSettings() {}, updateStageState() {} },
-    new Window(new Metrics(), coordinator.schedule, coordinator.canTriggerFiller)
+    { publish: e => published.push(e), updateSettings() {}, updateStageState() {} }
   )
 
   await coordinator.handleCommand({ type: 'PREVIEW', requestId: 'prev-s1', voice: 'bench' })

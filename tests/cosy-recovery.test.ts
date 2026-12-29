@@ -16,7 +16,6 @@ import { DeviceSink } from '../server/DeviceSink'
 import { Metrics } from '../server/Metrics'
 import { TTSPipeline } from '../server/TTSPipeline'
 import { TurnRuntime } from '../server/TurnRuntime'
-import { Window } from '../server/Window'
 import { baseSettings, makeDummyConfig, waitForWorker } from './fixtures'
 import { fixtureDir } from './fixtures/workspace'
 
@@ -147,8 +146,7 @@ for await (const line of createInterface({input:process.stdin})) {
     device: { ready: true, pid: 0, filler: () => false, submit: async chunk => { pcm += chunk.samples.length }, end: async () => {}, cutoff: async id => { cutoffIds.push(id) } },
     shutdownSignal: new AbortController().signal, observe: () => {}, auditDirectory: null,
   })
-  const window = new Window(metrics, coordinator.schedule, coordinator.canTriggerFiller)
-  coordinator.attach({ publish: event => published.push(event), updateSettings() {}, updateStageState() {} }, window)
+  coordinator.attach({ publish: event => published.push(event), updateSettings() {}, updateStageState() {} })
   try {
     assert.equal(await coordinator.playLocal('partial', '台词。', 'bench', 'neutral'), false)
     assert.equal(metrics.faults.has('tts_sentence'), true)
@@ -177,7 +175,6 @@ for await (const line of createInterface({input:process.stdin})) {
     t.diagnostic('B01: silent turn cut off once and exited automatically; replacement worker completed the next turn')
   } finally {
     coordinator.close()
-    window.close()
   }
 })
 
@@ -596,9 +593,8 @@ test('Cosy exit breaks a real DeviceSink credit wait and the same sink plays the
     voices: ['bench'], initialSettings: baseSettings, initialStageState: {},
     shutdownSignal: new AbortController().signal, observe: () => {}, auditDirectory: null,
   })
-  const window = new Window(metrics, coordinator.schedule, coordinator.canTriggerFiller)
-  coordinator.attach({ publish() {}, updateSettings() {}, updateStageState() {} }, window)
-  t.after(() => { coordinator.close(); window.close() })
+  coordinator.attach({ publish() {}, updateSettings() {}, updateStageState() {} })
+  t.after(() => coordinator.close())
   const submitted = once(events, 'submitted')
   const failed = assert.rejects(coordinator.playLocal('queued', '测试。', 'bench', 'neutral'), /exit=/u)
   await submitted

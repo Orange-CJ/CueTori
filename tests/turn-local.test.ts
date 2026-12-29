@@ -5,7 +5,6 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { audioFormat, type AudioChunk, type Payload, type Sentence, type ServerPayloads } from '../contracts/index'
-import { Window } from '../server/Window'
 import { ContextManager } from '../server/ContextManager'
 import { Metrics } from '../server/Metrics'
 import { TurnRuntime } from '../server/TurnRuntime'
@@ -279,8 +278,7 @@ test('TurnCoordinator PREVIEW with zero PCM output emits speak_done ok=false and
         },
         updateSettings() {},
         updateStageState() {},
-      },
-      new Window(metrics, coordinator.schedule, coordinator.canTriggerFiller)
+      }
     )
 
     await coordinator.handleCommand({ type: 'PREVIEW', requestId: 'preview-empty', voice: 'bench' })
@@ -682,18 +680,13 @@ for (const direct of [false, true]) test(direct
     observe: () => {},
     auditDirectory: null,
   })
-  const window = new Window(metrics, coordinator.schedule, coordinator.canTriggerFiller)
-  t.after(() => {
-    window.close()
-    coordinator.close()
-  })
-  coordinator.attach(
+  t.after(() => coordinator.close())
+  const window = coordinator.attach(
     {
       publish: event => published.push(event),
       updateSettings: () => {},
       updateStageState: () => {},
-    },
-    window
+    }
   )
 
   window.accept(makeEvent({ id: 'dm-filler-race', uid: '502', text: '测试弹幕', tags: [direct ? 'sc' : 'chat'] }))
@@ -760,18 +753,13 @@ test('TurnCoordinator legacy global demo interrupt cuts off filler and discards 
     observe: () => {},
     auditDirectory: null,
   })
-  const window = new Window(metrics, coordinator.schedule, coordinator.canTriggerFiller)
-  t.after(() => {
-    window.close()
-    coordinator.close()
-  })
-  coordinator.attach(
+  t.after(() => coordinator.close())
+  const window = coordinator.attach(
     {
       publish: event => published.push(event),
       updateSettings: () => {},
       updateStageState: () => {},
-    },
-    window
+    }
   )
 
   window.accept(makeEvent({ id: 'dm-demo-int', uid: '503', text: '测试弹幕' }))
@@ -842,18 +830,13 @@ for (const phase of ['synthesis', 'device.end']) test(`waitForActiveTurn waits f
     observe: () => {},
     auditDirectory: null,
   })
-  const window = new Window(metrics, coordinator.schedule, coordinator.canTriggerFiller)
-  t.after(() => {
-    window.close()
-    coordinator.close()
-  })
-  coordinator.attach(
+  t.after(() => coordinator.close())
+  const window = coordinator.attach(
     {
       publish: event => published.push(event),
       updateSettings: () => {},
       updateStageState: () => {},
-    },
-    window
+    }
   )
 
   const reply = await coordinator.handleDemo({ type: 'speak', text: '正在播放本地演示', emotion: 'happy' })

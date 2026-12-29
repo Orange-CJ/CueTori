@@ -116,7 +116,7 @@ export class Window {
     private readonly metrics: TurnDiagnostics,
     private readonly prepare: PrepareWindow,
     private readonly filler: (id: string) => boolean,
-    private readonly isEventRevoked: (id: string) => boolean = () => false,
+    private readonly isEventRevoked: (id: string) => boolean,
     private readonly beforeEvent?: BeforeEvent,
   ) { this.inputs = new InputRegistry(metrics.traces) }
   onActivity(listener: () => boolean | void, onFiltersEmpty?: () => void, onRemoved?: Window['onRemoved']): void {

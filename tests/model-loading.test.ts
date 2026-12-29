@@ -177,8 +177,7 @@ test('P1 & P2-2 validateModelAssets and TurnCoordinator reject broken models and
       publish(event) { events.push(event as unknown as Record<string, unknown>) },
       updateSettings() {},
       updateStageState(state, id) { broadcastState = { ...state }; broadcastId = id },
-    },
-    { markReplied() {} } as any
+    }
   )
 
   // Invalid modelUrl is rejected and stage-state.json is never polluted

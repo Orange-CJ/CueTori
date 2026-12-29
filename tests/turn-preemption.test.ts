@@ -5,7 +5,6 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { type Payload, type ServerPayloads } from '../contracts/index'
-import { Window } from '../server/Window'
 import { ContextManager } from '../server/ContextManager'
 import { Metrics } from '../server/Metrics'
 import { DeviceSink } from '../server/DeviceSink'
@@ -571,18 +570,13 @@ for (const revoke of [false, true]) test(revoke
     observe: () => {},
     auditDirectory: null,
   })
-  const window = new Window(metrics, coordinator.schedule, coordinator.canTriggerFiller)
-  t.after(() => {
-    window.close()
-    coordinator.close()
-  })
-  coordinator.attach(
+  t.after(() => coordinator.close())
+  const window = coordinator.attach(
     {
       publish: event => published.push(event),
       updateSettings: () => {},
       updateStageState: () => {},
-    },
-    window
+    }
   )
 
   window.accept(makeEvent({ id: 'dm-filler-1', uid: '501', text: '测试弹幕', tags: [revoke ? 'sc' : 'chat'] }))

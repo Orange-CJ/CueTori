@@ -1118,7 +1118,7 @@ test('revocation preserves the active batch and two full pending batches without
 
 test('Window deduplicates overlong IDs by the same normalized ID used for revocation', () => {
   const metrics = new Metrics()
-  const window = new Window(metrics, () => assert.fail('revoked candidate must not run'), () => false)
+  const window = new Window(metrics, () => assert.fail('revoked candidate must not run'), () => false, () => false)
   window.accept(makeEvent({ id: longIdPrefix + '-original', uid: '71' }))
   window.accept(makeEvent({ id: longIdPrefix + '-duplicate', uid: '72' }))
   assert.equal(metrics.counters.get('drop.duplicate_id'), 1)

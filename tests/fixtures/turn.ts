@@ -38,7 +38,7 @@ export function deferred() {
 
 export function waitingWindow(metrics = new Metrics(), beforeEvent?: ConstructorParameters<typeof Window>[4]) {
   const window: Window = new Window(metrics, batch =>
-    queue.prepare(batch, 'wait', window.viewers.at(batch.decidedAt)), () => false, undefined, beforeEvent)
+    queue.prepare(batch, 'wait', window.viewers.at(batch.decidedAt)), () => false, () => false, beforeEvent)
   const queue = new ReplyQueue(metrics, window.inputs, window.viewers, () => false)
   return { window, queue }
 }

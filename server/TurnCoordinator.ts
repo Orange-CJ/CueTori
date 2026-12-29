@@ -103,10 +103,10 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
 
   private get pending(): PendingReply | null { return this.queue.head }
 
-  attach(hub: Hub, window?: Window): Window {
+  attach(hub: Hub): Window {
     if (this.window || this.closed) throw new Error('Turn coordinator already attached or closed')
     const { metrics, context, device } = this.deps
-    window ??= new Window(metrics, this.schedule, this.canTriggerFiller, context.isEventRevoked, this.deps.beforeEvent)
+    const window = new Window(metrics, this.schedule, this.canTriggerFiller, context.isEventRevoked, this.deps.beforeEvent)
     this.hub = hub
     this.window = window
     this.queue = new ReplyQueue(metrics, window.inputs, window.viewers, context.isEventRevoked)
@@ -122,7 +122,7 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
       },
       (id, at) => currentPlayback(id)?.limitPlayout(at),
     )
-    this.window.onActivity?.(this.noteViewerActivity, () => this.resetIdleTimer(), (event, reason, reports) => {
+    this.window.onActivity(this.noteViewerActivity, () => this.resetIdleTimer(), (event, reason, reports) => {
       if (priority(event) < 3) return
       this.queue.recordReceipt(event, reason, reports)
       if (reason === 'filtered' || reason === 'expired') return () => this.publishOperatorStatus()
@@ -507,7 +507,7 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
     return true
   }
 
-  schedule = (batch: WindowBatch, revoked?: Set<string>) => {
+  private schedule = (batch: WindowBatch, revoked?: Set<string>) => {
     const now = batch.decidedAt
     const activeUid = this.active?.decision.selected.uid
     const selection = this.window.viewers.at(now, activeUid)

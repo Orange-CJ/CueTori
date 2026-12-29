@@ -190,19 +190,18 @@ test('TurnCoordinator drops queued same-viewer turn after markReplied and protec
     config: makeDummyConfig(),
     shutdownSignal: new AbortController().signal,
     metrics,
-    context: { isEventRevoked: () => false },
+    device: { filler: () => false },
     observe() {},
   } as any)
-  const win = new Window(metrics, c.schedule, () => false)
   const statuses: OperatorStatus[] = []
-  c.attach({
+  const win = c.attach({
     publish(event, audience) {
       if (event.type !== 'operator_status') return
       assert.equal(audience, 'operator')
       statuses.push(event)
     },
     updateSettings() {}, updateStageState() {},
-  }, win)
+  })
   const internal = c as any
   internal.run = async (decision: any) => {
     runs.push(decision.selected.id)
@@ -261,7 +260,6 @@ test('TurnCoordinator drops queued same-viewer turn after markReplied and protec
   t.mock.timers.tick(replyLimits.chatMs)
   assert.equal(statuses.at(-1)?.waiting.length, 0)
   c.close()
-  win.close()
 })
 
 function webGift(id: string, uid: string, coins: object, giftName = '辣条') {
@@ -317,7 +315,7 @@ test('an expired filter result does not interrupt idle speech or trigger a fille
   let now = 100_000
   t.mock.method(performance, 'now', () => now)
   const metrics = new Metrics()
-  const win = new Window(metrics, () => assert.fail('expired'), () => assert.fail('filler'), undefined, async e => e)
+  const win = new Window(metrics, () => assert.fail('expired'), () => assert.fail('filler'), () => false, async e => e)
   win.onActivity(() => assert.fail('viewer activity'))
   win.accept(makeEvent())
   now += replyLimits.chatMs
@@ -332,7 +330,7 @@ test('in-flight paid IDs are protected before filter dispatch and released on re
   const gift = webGift('G', '1', { coin_type: 'gold', total_coin: 100 })
   const evict = () => win.revoke(Array.from({ length: initial.dedupLimit }, (_, i) => 'other-' + i))
   let calls = 0
-  const win = new Window(metrics, () => assert.fail('filtered'), () => false, undefined, async () => {
+  const win = new Window(metrics, () => assert.fail('filtered'), () => false, () => false, async () => {
     calls++
     return null
   })
@@ -1749,17 +1747,15 @@ test('TurnCoordinator rate limits preemption without changing gift and guard rep
     config: makeDummyConfig(),
     shutdownSignal: new AbortController().signal,
     metrics,
-    context: { isEventRevoked: () => false },
     observe() {},
-    device: { async cutoff(id: string) { cutoffs.push(id) } },
+    device: { filler: () => false, async cutoff(id: string) { cutoffs.push(id) } },
   } as any)
-  const window = new Window(metrics, coordinator.schedule, () => false)
   const statuses: OperatorStatus[] = []
-  coordinator.attach({
+  const window = coordinator.attach({
     publish(event) { if (event.type === 'operator_status') statuses.push(event) },
     updateSettings() {}, updateStageState() {},
-  }, window)
-  t.after(() => { coordinator.close(); window.close() })
+  })
+  t.after(() => coordinator.close())
   const internal = coordinator as any
   const runs: string[] = []
   internal.run = async (decision: { selected: WorldEvent }) => { runs.push(decision.selected.id) }

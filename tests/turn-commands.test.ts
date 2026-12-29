@@ -4,7 +4,6 @@ import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { type ClientFrame, type Payload, type ServerPayloads } from '../contracts/index'
-import { Window } from '../server/Window'
 import { ContextManager } from '../server/ContextManager'
 import { Metrics } from '../server/Metrics'
 import { TurnRuntime } from '../server/TurnRuntime'
@@ -27,7 +26,7 @@ test('B2 missing saved voice must not block mood or unrelated settings', async t
         voices, initialSettings: { ...baseSettings, voice: 'deleted' }, initialStageState: {},
         shutdownSignal: new AbortController().signal, observe() {}, auditDirectory: null,
       })
-      c.attach({ publish: e => events.push(e), updateSettings() {}, updateStageState() {} }, {} as any)
+      c.attach({ publish: e => events.push(e), updateSettings() {}, updateStageState() {} })
       await c.handleCommand({ type: 'MOOD_SET', op: 'write', requestId: 'm', revision: 0, mood_baseline: { valence: 0, arousal: 0 } })
       assert.equal(events.at(-1).ok, true)
       await c.handleCommand({ type: 'SETTINGS_SET', requestId: 's', revision: 1, patch: { temperature: 0.5 } })
@@ -79,8 +78,7 @@ test('R3 TurnCoordinator reports config_io fault and preserves state on saveStag
     auditDirectory: null,
   })
   coordinator.attach(
-    { publish: e => published.push(e), updateSettings() {}, updateStageState() {} },
-    new Window(metrics, coordinator.schedule, coordinator.canTriggerFiller)
+    { publish: e => published.push(e), updateSettings() {}, updateStageState() {} }
   )
 
   await coordinator.handleCommand({ type: 'STAGE_SYNC', requestId: 'stage-fail', viewport: { panX: 50, panY: 0, zoom: 2 } })
@@ -133,8 +131,7 @@ test('TurnCoordinator DANMAKU_SOURCE_SET switches source, persists settings, and
         updatedSettings = next
       },
       updateStageState: () => {},
-    },
-    {} as Window
+    }
   )
 
   await coordinator.handleCommand({ type: 'DANMAKU_SOURCE_SET', requestId: 'sw-1', source: 'blivechat' })
@@ -181,8 +178,7 @@ test('TurnCoordinator BLIVECHAT_HOST_SET relays action results and handles error
         publish: event => published.push(event),
         updateSettings: () => {},
         updateStageState: () => {},
-      },
-      {} as Window
+      }
     )
     return { coordinator, published }
   }
@@ -229,7 +225,7 @@ test('TurnCoordinator rejects mutating commands during shutdown and still serves
       publish: event => published.push(event),
       updateSettings() { assert.fail('unexpected settings update') },
       updateStageState() { assert.fail('unexpected stage update') },
-    }, {} as Window)
+    })
     if (reason === 'close') coordinator.close()
     else shutdown.abort()
     for (const frame of frames) await coordinator.handleCommand(frame)

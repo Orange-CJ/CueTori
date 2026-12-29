@@ -16,7 +16,7 @@ const delay = (ms: number) => new Promise<void>(r => setTimeout(r, ms))
 function unattachedCoordinator() {
   return new TurnRuntime({ initialSettings: baseSettings, initialStageState: {},
     config: makeDummyConfig(), shutdownSignal: new AbortController().signal, metrics: new Metrics(),
-    context: { isEventRevoked: () => false },
+    device: { filler: () => false },
   } as any)
 }
 
@@ -89,8 +89,7 @@ test('B3 cooldown preserves pending priority and delays run without empty UI eve
   const runs: string[] = []
   internal.run = async (d: any) => { runs.push(d.selected.id) }
   internal.mutedUntil = performance.now() + 80
-  const window = new Window(internal.deps.metrics, c.schedule, () => false)
-  c.attach({ publish() {}, updateSettings() {}, updateStageState() {} }, window)
+  const window = c.attach({ publish() {}, updateSettings() {}, updateStageState() {} })
   try {
     for (const id of ['gift', 'chat'] as const) {
       window.accept(makeEvent({ id, uid: id, tags: [id] }))

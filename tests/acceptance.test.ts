@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { createServer, type ServerResponse } from 'node:http'
 import { copyFile, mkdtemp, rm, readFile, readdir, writeFile, mkdir, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, dirname } from 'node:path'
+import { join, dirname, relative } from 'node:path'
 import { audioFormat, type Sentence } from '../contracts/index'
 import { makeDummyConfig } from './fixtures'
 import { execFileSync, spawn } from 'node:child_process'
@@ -21,6 +21,55 @@ import { cacheStability, recordCacheUsage } from '../server/acceptanceSoak'
 import { isLoopbackEndpoint, runDoctor } from '../server/acceptanceRuntime'
 import { snapshotRuntime, verifyRuntime } from '../server/acceptanceManifest'
 import { checkZipMembers, portableConfigSha256, portableConfigText, portableVersion } from '../tools/portable-release.mjs'
+
+test('turn core type-checks without application or adapter sources', async () => {
+  const ts = (await import('typescript')).default
+  const { config } = ts.readConfigFile('tsconfig.json', ts.sys.readFile)
+  const { options } = ts.parseJsonConfigFileContent(config, ts.sys, process.cwd())
+  options.skipLibCheck = false
+  // The shared emotion tables include an .mjs module.
+  options.allowJs = true
+  options.checkJs = true
+  options.noUncheckedSideEffectImports = true
+  const roots = new Set([
+    'ChatAllocation', 'ContentSafety', 'ContextManager', 'defaultPersona', 'InputRegistry', 'LoudnessNormalizer',
+    'PlaybackSession', 'ReplyCandidates', 'ReplyQueue', 'SentenceStream', 'Summary', 'SummaryFilter',
+    'TTSPipeline', 'TurnCoordinator', 'TurnTextStream', 'TurnWatchdog', 'types', 'Window',
+  ].map(name => 'server/' + name + '.ts'))
+  // Exclude alone still resolves type-only and transitive imports of the excluded files.
+  const allowed = (file: string) => {
+    const path = relative(process.cwd(), file).replaceAll('\\', '/')
+    return roots.has(path) || /^(contracts|server\/(turn|memory)|node_modules)\//.test(path) || path === 'package.json'
+  }
+  const host = ts.createCompilerHost(options)
+  host.fileExists = file => allowed(file) && ts.sys.fileExists(file)
+  host.readFile = file => allowed(file) ? ts.sys.readFile(file) : undefined
+  const program = ts.createProgram([...roots], options, host)
+  const errors = ts.getPreEmitDiagnostics(program)
+  assert.equal(errors.length, 0, ts.formatDiagnostics(errors, host))
+  const checker = program.getTypeChecker()
+  for (const file of program.getSourceFiles()) {
+    if (file.isDeclarationFile) continue
+    assert.ok(allowed(file.fileName), file.fileName)
+    for (const dep of ts.preProcessFile(file.text, true, true).importedFiles) {
+      assert.match(dep.fileName, /^(?:\.\.?\/|node:(crypto|events)$)/, file.fileName)
+      assert.ok(!dep.fileName.split('/').includes('node_modules'), dep.fileName)
+    }
+    // Check actual globals, not comments or local methods such as PauseSmoother.process.
+    const visit = (node: import('typescript').Node) => {
+      const key = ts.isStringLiteralLike(node) && ts.isElementAccessExpression(node.parent)
+      if ((ts.isIdentifier(node) || key) && /^(process|require|fetch)$/.test(node.text)) {
+        const symbol = ts.isShorthandPropertyAssignment(node.parent)
+          ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node)
+        assert.ok(!symbol?.declarations?.some(d => d.getSourceFile().isDeclarationFile), file.fileName)
+      }
+      if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword)
+        assert.ok(ts.isStringLiteralLike(node.arguments[0]), file.fileName)
+      ts.forEachChild(node, visit)
+    }
+    visit(file)
+  }
+})
 
 test('portable configuration matches the reviewed example after staging', async () => {
   const config = JSON.parse(await readFile('config.example.json', 'utf8'))
