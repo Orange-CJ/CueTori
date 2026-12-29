@@ -411,30 +411,58 @@ for (const phase of ['kernel-abort', 'after-close-and-wait']) {
   })
 }
 
+for (const mode of ['receipt', 'both', 'stage', 'replaced']) test('Demo caption follows first device start: ' + mode, async t => {
+  let played!: (id: string, ts: number, index?: number) => void
+  const device = {
+    ready: true, generation: 1, filler: () => false, async cutoff() {}, async end() {},
+    bindPlayback(callback: typeof played) { played = callback },
+    async submit(_: AudioChunk, { id }: Sentence) {
+      const ts = Date.now()
+      played('old', ts, 0)
+      if (mode === 'replaced') this.generation++
+      if (mode !== 'stage') for (const i of [0, 0, 1]) played(id, ts, i)
+      if (mode !== 'receipt') coordinator.emit({ type: 'playback_start', id, index: 0, ts, latencyMs: 0 })
+    },
+  }
+  const { coordinator, events } = await setupTurn(t, () => assert.fail(), { device })
+  assert.equal(await coordinator.playLocal('demo', firstSentence, 'bench', 'neutral', true), mode !== 'replaced')
+  played('demo', Date.now(), 2)
+  assert.equal(events.filter(e => e.type === 'control' && e.text_chunk === firstSentence).length,
+    mode === 'receipt' || mode === 'both' ? 1 : 0)
+})
+
 for (const started of [false, true]) test(`targeted demo stop ${started ? 'after' : 'before'} playback_start preserves SC and ignores stale ids`, async t => {
   const gate = deferred()
-  const turn = await setupTurn(t, () => assert.fail('paused reply reached LLM'), { submitAcknowledged: gate.promise })
+  const submitted = deferred()
+  let played!: (id: string, ts: number, index?: number) => void
+  const cut = t.mock.fn(async () => {})
+  const turn = await setupTurn(t, () => assert.fail('paused reply reached LLM'), {
+    device: { ready: true, filler: () => false, async end() {}, cutoff: cut,
+      bindPlayback(callback) { played = callback },
+      async submit() { submitted.resolve(); await gate.promise } },
+  })
   t.after(() => gate.resolve())
   const c = turn.coordinator
   await c.handleCommand({ type: 'QUEUE_CONTROL', requestId: 'pause', op: 'pause' })
   turn.window.accept(makeEvent({ uid: '1', tags: ['sc'] }))
   turn.window.flush()
   assert.equal((await c.handleDemo({ type: 'stop_demo', id: 'stale' })).ok, false)
-  const submitted = once(turn.notices, 'submit', { signal: AbortSignal.timeout(2500) })
   const demo = await c.handleDemo({ type: 'speak', text: firstSentence, emotion: 'neutral' })
   assert.ok(demo.id)
-  await submitted
+  await submitted.promise
   if (started) {
-    for (const index of [0, 1]) c.emit({ type: 'playback_start', id: demo.id, index, ts: Date.now(), latencyMs: 0 })
+    for (const index of [0, 1]) played(demo.id, Date.now(), index)
     assert.equal(turn.events.filter(e => e.type === 'control' && e.text_chunk === firstSentence).length, 1)
   }
   turn.window.accept(makeEvent({ uid: '2', tags: ['sc'] }))
   assert.equal((await c.handleDemo({ type: 'stop_demo', id: 'stale' })).ok, false)
-  assert.deepEqual(turn.deviceCalls, ['submit'])
+  assert.equal(cut.mock.callCount(), 0)
   const stopped = c.handleDemo({ type: 'stop_demo', id: demo.id })
   gate.resolve()
   assert.equal((await stopped).ok, true)
-  assert.equal(turn.deviceCalls.filter(call => call === 'cutoff').length, 1)
+  assert.equal(cut.mock.callCount(), 1)
+  played(demo.id, Date.now(), 2)
+  assert.equal(turn.events.filter(e => e.type === 'control' && e.text_chunk === firstSentence).length, Number(started))
   assert.ok(turn.window.hasCandidates)
   turn.window.flush()
   assert.equal(c.pendingCount, 2)

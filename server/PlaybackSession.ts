@@ -103,8 +103,10 @@ export class PlaybackSession {
     return this.stopping
   }
 
-  played(ts: number, index?: number): void {
-    if (!this.canCutoff || !this.sameDevice || (index !== undefined && this.starts.has(index))) return
+  // Returns true only for this stream's first accepted start.
+  played(ts: number, index?: number): boolean {
+    if (!this.canCutoff || !this.sameDevice || (index !== undefined && this.starts.has(index))) return false
+    const first = this.firstPlayout === null
     const now = performance.now()
     // Device timestamps include the DAC delay and the frame's offset in the output buffer.
     const at = now + (ts - Date.now())
@@ -112,6 +114,7 @@ export class PlaybackSession {
     if (index !== undefined) this.starts.set(index, at)
     this.accepted(now)
     notifyTrace(this.traces, this.id, 'playout', { segmentIndex: index, delayMs: Math.max(0, at - now) })
+    return first
   }
 
   confirmedText(pipeline: TTSPipeline): string {

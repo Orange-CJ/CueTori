@@ -115,7 +115,11 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
       return playback?.id === id ? playback : undefined
     }
     device?.bindPlayback?.(
-      (id, ts, index) => currentPlayback(id)?.played(ts, index),
+      (id, ts, index) => {
+        const playback = currentPlayback(id)
+        if (playback && playback.firstPcm !== null && playback.played(ts, index))
+          this.local.publishDemoCaption(playback)
+      },
       (id, at) => currentPlayback(id)?.limitPlayout(at),
     )
     this.window.onActivity?.(this.noteViewerActivity, () => this.resetIdleTimer(), (event, reason, reports) => {
@@ -236,7 +240,6 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
   emit = (event: Payload<ServerPayloads>, audience: 'stage' | 'operator' | 'all' = 'all'): void => {
     notify('turn.' + event.type, () => this.hub.publish(event, audience))
     this.deps.observe('hub', { ...event })
-    if (event.type === 'playback_start') this.local.publishDemoCaption(event.id)
   }
 
   canTriggerFiller = (id: string): boolean => {

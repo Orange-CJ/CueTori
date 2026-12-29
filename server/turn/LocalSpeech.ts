@@ -9,7 +9,6 @@ interface LocalPlayback {
   abort: AbortController
   playback: PlaybackSession
   readonly demoText: string | null
-  captionSent: boolean
   emotion: EmotionTag
 }
 
@@ -43,13 +42,12 @@ export class LocalSpeech {
     this.host.emit({ type: 'BARGE_IN', id: turn.id, reason })
   }
 
-  publishDemoCaption(id: string): void {
+  publishDemoCaption(playback: PlaybackSession): void {
     const turn = this.current
-    if (!turn || turn.id !== id || turn.abort.signal.aborted || turn.demoText === null || turn.captionSent) return
-    turn.captionSent = true
+    if (!turn || turn.playback !== playback || turn.demoText === null || !playback.canCutoff) return
     this.host.emit({
       type: 'control',
-      id,
+      id: turn.id,
       ...this.host.getMood(),
       mood_baseline: this.preferences.settings.mood_baseline,
       emotion_tag: turn.emotion,
@@ -98,7 +96,6 @@ export class LocalSpeech {
       abort: new AbortController(),
       playback: new PlaybackSession(id, this.deps.device, previousStop),
       demoText: demo ? text : null,
-      captionSent: false,
       emotion,
     }
     const input = async function* () {
