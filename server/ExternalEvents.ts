@@ -23,7 +23,12 @@ export function externalTokens(value: string | undefined): Map<string, Buffer> {
   return tokens
 }
 
+// Leave room for other inputs in the shared filter RPCs and window, across all V1 sources.
+const burst = { total: 16, perSource: 8, perViewer: 2, holdMs: 100 }
+
 export class ExternalEvents {
+  private readonly recent = new Set<{ source: string; viewerId: string }>()
+
   constructor(
     private readonly tokens: ReadonlyMap<string, Buffer>,
     private readonly config: Pick<Config, 'mentions' | 'keywords'>,
@@ -52,7 +57,23 @@ export class ExternalEvents {
     if (!chat || Object.keys(raw.payload).length !== 4) return 400
     const event = normalizePluginChat(chat, source, Number(raw.ts), this.config, 'external')
     if (!event) return 400
-    this.accept(event)
+    if (this.recent.size >= burst.total) return 429
+    let bySource = 0, byViewer = 0
+    for (const slot of this.recent) {
+      if (slot.source !== source) continue
+      bySource++
+      if (slot.viewerId === chat.viewerId) byViewer++
+    }
+    if (bySource >= burst.perSource || byViewer >= burst.perViewer) return 429
+
+    const slot = { source, viewerId: chat.viewerId }
+    this.recent.add(slot)
+    try {
+      this.accept(event)
+    } finally {
+      // Reserve through reentry. Arm after dispatch so delayed filter timeouts get to run first.
+      setTimeout(() => this.recent.delete(slot), burst.holdMs).unref()
+    }
     return 202
   }
 }

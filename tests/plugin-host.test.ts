@@ -13,6 +13,7 @@ import type { Payload, ServerPayloads } from '../contracts/index'
 import type { PluginCapability, PluginHostFrame } from '../contracts/plugin'
 import { buildManagedKernelArgs, parseDesktopArgs } from '../desktop/cli.mjs'
 import { normalizePluginChat } from '../server/input/published'
+import { ExternalEvents } from '../server/ExternalEvents'
 import { Metrics } from '../server/Metrics'
 import { loadPluginConfig, PluginHost } from '../server/PluginHost'
 import { StandaloneWSServer } from '../server/StandaloneWSServer'
@@ -1103,6 +1104,39 @@ test('event observers and filters get projected input, never raw UID or mutable 
   }
   assert.equal(await host.references(chat, new AbortController().signal), undefined)
   assert.deepEqual(host.modelTools(), [])
+})
+
+test('a V1 burst preserves gift filter decisions on both sides of the burst', { timeout: 10_000 }, async t => {
+  const { host, metrics } = await hostFixture(t, ['event.filter'], [
+    sendReady,
+    "if (frame.type === 'event.filter') send({type:'event.result', requestId:frame.requestId, action:'drop'})",
+  ])
+  host.start()
+  await until(() => host.status().plugins[0].state === 'ready')
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { window, queue } = waitingWindow(metrics, (event, signal) => host.beforeEvent(event, config, false, signal))
+  t.after(() => window.close())
+  const gifts: string[] = []
+  window.onActivity(() => false, undefined, (event, reason) => {
+    if (event.tags.includes('gift')) gifts.push(event.id + ':' + reason)
+  })
+  const ingress = new ExternalEvents(new Map(), config, event => window.accept(event))
+  // One synchronous burst before the worker can reply. Leave 16 RPCs for local inputs.
+  window.accept(makeEvent({ id: 'before', tags: ['gift'] }))
+  for (let i = 0; i < 14; i++) window.accept(makeEvent({ id: 'local' + i }))
+  for (let i = 0; i < 64; i++) {
+    const source = i % 2 ? 'a' : 'b'
+    const payload = { messageId: String(i), viewerId: String(i), nickname: 'viewer', text: 'chat' }
+    ingress.submit(source, JSON.stringify({ schemaVersion: 1, source, type: 'chat', ts: 1, payload }))
+  }
+  window.accept(makeEvent({ id: 'after', tags: ['gift'] }))
+  assert.equal(metrics.counters.has('plugin.fixture.event.filter.busy'), false)
+  assert.equal(metrics.counters.has('plugin.filter.overflow'), false)
+  await until(() => !window.hasCandidates)
+  t.mock.timers.reset()
+  assert.equal(metrics.counters.get('drop.plugin_filter'), 32)
+  assert.deepEqual(gifts, ['before:filtered', 'after:filtered'])
+  assert.equal(queue.count, 0)
 })
 
 test('hooks have a bounded wait, reject wrong/late replies and release pending calls on stop', { timeout: 10_000 }, async t => {
