@@ -173,7 +173,12 @@ export async function loadDotEnv(filePath = portableDataDir ? resolve(portableDa
 }
 
 export async function loadConfig(localPath?: string, portOverride?: number, requested?: LiveDanmakuSource): Promise<Config> {
-  const local = await readConfigSource(localPath)
+  return validateConfig(await readConfigSource(localPath), portOverride, requested)
+}
+
+export async function validateConfig(
+  local: Awaited<ReturnType<typeof readConfigSource>>, portOverride?: number, requested?: LiveDanmakuSource
+): Promise<Config> {
   if ('ttsEngine' in local && local.ttsEngine !== undefined && local.ttsEngine !== 'cosy') {
     throw new Error('config.ttsEngine must be cosy (vox has been removed)')
   }

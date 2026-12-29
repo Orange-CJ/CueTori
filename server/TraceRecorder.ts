@@ -211,9 +211,9 @@ export class TraceRecorder {
     if (saved) entry.saving = false
   }
 
-  read(id: string): EventTrace | null {
+  read(key: string | WorldEvent): EventTrace | null {
     this.prune(performance.now())
-    return this.index.get(id)?.data ?? null
+    return this.get(key)?.data ?? null
   }
 
   list(filter: TraceFilter): TraceSummary[] {
