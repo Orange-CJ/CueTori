@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { EventEmitter, once } from 'node:events'
-import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { cp, mkdtemp, readFile, rm, rmdir, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { WorldEvent } from '../contracts/index'
 import { buildLookup } from '../plugins/meme-wiki/lookup.mjs'
@@ -509,6 +509,39 @@ const twitchEnv = {
   TWITCH_CLIENT_ID: 'client', TWITCH_READER_ID: '21', TWITCH_BROADCASTER_ID: '42',
   TWITCH_ACCESS_TOKEN: 'fixture', CUETORI_EVENT_TOKEN: 'L'.repeat(40),
 }
+const validated = { client_id: 'client', user_id: '21', scopes: ['user:read:chat'], expires_in: 3600 }
+
+test('Twitch CLI checks configuration when launched through a directory junction', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'cuetori-twitch-'))
+  const cwd = join(dir, 'source')
+  t.after(async () => { await rm(cwd, { force: true }); await rmdir(dir) })
+  try {
+    await symlink(process.cwd(), cwd, 'junction')
+  } catch (error) {
+    if (process.platform !== 'win32' || (error as NodeJS.ErrnoException).code !== 'EPERM') throw error
+    return t.skip('Windows denied fixture junction creation')
+  }
+  const result = spawnSync(process.execPath, ['--import', 'tsx', 'tools/twitch/main.ts'], {
+    cwd, encoding: 'utf8', windowsHide: true, timeout: 5000,
+    env: { SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, TSX_DISABLE_CACHE: '1' },
+  })
+  assert.equal(result.status, 1, result.stderr)
+  assert.match(result.stderr, /invalid configuration/)
+})
+
+test('Twitch refuses an unbound reader before opening EventSub', async () => {
+  const { readSettings, runChat } = await import('../tools/twitch/main')
+  const config = readSettings(twitchEnv)
+  assert.throws(() => readSettings({ ...twitchEnv, TWITCH_ACCESS_TOKEN: twitchEnv.CUETORI_EVENT_TOKEN }))
+  for (const patch of [{ client_id: 'other' }, { user_id: '22' }, { scopes: [] }, { expires_in: 0 }]) {
+    let opened = false
+    await assert.rejects(runChat(config, new AbortController().signal, () => {}, {
+      fetch: async () => Response.json({ ...validated, ...patch }),
+      open: () => { opened = true; throw Error('unexpected connection') },
+    }), /authorization/)
+    assert.equal(opened, false)
+  }
+})
 
 test('Twitch keeps refusal and rate limit decisions when the error body fails', async () => {
   const { validate, readSettings, Refused, RateLimited } = await import('../tools/twitch/api')
@@ -539,8 +572,119 @@ test('Twitch measures 429 from the response Date and falls back to the local clo
   }
 })
 
+async function twitchSockets(t: TestContext) {
+  const { WebSocket, WebSocketServer } = await import('ws')
+  const sockets = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+  await once(sockets, 'listening')
+  t.after(() => { for (const socket of sockets.clients) socket.terminate(); sockets.close() })
+  const address = sockets.address()
+  assert.ok(address && typeof address !== 'string')
+  return { sockets, open: () => new WebSocket('ws://127.0.0.1:' + address.port) }
+}
+
+test('Twitch rebuilds a rejected subscription once using a fresh validated session', { timeout: 5000 }, async t => {
+  const { readSettings, runChat } = await import('../tools/twitch/main')
+  const { sockets, open } = await twitchSockets(t)
+  const calls: string[] = []
+  let session = 0
+  sockets.on('connection', socket => socket.send(JSON.stringify({ metadata: { message_type: 'session_welcome' },
+    payload: { session: { id: 's' + ++session, status: 'connected', keepalive_timeout_seconds: 10 } } })))
+  await assert.rejects(runChat(readSettings(twitchEnv), t.signal, () => {}, {
+    open,
+    fetch: async (url, init) => {
+      if (String(url).endsWith('/validate')) {
+        calls.push('validate')
+        return Response.json(validated)
+      }
+      calls.push(JSON.parse(String(init?.body)).transport.session_id)
+      return new Response(null, { status: 400 })
+    },
+  }), /Twitch HTTP 400/)
+  assert.deepEqual(calls, ['validate', 's1', 'validate', 's2'])
+})
+
+test('Twitch migrates one subscription and delivers ordinary chat once through V1', { timeout: 8000 }, async t => {
+  const { readSettings, runChat } = await import('../tools/twitch/main')
+  const { sockets, open } = await twitchSockets(t)
+  const received: WorldEvent[] = []
+  const ingress = new ExternalEvents(externalTokens(JSON.stringify({ 'twitch-42': twitchEnv.CUETORI_EVENT_TOKEN })),
+    makeDummyConfig(), event => received.push(event))
+  const server = new StandaloneWSServer({ settings: baseSettings, token: 'boot', metrics: new Metrics(),
+    onCommand: async () => {}, voices: [], modelUrl: '', externalEvents: ingress })
+  await server.listen(0)
+  t.after(() => server.close())
+  const config = readSettings({ ...twitchEnv, CUETORI_PORT: String(server.boundPort) })
+  const type = 'channel.chat.message'
+  const sub = (session_id: string) => ({
+    id: 'sub', type, version: '1', status: 'enabled', condition: { broadcaster_user_id: '42', user_id: '21' },
+    transport: { method: 'websocket', session_id },
+  })
+  const welcome = (id: string) => JSON.stringify({ metadata: { message_type: 'session_welcome' },
+    payload: { session: { id, status: 'connected', keepalive_timeout_seconds: 10 } } })
+  const chat = (session: string, id: string, notice: string, patch = {}, timestamp = '2026-01-01T00:00:00.123456789Z') => JSON.stringify({
+    metadata: { message_type: 'notification', subscription_type: type, subscription_version: '1',
+      message_id: notice, message_timestamp: timestamp },
+    payload: { subscription: sub(session), event: { broadcaster_user_id: '42', chatter_user_id: '33',
+      chatter_user_name: 'Viewer', message_type: 'text', message_id: id, message: { text: 'hello' }, ...patch } },
+  })
+  const abort = new AbortController()
+  let subscribed = 0
+  const opened: string[] = []
+  const reports = new EventEmitter()
+  const first = once(sockets, 'connection')
+  const task = runChat(config, abort.signal, code => reports.emit(code), {
+    open: url => { opened.push(url); return open() },
+    fetch: async (url, init) => {
+      if (String(url).endsWith('/validate')) return Response.json(validated)
+      subscribed++
+      const { id, status, ...body } = sub('one')
+      assert.deepEqual(JSON.parse(String(init?.body)), body)
+      return Response.json({ data: [sub('one')] }, { status: 202 })
+    },
+  })
+  t.after(async () => { abort.abort(); await task })
+  const [old] = await first
+  const ready = once(reports, 'subscribed')
+  old.send(welcome('one'))
+  await ready
+  const next = 'wss://eventsub.wss.twitch.tv/ws?reconnect=fixture'
+  const reconnect = JSON.stringify({ metadata: { message_type: 'session_reconnect' },
+    payload: { session: { id: 'one', status: 'reconnecting', reconnect_url: next } } })
+  const failed = once(sockets, 'connection')
+  old.send(reconnect)
+  const [candidate] = await failed
+  const retained = once(reports, 'migration_failed')
+  candidate.terminate()
+  await retained
+  const migrated = once(sockets, 'connection')
+  old.send(reconnect)
+  const [fresh] = await migrated
+  for (const [i, patch] of [{ chatter_user_id: '21' }, { broadcaster_user_id: '41' }, { cheer: { bits: 10 } },
+    { message: { text: 'Cheer1', fragments: [{ type: 'cheermote' }] } },
+    { channel_points_custom_reward_id: 'reward' }, { source_broadcaster_user_id: '43' },
+    { message_type: 'channel_points_highlighted' }].entries()) old.send(chat('one', 'bad' + i, 'bad' + i, patch))
+  const accepted = once(reports, 'accepted')
+  old.send(chat('one', 'leap', 'leap', {}, '2026-02-29T00:00:00Z'))
+  old.send(chat('one', 'hour', 'hour', {}, '2026-03-01T24:00:00Z'))
+  old.send(chat('one', 'original', 'first'))
+  await accepted
+  const retired = once(old, 'close')
+  fresh.send(welcome('two'))
+  await retired
+  const delivered = once(reports, 'accepted')
+  fresh.send(chat('two', 'original', 'other'))
+  fresh.send(chat('two', 'different', 'first'))
+  fresh.send(chat('two', 'second', 'last'))
+  await delivered
+  assert.deepEqual(opened, ['wss://eventsub.wss.twitch.tv/ws', next, next])
+  assert.equal(subscribed, 1)
+  assert.deepEqual(received.map(e => e.id), ['external:twitch-42::original', 'external:twitch-42::second'])
+  assert.equal(received[0].uid, 'external:twitch-42:33')
+  assert.equal(received[0].ts, Date.parse('2026-01-01T00:00:00.123Z'))
+})
+
 test('Twitch retries explicit local refusal once and never replays an unknown delivery', { timeout: 5000 }, async t => {
-  const { readSettings } = await import('../tools/twitch/api')
+  const { readSettings } = await import('../tools/twitch/main')
   const { Delivery } = await import('../tools/twitch/delivery')
   const { loopback } = await import('./fixtures/http')
   const bodies: string[] = []
