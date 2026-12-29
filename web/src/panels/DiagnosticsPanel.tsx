@@ -41,13 +41,13 @@ type Snapshot = { data: HttpDiagnostics; notice?: string }
 function ExternalInputs({ rows, stale }: { rows: ExternalSourceStatus[]; stale: boolean }) {
   const time = new Intl.DateTimeFormat(getLocale(), { dateStyle: 'short', timeStyle: 'medium', hour12: false })
   const reasons: Record<ExternalRejection, string> = {
-    400: t('格式错误', 'Invalid message'), 403: t('来源不符', 'Source mismatch'),
+    400: t('格式错误', 'Invalid message'), 403: t('来源或权限不符', 'Source or permission mismatch'),
     413: t('请求过大', 'Payload too large'), 415: t('内容类型错误', 'Unsupported content type'),
     422: t('不支持的事件', 'Unsupported event'), 429: t('本机限流', 'Local rate limit'),
     503: t('正在关停', 'Shutting down'),
   }
   return (
-    <StudioCard title={t('外部聊天 · V1', 'External chat · V1')} icon={<MessagesSquare />}
+    <StudioCard title={t('外部聊天', 'External chat')} icon={<MessagesSquare />}
       badge={stale ? <StatusPill label={t('上次数据', 'Previous data')} tone="warn" />
         : <StatusPill label={t(`已启用 ${rows.length} 个来源`, `${rows.length} enabled`)} />}
       hint={t('适配器在线状态未知。本机受理后仍可能去重、过滤或跳过。',
@@ -140,7 +140,7 @@ export function DiagnosticsReadout({ data, stage, pin, setPin, notice, setTrace,
           <dt>{t('音频设备', 'Audio device')}</dt><dd>{device.ready ? t('就绪', 'Ready') : t('未就绪', 'Not ready')} · PID {device.pid || '—'} {t('· 欠载', '· Underruns')} {device.underruns} {t('次', '')}</dd>
           <dt>{t('在途音频', 'Buffered audio')}</dt><dd>{device.bufferedMs === null ? '—' : t(`约 ${ms(device.bufferedMs)} ms`, `~${ms(device.bufferedMs)} ms`)}</dd>
           <dt>{t('B 站 / 回放', 'Bilibili / replay')}</dt><dd>{operatorLabel(sources[input.source])} · {operatorLabel(inputStateLabel(input.state, input.source))}</dd>
-          {data.externalSources?.length === 0 && <><dt>{t('外部聊天 · V1', 'External chat · V1')}</dt><dd>{t('未启用', 'Disabled')}</dd></>}
+          {data.externalSources?.length === 0 && <><dt>{t('外部聊天', 'External chat')}</dt><dd>{t('未启用', 'Disabled')}</dd></>}
           <dt>{t('共用队列', 'Shared queue')}</dt><dd>{t(`待处理 ${input.pending} 轮`, `Pending turns · ${input.pending}`)}</dd>
           <dt>{t('丢弃统计', 'Dropped events')}</dt>
           <dd>{drops.length === 0 ? '0' : drops.map(([key, count]) => (
