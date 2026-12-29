@@ -47,11 +47,11 @@ function ExternalInputs({ rows, stale }: { rows: ExternalSourceStatus[]; stale: 
     503: t('正在关停', 'Shutting down'),
   }
   return (
-    <StudioCard title={t('外部聊天', 'External chat')} icon={<MessagesSquare />}
+    <StudioCard title={t('外部输入', 'External inputs')} icon={<MessagesSquare />}
       badge={stale ? <StatusPill label={t('上次数据', 'Previous data')} tone="warn" />
         : <StatusPill label={t(`已启用 ${rows.length} 个来源`, `${rows.length} enabled`)} />}
       hint={t('适配器在线状态未知。本机受理后仍可能去重、过滤或跳过。',
-        'Adapter connectivity is unknown. Accepted messages may still be deduplicated, filtered or skipped.')}>
+        'Adapter connectivity is unknown. Accepted events may still be deduplicated, filtered or skipped.')}>
       {rows.map(({ source, lastAcceptedAt, lastRejected }) => (
         <div key={source} className="rounded-xl bg-[var(--well)] p-3">
           <strong className="font-mono [overflow-wrap:anywhere]">{source}</strong>
@@ -140,7 +140,7 @@ export function DiagnosticsReadout({ data, stage, pin, setPin, notice, setTrace,
           <dt>{t('音频设备', 'Audio device')}</dt><dd>{device.ready ? t('就绪', 'Ready') : t('未就绪', 'Not ready')} · PID {device.pid || '—'} {t('· 欠载', '· Underruns')} {device.underruns} {t('次', '')}</dd>
           <dt>{t('在途音频', 'Buffered audio')}</dt><dd>{device.bufferedMs === null ? '—' : t(`约 ${ms(device.bufferedMs)} ms`, `~${ms(device.bufferedMs)} ms`)}</dd>
           <dt>{t('B 站 / 回放', 'Bilibili / replay')}</dt><dd>{operatorLabel(sources[input.source])} · {operatorLabel(inputStateLabel(input.state, input.source))}</dd>
-          {data.externalSources?.length === 0 && <><dt>{t('外部聊天', 'External chat')}</dt><dd>{t('未启用', 'Disabled')}</dd></>}
+          {data.externalSources?.length === 0 && <><dt>{t('外部输入', 'External inputs')}</dt><dd>{t('未启用', 'Disabled')}</dd></>}
           <dt>{t('共用队列', 'Shared queue')}</dt><dd>{t(`待处理 ${input.pending} 轮`, `Pending turns · ${input.pending}`)}</dd>
           <dt>{t('丢弃统计', 'Dropped events')}</dt>
           <dd>{drops.length === 0 ? '0' : drops.map(([key, count]) => (

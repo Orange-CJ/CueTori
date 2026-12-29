@@ -270,7 +270,7 @@ TTS worker 按 `LIVE2D_CUDA_BIN` 环境变量、`cudaBin` 配置项、项目内 
 ### 常用运行模式
 
 - **桌面双窗**。请先按[环境准备](#环境准备)手动准备 Electron。
-  - 直接双击根目录 `启动桌面.cmd`，缺少 `web/dist` 或 `web/src`、`contracts/` 有更新时会自动重新构建前端。脚本在预检和自动构建期间清除 V1、V2 外部聊天口令和来源绑定，启动桌面前恢复原值。也可在构建后运行 `npm run desktop`。若目标端口已有内核，桌面会直接连接，否则会启动托管内核。关闭舞台窗口会退出托管内核及子 worker。
+  - 直接双击根目录 `启动桌面.cmd`，缺少 `web/dist` 或 `web/src`、`contracts/` 有更新时会自动重新构建前端。脚本在预检和自动构建期间清除 V1、V2 外部输入口令和来源绑定，启动桌面前恢复原值。也可在构建后运行 `npm run desktop`。若目标端口已有内核，桌面会直接连接，否则会启动托管内核。关闭舞台窗口会退出托管内核及子 worker。
   - 如需只附着外部内核、绝不自动启动，附加 `--no-kernel`。
 - **生产前端构建**：`npm run build`（产物输出至 `web/dist`，内核直接托管）
 - **前端开发热更**：内核使用 `npm run dev -- --dev`，另开终端运行 `npm run dev --workspace web`（访问 `http://127.0.0.1:5173`）。内核默认不信任 5173 Origin，仅 `--dev` 放行。
@@ -335,7 +335,7 @@ BliveChat 与 Web 直连共用聚合窗口、回复优先级和抢占限频。�
 
 「管理明细」支持修改和测试。首次保存以[内置词库](../plugins/meme-wiki/entries.json)为底本，在当前运行目录创建 `plugins/meme-wiki/entries.json`。默认完整路径为 `runtime/plugins/meme-wiki/entries.json`。升级前请备份自己维护的词库，迁移方式见[插件接入指南](PLUGIN-HOOKS.zh-CN.md)。
 
-[插件接入指南](PLUGIN-HOOKS.zh-CN.md)包含事件订阅与过滤、模型请求前补充资料、具名工具调用与结果回传，以及默认关闭的本机 `POST /v1/events` 和 [`POST /v2/events`](PLUGIN-HOOKS.zh-CN.md#v2-普通聊天)。V2 普通聊天需在启动前同时设置 `VTUBER_EVENT_TOKENS_V2` 和 `VTUBER_EVENT_SOURCES_V2`，逐来源绑定一个房间和授权。V1 变量与 Twitch 适配器保持原样。可选清单 `plugins/meme-wiki/with-tools.json` 授予两个查询工具，模型主动调用会多一次请求。原 V1 插件可沿用原有权限和握手。
+[插件接入指南](PLUGIN-HOOKS.zh-CN.md)包含事件订阅与过滤、模型请求前补充资料、具名工具调用与结果回传，以及默认关闭的本机 `POST /v1/events` 和 [`POST /v2/events`](PLUGIN-HOOKS.zh-CN.md#v2-普通聊天)。V2 普通聊天和[结构化礼物](PLUGIN-HOOKS.zh-CN.md#v2-结构化礼物)需在启动前同时设置 `VTUBER_EVENT_TOKENS_V2` 和 `VTUBER_EVENT_SOURCES_V2`，逐来源绑定一个房间和授权。V1 变量与 Twitch 适配器保持原样。可选清单 `plugins/meme-wiki/with-tools.json` 授予两个查询工具，模型主动调用会多一次请求。原 V1 插件可沿用原有权限和握手。
 
 单独加 `--plugins-config <文件>` 时仅加载指定清单，保留清单授权和原有开关记录。若要同时保留内置梗百科、语音和视觉，在新内核的同一命令末尾加 `--with-builtin-plugins`，清单中只列外部插件。详见[组合加载与停用记录](PLUGIN-HOOKS.zh-CN.md#自定义清单)。回放沿用单独加载方式。
 
