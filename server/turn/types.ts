@@ -35,6 +35,7 @@ export interface TurnDeps {
   modelTools?: () => ModelTool[]
   tts: TtsWorker
   device: PlaybackDevice
+  onUnconfirmedStop?: () => void
   voices: readonly string[]
   beforeEvent?: BeforeEvent
   shutdownSignal: AbortSignal

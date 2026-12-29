@@ -34,10 +34,13 @@ async function stopDevice(device: PlaybackDevice, id: string): Promise<boolean> 
 export interface PlaybackStream { readonly id: string; generation?: number }
 
 // Reserve the acknowledgement before abort listeners or the device can re-enter a stop.
-export function prepareDeviceStop(device: PlaybackDevice, stream: PlaybackStream) {
+export function prepareDeviceStop(device: PlaybackDevice, stream: PlaybackStream, onUnconfirmed?: () => void) {
   const { id, generation = device.generation } = stream
   let confirm!: (result: Promise<boolean>) => void
   const result = new Promise<boolean>(resolve => { confirm = resolve })
+  if (onUnconfirmed) void result.then(ok => {
+    if (!ok) notify('playback.unconfirmed_stop', onUnconfirmed)
+  })
   return { result, send: () => confirm(device.generation === generation ? stopDevice(device, id) : Promise.resolve(false)) }
 }
 
@@ -59,6 +62,7 @@ export class PlaybackSession {
     private readonly previousStop: Promise<boolean> | null = null,
     private readonly onStopped?: () => void,
     private readonly traces?: TurnTrace,
+    private readonly onUnconfirmedStop?: () => void,
   ) {
     this.stream = typeof stream === 'string' ? { id: stream } : stream
   }
@@ -89,7 +93,7 @@ export class PlaybackSession {
     }
     this.limitPlayout(performance.now())
     // A command needs both acknowledgements. Only this ID owns its speech_end.
-    const { result, send } = prepareDeviceStop(this.device, this.stream)
+    const { result, send } = prepareDeviceStop(this.device, this.stream, this.onUnconfirmedStop)
     this.stopping = this.previousStop
       ? Promise.all([this.previousStop, result]).then(([previous, current]) => previous && current)
       : result
@@ -117,13 +121,18 @@ export class PlaybackSession {
     return first
   }
 
+  // Only device receipts that reached their monotonic start time before a loss or stop.
+  *startedSegments() {
+    const until = Math.min(this.playoutUntil, performance.now())
+    for (const entry of this.starts) if (entry[1] <= until) yield entry
+  }
+
   confirmedText(pipeline: TTSPipeline): string {
     // A submit or a scheduled start does not prove the sentence finished. A later
     // sentence crossing the device clock confirms its predecessors, ended confirms the tail.
     if (this.ended) return pipeline.synthesizedBefore(Infinity)
     let before = 0
-    const until = Math.min(this.playoutUntil, performance.now())
-    for (const [index, at] of this.starts) if (at <= until) before = Math.max(before, index)
+    for (const [index] of this.startedSegments()) before = Math.max(before, index)
     return pipeline.synthesizedBefore(before)
   }
 

@@ -62,6 +62,7 @@ for (const during of ['abort', 'cutoff'] as const) test('duplicate demo stop sha
   await entered.promise
   assert.equal(await stop(id), false)
   assert.equal(await repeated, false)
+  assert.equal(coordinator.hasUnconfirmedStop, true)
   assert.deepEqual(cuts, [id])
 })
 
@@ -111,8 +112,12 @@ test(`filler cannot cross a device restart, active=${active}, stop=${stop}`, asy
     assert.ok(window.tryFiller(coordinator.operatorStatus.current!.id))
   }
   device.generation++
-  if (stop) await assert.rejects(coordinator.holdSpeech(), /not acknowledged/)
-  else {
+  if (stop) {
+    await assert.rejects(coordinator.holdSpeech(), /not acknowledged/)
+    assert.equal(coordinator.hasUnconfirmedStop, true)
+    const release = await coordinator.holdSpeech() // A new hold checks its own stops.
+    release()
+  } else {
     if (!active) window.flush()
     await coordinator.waitForActiveTurn()
   }

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import type { ClientFrame, DemoReply, DemoRequest, OperatorStatus } from '../contracts/index'
+import type { ClientFrame, DemoReply, DemoRequest, OperatorStatus, WorldEvent } from '../contracts/index'
 import type { Config } from './config'
 import { ContextManager } from './ContextManager'
 import { llmApiKey, makeLlmEndpoint, type LlmEndpoint } from './LlmEndpoint'
@@ -10,6 +10,7 @@ import { TurnCoordinator } from './TurnCoordinator'
 import { silentDiagnostics } from './turn/diagnostics'
 import type { TurnDeps } from './turn/types'
 import { errorMessage } from './types'
+import type { Window } from './Window'
 
 type ContextOptions = ConstructorParameters<typeof ContextManager>
 
@@ -31,13 +32,14 @@ type ContextBinding = {
 export type CoordinatorDeps = ContextBinding & RuntimeDeps
 
 interface RuntimeDeps extends Omit<OperatorDeps, 'context' | 'flushMemory'>,
-  Pick<TurnDeps, 'tts' | 'replyProvider' | 'idleIntervalOverrideMs' | 'shutdownSignal' | 'beforeEvent'> {
+  Pick<TurnDeps, 'tts' | 'replyProvider' | 'idleIntervalOverrideMs' | 'shutdownSignal' | 'beforeEvent' | 'onUnconfirmedStop'> {
   plugins?: Required<Pick<TurnDeps, 'references' | 'modelTools'>> | null
   device: TurnDeps['device'] & { readonly pid?: number }
   config: Config
   metrics: Metrics
   diagnostics?: boolean
   observe?: TurnDeps['observe']
+  completion?: TurnDeps['completion']
   getLlmKey?: () => string | undefined
   onProviderUsage?: LlmEndpoint['onProviderUsage']
   requestBudget?: LlmEndpoint['budget']
@@ -45,8 +47,35 @@ interface RuntimeDeps extends Omit<OperatorDeps, 'context' | 'flushMemory'>,
   auditDirectory: string | null
 }
 
+/** A single input and shutdown boundary for application hosts. Resources are closed by their owners. */
+export function createTurnSession(input: ContextBinding & Omit<RuntimeDeps, 'shutdownSignal'>, shutdown = new AbortController()) {
+  const coordinator = new TurnRuntime({ ...input, shutdownSignal: shutdown.signal })
+  let window: Window
+  return {
+    coordinator,
+    start(hub: OperatorHub) {
+      window = coordinator.attach(hub)
+      return window
+    },
+    accept(event: WorldEvent) {
+      if (!shutdown.signal.aborted) window.accept(event)
+    },
+    stop() {
+      shutdown.abort()
+      coordinator.close()
+    },
+    async drain(timeoutMs: number) {
+      return await coordinator.waitForActiveTurn(timeoutMs) && !coordinator.hasUnconfirmedStop
+    },
+  }
+}
+
 /** Application bindings for one coordinator. Only this layer sees operator frames and runtime paths. */
 export class TurnRuntime extends TurnCoordinator<OperatorHub> {
+  // A failed stop prevents a clean session handoff. It must never gate later turns or model changes.
+  private unconfirmedStop = false
+  get hasUnconfirmedStop(): boolean { return this.unconfirmedStop }
+
   private readonly commands: OperatorCommands
   private readonly devicePid: () => number
   private readonly getAstraStatus?: CoordinatorDeps['getAstraStatus']
@@ -79,11 +108,16 @@ export class TurnRuntime extends TurnCoordinator<OperatorHub> {
     super({
       config: { ttsPlaybackMode, ttsBufferMarginMs, ttsLoudnessNormalize, ttsTargetRmsDbfs, ttsEmotionGainDb,
         blockedWords, blockedReply, idleTopics },
-      completion: httpCompletion({ ...makeLlmEndpoint(config), onProviderUsage: input.onProviderUsage, budget: input.requestBudget },
+      completion: input.completion ?? httpCompletion({ ...makeLlmEndpoint(config), onProviderUsage: input.onProviderUsage, budget: input.requestBudget },
         input.getLlmKey ?? (() => llmApiKey(config))),
       metrics: input.diagnostics === false ? silentDiagnostics(metrics.faults) : metrics,
       context, shutdownSignal, tts: input.tts, device: input.device, voices: input.voices,
       beforeEvent: input.beforeEvent, replyProvider: input.replyProvider,
+      onUnconfirmedStop: () => {
+        if (this.unconfirmedStop) return
+        this.unconfirmedStop = true
+        return input.onUnconfirmedStop?.()
+      },
       references: input.plugins?.references.bind(input.plugins),
       modelTools: input.plugins?.modelTools.bind(input.plugins),
       idleIntervalOverrideMs: input.idleIntervalOverrideMs,

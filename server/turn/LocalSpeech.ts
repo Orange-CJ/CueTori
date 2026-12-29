@@ -23,7 +23,7 @@ export class LocalSpeech {
   private current: LocalPlayback | null = null
 
   constructor(
-    private readonly deps: Pick<TurnDeps, 'config' | 'device' | 'tts' | 'observe'>,
+    private readonly deps: Pick<TurnDeps, 'config' | 'device' | 'tts' | 'observe' | 'onUnconfirmedStop'>,
     private readonly preferences: TurnSettings,
     private readonly host: LocalHost,
   ) {}
@@ -92,7 +92,7 @@ export class LocalSpeech {
       id,
       run: new Promise<void>(resolve => { settleLocalRun = resolve }),
       abort: new AbortController(),
-      playback: new PlaybackSession(id, this.deps.device, previousStop),
+      playback: new PlaybackSession(id, this.deps.device, previousStop, undefined, undefined, this.deps.onUnconfirmedStop),
       demoText: demo ? text : null,
       emotion,
     }

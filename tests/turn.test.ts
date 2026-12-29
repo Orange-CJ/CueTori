@@ -371,6 +371,7 @@ for (const hook of ['ended', 'speech_end']) test('playback ends before priority 
 
 for (const loss of ['before', 'delayed', 'after']) test('device loss freezes the receipt before settlement: ' + loss, async t => {
   const confirmed = loss === 'after'
+  let starts: number | undefined
   const worker = Object.create(WorkerProcess.prototype)
   worker.close = async () => {}
   let now = 10_000
@@ -394,6 +395,7 @@ for (const loss of ['before', 'delayed', 'after']) test('device loss freezes the
         await sink['receive'](worker, { type: 'error', message: 'disconnected', ts: Date.now() - 500 })
       } else await sink.close()
       now += 500
+      starts = turn.coordinator.replyPlayback?.starts.size
     }
   }
   const turn = await setupTurn(t, (_, res) => {
@@ -402,6 +404,7 @@ for (const loss of ['before', 'delayed', 'after']) test('device loss freezes the
   }, { device: sink })
   t.after(() => sink.close())
   assert.equal((await turn.start(makeEvent({ tags: ['sc'] }))).ok, confirmed)
+  assert.equal(starts, confirmed ? 2 : 0)
   assert.equal(turn.sentences.length, 2)
   assert.deepEqual(turn.context.getMemorySnapshot().pairs.map(p => [p.said, p.delivery]),
     confirmed ? [[firstSentence + secondSentence, 'spoken']] : [['', 'unconfirmed']])
@@ -698,6 +701,10 @@ test(`interrupt only credits a preceding segment after playout, future=${future}
   const done = turn.start()
   await Promise.race([second.promise, done.then(() => assert.fail('expected second segment'))])
   assert.equal(errors.mock.calls.some(call => call.arguments.join(' ').includes('second playout')), traceFault)
+  const playback = turn.coordinator.replyPlayback!
+  assert.equal(playback.accepted, true)
+  assert.deepEqual([...playback.starts.keys()], future ? [0] : [0, 1])
+  playback.starts.clear() // A reader only owns a copy.
   await turn.coordinator.handleCommand({ type: 'BARGE_IN', scope: 'current', requestId: 'stop' })
   assert.ok((await done).cancelled)
   const pair = turn.context.getMemorySnapshot().pairs[0]

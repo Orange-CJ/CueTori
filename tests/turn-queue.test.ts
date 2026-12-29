@@ -1077,7 +1077,7 @@ for (const reason of ['filtered', 'expired']) test('first receipt includes final
 test('direct launch owns its SC before a merged gift notification clears the batch', async t => {
   const { coordinator, window, metrics, events } = await setupTurn(t, () => assert.fail('cleared SC reached the model'))
   const note = metrics.traces.note.bind(metrics.traces)
-  let drained: Promise<void> | undefined
+  let drained: ReturnType<typeof coordinator.waitForActiveTurn> | undefined
   t.mock.method(metrics.traces, 'note', (...args: Parameters<typeof note>) => {
     note(...args)
     if (args[1] === 'gift_merge') {
@@ -1089,7 +1089,7 @@ test('direct launch owns its SC before a merged gift notification clears the bat
   for (const id of ['G1', 'G2']) window.accept(makeEvent({ id, uid: 'B', text: '送出 鲜花 ×1', tags: ['gift'] }))
   window.flush()
   assert.ok(drained)
-  await drained
+  assert.equal(await drained, true)
   const done = events.filter(e => e.type === 'speak_done')
   assert.equal(done.length, 1)
   assert.equal(metrics.traces.read(String(done[0].id))?.outcome, 'interrupted')

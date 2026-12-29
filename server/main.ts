@@ -27,13 +27,12 @@ import { makeSummarizer } from './LLMStreamWorker'
 import { makeLlmEndpoint, llmApiKey, llmToolsEnabled } from './LlmEndpoint'
 import { CosyEngine } from './CosyEngine'
 import { DeviceSink } from './DeviceSink'
-import type { Window } from './Window'
 import { Recorder } from './DanmakuClient'
 import { normalizePluginChat } from './input/published'
 import { DanmakuInputManager } from './DanmakuInputManager'
 import { BliveChatHostManager, resolveBliveChatExecutable } from './BliveChatHostManager'
 import { AuditSession } from './AuditSession'
-import { TurnRuntime } from './TurnRuntime'
+import { createTurnSession, type TurnRuntime } from './TurnRuntime'
 import { Astra } from './Astra'
 import { loadAstraControl } from './AstraControl'
 import { PluginHost } from './PluginHost'
@@ -177,11 +176,8 @@ if (danmakuSource !== undefined) {
 }
 
 let recorder: Recorder | null = null
-let window!: Window
 let hub: StandaloneWSServer | null = null
-const acceptEvent = (event: WorldEvent): void => {
-  if (!shutdown.signal.aborted) window.accept(event)
-}
+const acceptEvent = (event: WorldEvent): void => turns.accept(event)
 // Keep explicit manual access to an external host on a separate port.
 const blivechatHost = replay !== null || config.blivechatPort === config.port ? null : new BliveChatHostManager({
   executablePath: resolveBliveChatExecutable(config.blivechatExecutable, blivechatConfigPath),
@@ -248,7 +244,7 @@ const astra = astraConfig && pluginHost ? new Astra(astraConfig, (pair, signal) 
     else coordinator.publishOperatorStatus()
   }) : undefined
 
-const coordinator: TurnRuntime = new TurnRuntime({
+const turns = createTurnSession({
   replyProvider: astra,
   getAstraStatus: astraControl && (() => astraControl.status(astra)),
   controlAstra: astraControl && (frame => astraControl.control(
@@ -272,7 +268,6 @@ const coordinator: TurnRuntime = new TurnRuntime({
   voices,
   initialSettings,
   initialStageState,
-  shutdownSignal: shutdown.signal,
   observe: audit.observe,
   auditDirectory: audit.directory,
   validateModelUrl: url => validateModelAssets(url, modelRoots),
@@ -290,7 +285,8 @@ const coordinator: TurnRuntime = new TurnRuntime({
           const outcome = await blivechatHost.stop()
           return outcome === 'already_stopped' ? 'BliveChat 当前未运行' : '已停止 BliveChat 进程树'
         },
-})
+}, shutdown)
+const coordinator: TurnRuntime = turns.coordinator
 
 metrics.traces.snapshot = () => ({
   pending: coordinator.pendingCount, llm: coordinator.llmState, ttsReady: tts.ready,
@@ -338,7 +334,7 @@ hub = new StandaloneWSServer({
   blivechatHost: blivechatHost?.status,
   onStageEvent: pluginHost?.publishStage,
 })
-window = coordinator.attach(hub)
+turns.start(hub)
 
 async function close(): Promise<void> {
   if (closing) return
@@ -379,8 +375,7 @@ async function close(): Promise<void> {
     }
   }
   try {
-    shutdown.abort()
-    coordinator.close()
+    turns.stop()
     const activeHub = hub
     const drained = activeHub === null ? Promise.resolve() : clean('hub.drain', () => activeHub.drainControlWrites())
     const pluginsClosed = pluginHost === null ? Promise.resolve() : drained.then(() => clean('plugins', () => pluginHost.close()))

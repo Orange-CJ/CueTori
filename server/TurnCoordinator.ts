@@ -175,6 +175,16 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
     if (filterChanged) this.publishOperatorStatus()
   }
 
+  // Copy only the current reply's receipts. A consumer cannot alter the playback or the queue.
+  get replyPlayback() {
+    if (!this.active) return null
+    const { decision, playback } = this.active
+    return {
+      eventId: decision.selected.id, accepted: playback.firstAccepted !== null,
+      starts: new Map(playback.startedSegments()),
+    }
+  }
+
   get pendingCount(): number {
     return this.queue?.count ?? 0
   }
@@ -316,7 +326,7 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
     if (!stream || stream.id !== id) return
     this.filler = null
     this.window.detachFiller(id)
-    const { result, send } = prepareDeviceStop(this.deps.device, stream)
+    const { result, send } = prepareDeviceStop(this.deps.device, stream, this.deps.onUnconfirmedStop)
     const cutoff = result.finally(() => {
       if (this.pendingCutoff === cutoff) this.pendingCutoff = null
     })
@@ -707,7 +717,7 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
     const playback = new PlaybackSession(stream, this.deps.device, this.pendingCutoff, () => {
       // Cutoff suppresses the device's speech_end. Keep captions alive until speak_done.
       if (!abort.signal.aborted) return this.emit({ type: 'speech_end', id: decision.id, ts: Date.now() })
-    }, this.deps.metrics.traces)
+    }, this.deps.metrics.traces, this.deps.onUnconfirmedStop)
     const turn: ActiveTurn = {
       decision, abort, modelAbort: new AbortController(), playback,
       started: performance.now(),
@@ -760,12 +770,14 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
     this.interrupt('operator')
   }
 
-  async waitForActiveTurn(timeoutMs = 2000): Promise<void> {
-    const runs = [this.activeRun, this.local.activeRun].filter((run): run is Promise<void> => run !== null)
-    if (runs.length === 0) return
+  async waitForActiveTurn(timeoutMs = 2000): Promise<boolean> {
+    if (!this.activeRun && !this.local.activeRun && !this.pendingCutoff) return true
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
-      await Promise.race([Promise.all(runs), new Promise<void>(resolve => { timer = setTimeout(resolve, timeoutMs) })])
+      return await Promise.race([
+        this.waitForStop(this.activeRun, this.local.activeRun),
+        new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), timeoutMs) }),
+      ])
     } finally {
       clearTimeout(timer)
     }

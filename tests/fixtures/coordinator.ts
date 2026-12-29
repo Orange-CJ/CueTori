@@ -4,7 +4,7 @@ import type { RequestListener } from 'node:http'
 import { audioFormat, type AudioChunk, type Payload, type Sentence, type ServerPayloads } from '../../contracts/index'
 import type { ContextManager } from '../../server/ContextManager'
 import { Metrics } from '../../server/Metrics'
-import { TurnRuntime, type CoordinatorDeps } from '../../server/TurnRuntime'
+import { createTurnSession, type CoordinatorDeps } from '../../server/TurnRuntime'
 import { baseSettings, makeDummyConfig, samplePcm } from '../fixtures'
 import { fixtureDir } from './workspace'
 import { llmEndpoint } from './sse'
@@ -47,7 +47,7 @@ export async function setupCoordinator(
     },
   }
 
-  const coordinator = new TurnRuntime({
+  const session = createTurnSession({
     config: makeDummyConfig({
       llmUrl,
       ttsPlaybackMode: 'stream',
@@ -72,15 +72,15 @@ export async function setupCoordinator(
     voices: ['bench'],
     initialSettings: { ...baseSettings, ...options.settingsOverrides },
     initialStageState: {},
-    shutdownSignal: new AbortController().signal,
     observe: () => {},
     auditDirectory: null,
     idleIntervalOverrideMs: options.idleIntervalOverrideMs,
   })
 
-  t.after(() => coordinator.close())
+  t.after(session.stop)
+  const { coordinator } = session
   const { context } = coordinator
-  const window = coordinator.attach(
+  const window = session.start(
     {
       publish(event) {
         events.push(event)
@@ -91,5 +91,5 @@ export async function setupCoordinator(
     }
   )
 
-  return { coordinator, context, metrics, events, notices, deviceCalls, spokenSentences, window, dir }
+  return { session, coordinator, context, metrics, events, notices, deviceCalls, spokenSentences, window, dir }
 }
