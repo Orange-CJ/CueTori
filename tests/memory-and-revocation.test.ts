@@ -1039,6 +1039,49 @@ test('a revocation forced inside the save callback cannot be overwritten by the 
   assert.equal(context.revocationStatus('B'), 'saved')
 })
 
+for (const fault of ['onSaved', 'setFaultSource', 'clearFaultSource'] as const) {
+  test(`a queued force keeps its own result when ${fault} throws`, async t => {
+    const metrics = new Metrics()
+    const logged = t.mock.method(console, 'error', () => {})
+    const fail = () => { throw Error(fault) }
+    if (fault !== 'onSaved') t.mock.method(metrics, fault, fail, { times: 1 })
+    const writes: PersistedMemory[] = []
+    const writer = new MemoryWriter(async state => {
+      writes.push(state)
+      if (writes.length === 1 && fault === 'setFaultSource') throw Error('disk')
+    }, metrics)
+    const context = new ContextManager(null, (snapshot, confirm) => {
+      writer.schedule(snapshot, fault === 'onSaved' && !writes.length ? fail : confirm)
+    })
+    context.revoke(['A'])
+    const first = writer.flush()
+    context.revoke(['B'])
+    const next = writer.force()
+    assert.equal(writer.flush(), next)
+    assert.deepEqual(await Promise.all([first, next]), [fault !== 'setFaultSource', true])
+    assert.ok(logged.mock.calls.some(call => String(call.arguments[1]).includes(fault)))
+    assert.equal(context.revocationStatus('A'), 'saved')
+    assert.equal(context.revocationStatus('B'), 'saved')
+    writer.beginShutdown()
+    context.revoke(['C'])
+    assert.equal(await writer.drain(), true)
+    assert.deepEqual(writes.map(state => state.revokedEventIds), [['A'], ['A', 'B'], ['A', 'B', 'C']])
+  })
+}
+
+test('a rejected write hands off to the queued snapshot without hiding the original error', async () => {
+  const writes: string[] = []
+  const writer = new MemoryWriter(async state => { writes.push(state.summary) }, new Metrics())
+  // Fail the predecessor after IO, outside the normal storage failure and notification paths.
+  writer.schedule({ ...emptyMemory, summary: 'A', get history(): never { throw Error('report failed') } })
+  const first = writer.force()
+  writer.schedule({ ...emptyMemory, summary: 'B' })
+  const next = writer.force()
+  await assert.rejects(first, /report failed/)
+  assert.equal(await next, true)
+  assert.deepEqual(writes, ['A', 'B'])
+})
+
 test('shutdown retries an in-flight failure and waits for a revoke arriving during its last save', async () => {
   const lastSave = gate()
   const release = gate()

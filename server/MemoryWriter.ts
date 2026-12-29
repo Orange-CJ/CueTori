@@ -50,10 +50,12 @@ export class MemoryWriter {
   force(): Promise<boolean> {
     if (this.queued) return this.queued
     if (!this.active) return this.write()
-    this.queued = this.active.done.then(() => {
+    const startNext = () => {
       this.queued = null
       return this.write()
-    })
+    }
+    // Wait for settlement only. Each caller gets the result of its own write.
+    this.queued = this.active.done.then(startNext, startNext)
     return this.queued
   }
 
@@ -76,15 +78,16 @@ export class MemoryWriter {
         this.lastSavedAt = Date.now()
         if (this.revision === revision) this.pending = null
         this.failures = 0
-        onSaved?.()
-        this.metrics.clearFaultSource('config_io', 'memory_save')
-        this.metrics.clearFaultSource('config_io', 'memory_load')
+        // IO has succeeded. Only the snapshot's callback can confirm individual targets.
+        if (onSaved) notify('memory.confirm', onSaved)
+        notify('memory.clearFault', () => this.metrics.clearFaultSource('config_io', 'memory_save'))
+        notify('memory.clearFault', () => this.metrics.clearFaultSource('config_io', 'memory_load'))
         report(true)
         return true
       },
       error => {
         this.failures++
-        this.metrics.setFaultSource('config_io', 'memory_save')
+        notify('memory.setFault', () => this.metrics.setFaultSource('config_io', 'memory_save'))
         console.error('memory.save', errorMessage(error))
         report(false)
         return false
