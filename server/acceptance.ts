@@ -120,6 +120,28 @@ function makeBaselineSettings(): Settings {
   }
 }
 
+// Only source inspection needs the compiler. Ignore comments and lookalike bindings outside super().
+async function hasCompletionBinding(source: string): Promise<boolean> {
+  const ts = (await import('typescript')).default
+  const file = ts.createSourceFile('TurnRuntime.ts', source, ts.ScriptTarget.Latest)
+  const runtime = file.statements.filter(ts.isClassDeclaration).find(node => node.name?.text === 'TurnRuntime')
+  const ctor = runtime?.members.find(ts.isConstructorDeclaration)
+  for (const statement of ctor?.body?.statements ?? []) {
+    if (!ts.isExpressionStatement(statement)) continue
+    const call = statement.expression
+    if (!ts.isCallExpression(call) || call.expression.kind !== ts.SyntaxKind.SuperKeyword) continue
+    const deps = call.arguments[0]
+    if (!deps || !ts.isObjectLiteralExpression(deps)) return false
+    const value = deps.properties.filter(ts.isPropertyAssignment)
+      .find(property => property.name.getText(file) === 'completion')?.initializer
+    return !!value && ts.isBinaryExpression(value) && value.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken &&
+      ts.isPropertyAccessExpression(value.left) && value.left.expression.getText(file) === 'input' &&
+      value.left.name.text === 'completion' && ts.isCallExpression(value.right) &&
+      value.right.expression.getText(file) === 'httpCompletion'
+  }
+  return false
+}
+
 export async function runInspectAcceptance(rootDir = process.cwd()): Promise<AcceptanceReport> {
   const [serverMain, coordinator, liveReply, replyModel, runtime, live2dHost, webMain, stageEntry, controlCenter, contractsIndex] = await Promise.all([
     readFile(join(rootDir, 'server', 'main.ts'), 'utf8'),
@@ -139,7 +161,7 @@ export async function runInspectAcceptance(rootDir = process.cwd()): Promise<Acc
   const checks = {
     input: serverMain.includes('DanmakuInputManager'),
     llm: coordinator.includes('new LiveReply') && liveReply.includes('new ReplyModel') &&
-      replyModel.includes('this.host.openCompletion(') && runtime.includes('completion: httpCompletion(') &&
+      replyModel.includes('this.host.openCompletion(') && await hasCompletionBinding(runtime) &&
       serverMain.includes('makeSummarizer('),
     tts: serverMain.includes('new CosyEngine'),
     layers: layers.every(layer => live2dHost.includes(`new ${layer}`)),
@@ -157,7 +179,7 @@ export async function runInspectAcceptance(rootDir = process.cwd()): Promise<Acc
     status: allOk ? 'INCOMPLETE' : 'FAIL',
     observed: {
       input: 'server/main.ts DanmakuInputManager',
-      llm: 'server/turn/LiveReply.ts new ReplyModel + server/turn/ReplyModel.ts openCompletion + server/TurnRuntime.ts httpCompletion + server/main.ts makeSummarizer',
+      llm: 'server/turn/LiveReply.ts new ReplyModel + server/turn/ReplyModel.ts openCompletion + server/TurnRuntime.ts input.completion ?? httpCompletion + server/main.ts makeSummarizer',
       tts: 'server/main.ts new CosyEngine',
       layers: 'web/src/Live2DHost.ts layers (Physiology, Emotion, GazeSpring, Mouth, Beat)',
       subscribers: 'web/src/main.ts bus + web/src/stageEntry.ts Live2DHost',

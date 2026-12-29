@@ -559,6 +559,32 @@ test('doctor inspects the selected Windows worker and its runtime DLL path witho
   }
 })
 
+test('inspect requires both the injected completion and HTTP default on the coordinator', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'cuetori-inspect-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  for (const path of [
+    'server/main.ts', 'server/TurnCoordinator.ts', 'server/turn/LiveReply.ts', 'server/turn/ReplyModel.ts',
+    'web/src/Live2DHost.ts', 'web/src/main.ts', 'web/src/stageEntry.ts', 'web/src/components/ControlCenter.tsx',
+    'contracts/index.ts',
+  ]) {
+    await mkdir(join(root, dirname(path)), { recursive: true })
+    await copyFile(path, join(root, path))
+  }
+  for (const binding of ['httpCompletion()', 'input.completion', 'input.completion ?? httpCompletion']) {
+    await writeFile(join(root, 'server/TurnRuntime.ts'), `
+      class TurnRuntime extends TurnCoordinator {
+        constructor(input) {
+          const unused = { completion: input.completion ?? httpCompletion() }
+          super({ completion: ${binding} })
+        }
+      }`)
+    const report = await runInspectAcceptance(root)
+    assert.equal(report.status, 'FAIL', binding)
+    assert.equal((report.observed.checks as { llm: boolean }).llm, false, binding)
+    assert.equal(report.observed.manualReviewPending, false, binding)
+  }
+})
+
 test('P3-4: accept.mjs inspects honestly as INCOMPLETE, covers open(target), routes --live, and drills faults', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'vtuber-p3-accept-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
