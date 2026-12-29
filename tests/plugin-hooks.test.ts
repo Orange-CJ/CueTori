@@ -539,6 +539,49 @@ test('Twitch measures 429 from the response Date and falls back to the local clo
   }
 })
 
+test('Twitch retries explicit local refusal once and never replays an unknown delivery', { timeout: 5000 }, async t => {
+  const { readSettings } = await import('../tools/twitch/api')
+  const { Delivery } = await import('../tools/twitch/delivery')
+  const { loopback } = await import('./fixtures/http')
+  const bodies: string[] = []
+  const ports = new Set<number>()
+  const port = await loopback(t, (req, res) => {
+    ports.add(req.socket.remotePort!)
+    let body = ''
+    req.on('data', part => { body += part })
+    req.on('end', () => {
+      bodies.push(body)
+      if (bodies.length === 3) res.destroy()
+      else if (bodies.length === 4) res.writeHead(101, { Connection: 'Upgrade', Upgrade: 'websocket' }).end()
+      else res.writeHead(bodies.length === 1 ? 429 : 202).end('read the full response')
+    })
+  })
+  const events = new EventEmitter()
+  const settings = readSettings({ ...twitchEnv, CUETORI_PORT: String(port) })
+  const delivery = new Delivery(settings, new Set(), code => events.emit(code), () => true)
+  t.after(() => delivery.close())
+  const send = (messageId: string, notice: string) => delivery.accept({
+    notice, received: performance.now(), ts: 1, payload: { messageId, viewerId: '33', nickname: 'Viewer', text: 'hi' },
+  })
+  const unknown = once(events, 'unknown')
+  send('first', 'a')
+  send('second', 'b')
+  await unknown
+  const duplicate = once(events, 'duplicate')
+  send('second', 'c')
+  await duplicate
+  assert.equal(bodies.length, 3)
+  assert.equal(bodies[0], bodies[1])
+  assert.equal(ports.size, 1)
+
+  const closed = once(events, 'unknown')
+  const next = once(events, 'accepted')
+  send('upgrade', 'd')
+  send('next', 'e')
+  await Promise.all([closed, next])
+  assert.deepEqual(bodies.slice(3).map(body => JSON.parse(body).payload.messageId), ['upgrade', 'next'])
+})
+
 function externalChat(source: string, id: number, viewer = id) {
   return JSON.stringify({ schemaVersion: 1, source, type: 'chat', ts: id + 1,
     payload: { messageId: String(id), viewerId: String(viewer), nickname: 'viewer', text: 'chat' } })
