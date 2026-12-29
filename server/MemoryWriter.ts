@@ -4,7 +4,7 @@ import type { Metrics } from './Metrics'
 import { errorMessage, notify } from './types'
 
 const saveDelayMs = 500
-const maxFailures = 5
+const autoDelaysMs = [saveDelayMs, 500, 1000, 2000, 4000]
 
 export class MemoryWriter {
   private revision = 0
@@ -26,13 +26,13 @@ export class MemoryWriter {
   schedule = (snapshot: PersistedMemory, onSaved?: () => void): void => {
     this.revision++
     this.pending = { snapshot, onSaved }
-    if (this.failures >= maxFailures) this.failures = 0
     this.scheduleTimer()
   }
 
   private scheduleTimer(): void {
-    if (this.closing || this.timer || this.active || this.queued || !this.pending || this.failures >= maxFailures) return
-    this.timer = setTimeout(() => void this.write(), saveDelayMs * 2 ** Math.max(0, this.failures - 1))
+    if (this.closing || this.timer || this.active || this.queued || !this.pending) return
+    const delayMs = autoDelaysMs[Math.min(this.failures, autoDelaysMs.length - 1)]
+    this.timer = setTimeout(() => void this.write(), delayMs)
   }
 
   // An ACK belongs to the first write covering this command, even if another snapshot arrives.
@@ -88,7 +88,8 @@ export class MemoryWriter {
       }
     ).finally(() => {
       this.active = null
-      this.scheduleTimer()
+      // Stop retrying an unchanged snapshot, but always give a newer revision a first attempt.
+      if (this.revision !== revision || this.failures < autoDelaysMs.length) this.scheduleTimer()
     })
     this.active = { revision, done }
     return done

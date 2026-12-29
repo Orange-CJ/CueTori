@@ -987,6 +987,40 @@ test('automatic retries stop at five failures but a duplicate revoke can force o
   assert.equal(metrics.faults.has('config_io'), false)
 })
 
+for (const arrival of ['during', 'after']) test(`a revocation ${arrival} the fifth failed write keeps the capped delay`, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const fifth = gate()
+  const writes: PersistedMemory[] = []
+  const writer = new MemoryWriter(async state => {
+    writes.push(state)
+    if (writes.length === 5) await fifth.promise
+    if (writes.length <= 5) throw Error('injected memory write failure')
+  }, new Metrics())
+  const context = new ContextManager(null, writer.schedule)
+  context.revoke(['A'])
+  for (const ms of [500, 500, 1000, 2000, 4000]) {
+    t.mock.timers.tick(ms)
+    await setImmediate()
+  }
+  assert.equal(writes.length, 5)
+  if (arrival === 'during') context.revoke(['B'])
+  fifth.release()
+  await setImmediate()
+  if (arrival === 'after') context.revoke(['B'])
+
+  t.mock.timers.tick(3999)
+  assert.equal(writes.length, 5)
+  assert.equal(writer.status.failures, 5)
+  assert.equal(context.revocationStatus('B'), 'pending')
+  context.revoke(['C'])
+  t.mock.timers.tick(1)
+  await setImmediate()
+  assert.equal(writes.length, 6)
+  assert.deepEqual(writes[5].revokedEventIds, ['A', 'B', 'C'])
+  assert.equal(context.revocationStatus('B'), 'saved')
+  assert.equal(writer.status.failures, 0)
+})
+
 test('shutdown retries an in-flight failure and waits for a revoke arriving during its last save', async () => {
   const lastSave = gate()
   const release = gate()
