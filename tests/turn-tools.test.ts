@@ -5,8 +5,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PluginHost } from '../server/PluginHost'
 import { normalizeWorld } from '../server/input/bilibili'
-import { makeDummyConfig, makeEvent } from './fixtures'
-import { writeDelta, finishStream } from './fixtures/sse'
+import { baseSettings, makeDummyConfig, makeEvent } from './fixtures'
+import { LLMStreamWorker } from '../server/LLMStreamWorker'
+import type { StreamEngine } from '../server/turn/ModelCompletion'
+import { llmEndpoint, writeDelta, finishStream } from './fixtures/sse'
 import { firstSentence, deferred, setupTurn } from './fixtures/turn'
 
 async function startWiki(t: TestContext, manifest: string) {
@@ -106,6 +108,42 @@ test('fragmented tool calls reach the real wiki, only the continuation ends TTS,
   const [old] = plugins.modelTools()
   await plugins.control('meme-wiki', 'restart')
   assert.equal(await old.invoke({ query: '行波管' }, new AbortController().signal), null)
+})
+
+test('selection contract rejects provisional text before tools and checks the real adapter', async t => {
+  async function check(select: NonNullable<StreamEngine['selectTools']>) {
+    const steps: string[] = []
+    for await (const event of select([], () => {}, [{ name: 'find', description: 'find', parameters: {} }])) {
+      assert.ok(!steps.includes('tools'), 'selection continued after handoff')
+      if (event.type === 'tools') {
+        assert.ok(!steps.includes('text'), 'provisional text before tools')
+        for await (const next of event.resume(() => ['{}'])) assert.notEqual(next.type, 'tools')
+      }
+      steps.push(event.type)
+    }
+    return steps
+  }
+  await assert.rejects(check(async function* () {
+    yield { type: 'text', delta: 'draft' }
+    yield { type: 'tools', calls: [{ name: 'find', arguments: '{}' }], async *resume() { yield { type: 'done', finishReason: 'stop' } } }
+  }), /provisional text/)
+  let requests = 0
+  const url = await llmEndpoint(t, (req, res) => {
+    req.resume()
+    if (++requests > 1) {
+      writeDelta(res, firstSentence)
+      finishStream(res)
+      return
+    }
+    writeDelta(res, 'draft')
+    const call = { index: 0, id: 'a', type: 'function', function: { name: 'find', arguments: '{}' } }
+    const choice = { delta: { tool_calls: [call] }, finish_reason: 'tool_calls' }
+    res.end('data: ' + JSON.stringify({ choices: [choice] }) + '\n\ndata: [DONE]\n\n')
+  })
+  const worker = new LLMStreamWorker('fixture', { ...baseSettings, thinking: 'disabled' },
+    AbortSignal.timeout(3000), { url, model: 'fixture' })
+  assert.deepEqual(await check(worker.selectTools!.bind(worker)), ['tools'])
+  assert.equal(requests, 2)
 })
 
 test('tool selection preserves the model instance', async t => {

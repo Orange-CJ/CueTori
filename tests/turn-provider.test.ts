@@ -383,6 +383,17 @@ async function setupAstra(t: TestContext, rotationMs = 0, onFrames?: () => void)
     get resumeUnsubscribe() { return resumeUnsubscribe } }
 }
 
+for (const cancel of [false, true]) test('Astra reports only a written live turn, cancel=' + cancel, async t => {
+  const controller = new AbortController()
+  const { astra, calls } = await setupAstra(t, 0, () => { if (cancel) controller.abort() })
+  const flushed: number[] = []
+  const stream = astra.stream([{ role: 'system', content: 'host' }], '画面', controller.signal,
+    e => { if (e.type === 'request_flushed') flushed.push(calls.length) }, () => {}, () => true)
+  for await (const _ of stream) {}
+  assert.deepEqual(flushed, cancel ? [] : [1])
+  assert.equal(calls.length, cancel ? 0 : 1)
+})
+
 test('without an HTTP key, paid replies wait for the provider and resume exactly once', async t => {
   let ready = false, declines = 0
   const recover = t.mock.fn(() => Infinity)

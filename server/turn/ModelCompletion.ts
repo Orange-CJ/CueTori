@@ -29,6 +29,7 @@ export interface ToolRequest {
 export interface StreamEngine {
   readonly trace?: TraceCode
   stream(prompt: Prompt, tail: (reason: string) => void): AsyncIterable<ModelEvent>
+  // Selection yields either committed answer text or one terminal tool request, never provisional text.
   readonly selectTools?: (prompt: Prompt, tail: (reason: string) => void,
     definitions: readonly ToolDefinition[]) => AsyncIterable<ModelEvent | ToolRequest>
 }

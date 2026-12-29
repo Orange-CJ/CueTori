@@ -180,7 +180,7 @@ class Connection {
     if (value.error || (value.method === 'error' && !p.willRetry)) throw Error('rpc')
   }
 
-  async call(method: string, params: object) {
+  async call(method: string, params: object, onFlushed?: () => void) {
     if (this.stopped) throw Error('closed')
     const id = ++this.seq
     const channel = new Channel<Frame>(1)
@@ -188,6 +188,7 @@ class Connection {
     const timer = setTimeout(() => channel.close(), 10000)
     try {
       await this.worker.send({ id, method, params })
+      onFlushed?.()
       for await (const reply of channel) {
         this.check(reply)
         return object(reply.result)
@@ -257,14 +258,14 @@ class Connection {
     }
   }
 
-  async *turn(threadId: string, input: object[], preheat = false): AsyncGenerator<StreamEvent> {
+  async *turn(threadId: string, input: object[], preheat = false, onFlushed?: () => void): AsyncGenerator<StreamEvent> {
     if (this.exhaustedUntil > Date.now()) throw new Limit()
     if (this.routes.has(threadId)) throw Error('busy')
     const channel = new Channel<Frame>(128)
     this.routes.set(threadId, channel)
     const timer = preheat ? setTimeout(() => channel.close(), 15000) : undefined
     try {
-      const start = await this.call('turn/start', { threadId, model: this.options.model, effort: 'low', environments: [], input })
+      const start = await this.call('turn/start', { threadId, model: this.options.model, effort: 'low', environments: [], input }, onFlushed)
       yield* this.readTurn(channel, start)
     } finally {
       clearTimeout(timer)
@@ -462,7 +463,6 @@ export class Astra {
     const deadline = setTimeout(() => { timedOut = true; abort() }, 6500)
     try {
       progress({ type: 'request', attempt: 1 })
-      progress({ type: 'request_flushed' })
       if (c.exhaustedUntil > Date.now()) throw new Limit()
       const route = selectedText ? gameRoute(selectedText, this.options.keywords) : 0
       let view = route ? await this.frames(route === 2, signal) : null
@@ -491,7 +491,7 @@ export class Astra {
       lane.uses++
       // Nothing optional can run between the final frame check and dispatch.
       try {
-        for await (const event of c.turn(lane.id, input)) {
+        for await (const event of c.turn(lane.id, input, false, () => progress({ type: 'request_flushed' }))) {
           if (signal.aborted || this.closed) return
           if (this.connection !== c) throw Error('timeout')
           clearTimeout(deadline)
