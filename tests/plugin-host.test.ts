@@ -11,7 +11,8 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { WebSocket } from 'ws'
 import type { Payload, ServerPayloads } from '../contracts/index'
 import type { PluginCapability, PluginHostFrame } from '../contracts/plugin'
-import { buildManagedKernelArgs, parseDesktopArgs } from '../desktop/cli.mjs'
+import { buildManagedKernelArgs, buildRelaunchArgs, parseDesktopArgs } from '../desktop/cli.mjs'
+import { parseLaunchArgs } from '../server/config-source.mjs'
 import { normalizePluginChat } from '../server/input/published'
 import { ExternalEvents } from '../server/ExternalEvents'
 import { Metrics } from '../server/Metrics'
@@ -1174,6 +1175,17 @@ test('desktop CLI validates and forwards --plugins-config to the managed kernel'
   assert.equal(args.pluginsConfig, path)
   assert.deepEqual(buildManagedKernelArgs(args, 8787).slice(-2), ['--plugins-config', path])
   assert.ok(!buildManagedKernelArgs(parseDesktopArgs([]), 8787).includes('--plugins-config'))
+  const combined = ['--plugins-config', path, '--with-builtin-plugins']
+  assert.deepEqual(buildManagedKernelArgs(parseDesktopArgs(combined), 8787).slice(-3), combined)
+  assert.ok(parseLaunchArgs(combined, 'record').options.has('--with-builtin-plugins'))
+  assert.throws(() => parseDesktopArgs(['--with-builtin-plugins']), /--plugins-config/)
+  assert.throws(() => parseDesktopArgs([...combined, '--no-kernel']), /--with-builtin-plugins/)
+  assert.throws(() => parseDesktopArgs([...combined, '--playground']), /--plugins-config/)
+  assert.throws(() => parseDesktopArgs([...combined, '--rehearsal']), /--rehearsal/)
+  assert.deepEqual(buildRelaunchArgs(combined, 'vts', true), [...combined, '--renderer', 'vts'])
+  assert.throws(() => parseLaunchArgs(combined, 'replay'), /--with-builtin-plugins/)
+  assert.throws(() => parseLaunchArgs([...combined, '--input', 'test']), /--with-builtin-plugins/)
+  assert.ok(parseLaunchArgs(['--plugins-config', path, '--input', 'test'], 'replay').options.has('--plugins-config'))
 })
 
 async function completeFilter(filter: ReturnType<PluginHost['beforeEvent']>) {

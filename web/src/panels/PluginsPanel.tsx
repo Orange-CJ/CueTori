@@ -333,7 +333,7 @@ export function PluginsPanel({ ctx, active }: { ctx: PanelContext; active: boole
           <p className="plugin-help">{t('变更功能会重启运行中的梗百科。', 'Changing features restarts a running meme dictionary.')}</p>}
         <details className="plugin-log">
           <summary>{t('使用自定义清单', 'Use a custom manifest')}</summary>
-          <p>{t('未指定清单时，内置插件默认停用。新内核启动时加', 'Without a custom manifest, built-in plugins are off by default. Start the core with')} <code>{t('--plugins-config 清单路径', '--plugins-config PATH')}</code>{t('，仅加载该清单。插件以本机用户权限运行，请只加载可信代码。', ' to load only that manifest. Plugins run with your local user permissions. Load only trusted code.')}</p>
+          <p>{t('未指定清单时，内置插件默认停用。新内核启动时加', 'Without a custom manifest, built-in plugins are off by default. Start the core with')} <code>{t('--plugins-config 清单路径', '--plugins-config PATH')}</code>{t('，仅加载该清单。要同时保留内置插件，再加', ' to load only that manifest. To keep the built-in plugins too, add')} <code>--with-builtin-plugins</code>{t('。插件以本机用户权限运行，请只加载可信代码。', '. Plugins run with your local user permissions. Load only trusted code.')}</p>
         </details>
         {!data.plugins.length && !data.errors.length && <p>{t('清单中还没有插件。', 'This manifest has no plugins.')}</p>}
         {data.errors.map((error, i) => <p className="studio-error" key={i}>{operatorError(error)}</p>)}

@@ -76,6 +76,7 @@ export function parseDesktopArgs(args) {
     hasBlivechatConfig: options.has('--blivechat-config'),
     blivechatConfig: options.get('--blivechat-config'),
     pluginsConfig: options.get('--plugins-config'),
+    includeBuiltins: options.has('--with-builtin-plugins'),
     tokenFile: resolve(options.get('--token-file') ?? join(runtimeDir, 'operator-token')),
     desktopTokenFile: resolve(join(runtimeDir, 'desktop-token')),
   }
@@ -106,6 +107,7 @@ export function buildManagedKernelArgs(cli, port) {
   if (cli.danmakuSource !== undefined) kernelArgs.push('--danmaku-source', cli.danmakuSource)
   if (cli.blivechatConfig !== undefined) kernelArgs.push('--blivechat-config', cli.blivechatConfig)
   if (cli.pluginsConfig !== undefined) kernelArgs.push('--plugins-config', cli.pluginsConfig)
+  if (cli.includeBuiltins) kernelArgs.push('--with-builtin-plugins')
   return kernelArgs
 }
 

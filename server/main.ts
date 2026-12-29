@@ -209,6 +209,7 @@ const astraControl = replay === null ? await loadAstraControl(runtimeDirectory, 
 }) : undefined
 const astraConfig = astraControl?.config
 const pluginHost = replay !== null && pluginsConfig === undefined ? null : await PluginHost.load(pluginsConfig, runtimeDirectory, {
+  includeBuiltins: options.has('--with-builtin-plugins'),
   astraEnabled: !!astraConfig,
   python: config.python,
   getToolBlock: () => {

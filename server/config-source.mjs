@@ -116,7 +116,7 @@ export function parseOptions(args, names, flags = [], rejectShortOptions = false
 export function parseLaunchArgs(args, mode = 'kernel') {
   const names = ['--config', '--manifest', '--runtime-dir', '--port', '--plugins-config']
   if (mode === 'kernel' || mode === 'desktop') names.push('--renderer', '--native-start')
-  const flags = ['--demo', '--demo-audit']
+  const flags = ['--demo', '--demo-audit', '--with-builtin-plugins']
   if (mode !== 'replay') names.push('--danmaku-source', '--blivechat-config')
   if (mode === 'kernel' || mode === 'replay') names.push('--input', '--speed')
   if (mode === 'kernel') names.push('--record')
@@ -128,6 +128,9 @@ export function parseLaunchArgs(args, mode = 'kernel') {
 
   // The wrappers require --out=-h for a literal -h, then forward it as two kernel arguments.
   const options = parseOptions(args, names, flags, mode === 'record' || mode === 'replay')
+  if (options.has('--with-builtin-plugins') && (!options.has('--plugins-config') ||
+      options.has('--no-kernel') || options.has('--input') || mode === 'replay'))
+    throw new Error('--with-builtin-plugins requires --plugins-config and a new non-replay kernel')
   const renderer = options.get('--renderer')
   if (renderer !== undefined && renderer !== 'live2d' && renderer !== 'vts')
     throw new Error('--renderer must be live2d or vts')

@@ -346,6 +346,8 @@ if (owner) app.whenReady().then(async () => {
       throw new Error(t('已有运行中的内核，无法指定本次启动角色。请关闭旧内核或使用空闲端口。', 'A running kernel already owns the avatar. Stop it or choose a free port.'))
     if (kernelRunning && cli.manifest !== undefined)
       throw new Error(t('无法用 --manifest 核对已运行的内核。请关闭旧内核或选择空闲端口。', 'Cannot verify a running kernel with --manifest. Stop it or choose a free port.'))
+    if (kernelRunning && cli.includeBuiltins)
+      throw new Error(t('无法对已运行的内核使用 --with-builtin-plugins。请关闭旧内核或选择空闲端口。', 'Cannot apply --with-builtin-plugins to a running kernel. Stop it or choose a free port.'))
     if (kernelRunning && cli.demoAudit)
       throw new Error(t('无法为已运行的内核启用 --demo-audit。请关闭旧内核或选择空闲端口。', 'Cannot enable --demo-audit for a running kernel. Stop it or choose a free port.'))
     if (kernelRunning && hasDanmakuSource && probe.danmakuSource !== danmakuSource) {
