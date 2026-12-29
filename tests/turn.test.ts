@@ -622,6 +622,28 @@ test('TurnCoordinator zero PCM fails the turn without consuming the viewer reply
   assert.ok(!JSON.stringify(prompt).includes(firstSentence))
 })
 
+test('English gaps and numbers survive split deltas, merged sentences and word breaks through playback', async t => {
+  for (const [reply, count] of [
+    ['I have 12 coins. I saved 25%.', 1],
+    ['I remember the first sentence. Can you stop the second one?', 2],
+    ['That trophy belongs to whoever can find the biggest pile of 12 coins. Save 25% for later.', 2],
+    ['Find the [emotion:happy]biggest prize.', 2],
+    ['One[emotion:sad]word.', 2],
+  ] as const) {
+    const turn = await setupTurn(t, (_, res) => {
+      for (const ch of reply) writeDelta(res, ch)
+      finishStream(res)
+    }, { ttsPlaybackMode: 'adaptive', blockedWords: ['unrelated'] })
+    assert.ok((await turn.start()).ok)
+    const visible = reply.replace(/\[emotion:\w+\]/gu, '')
+    assert.equal(turn.events.flatMap(e => e.type === 'control' ? e.text_chunk ?? '' : []).join(''), visible)
+    assert.equal(turn.sentences.length, count)
+    assert.equal(turn.sentences.map(s => s.text).join(''), visible)
+    assert.equal(turn.submissions.map(s => s.sentence.text).join(''), visible)
+    assert.equal(turn.context.getMemorySnapshot().pairs[0].said, visible)
+  }
+})
+
 test('device end confirms only successful TTS segments when one has no PCM', async t => {
   const turn = await setupTurn(t, (req, res) => {
     req.resume()

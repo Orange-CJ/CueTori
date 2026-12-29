@@ -65,7 +65,8 @@ export class TTSPipeline {
   synthesizedBefore(index: number): string {
     let text = ''
     for (const [i, sentence] of this.synthesized) if (i < index) text += sentence
-    return text
+    // A skipped opener or a secondary split may leave whitespace at the edges.
+    return text.trim()
   }
   private resolveInitialOpenSec(estimatedFirstSec: number): number {
     const steadySec = this.firstBufferSec
