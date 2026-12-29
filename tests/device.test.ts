@@ -30,6 +30,30 @@ test('DeviceSink rejects fractional credit and non-finite device clocks', async 
   }
 })
 
+test('only returned device credit advances a fixed window', async () => {
+  const grants: number[] = []
+  const sink = new DeviceSink(makeDummyConfig(), new Metrics(), () => {}, e => {
+    if (e.type === 'capacity') grants.push(sink['credit'])
+  })
+  const worker = Object.create(WorkerProcess.prototype)
+  worker.send = async () => {}
+  sink['worker'] = worker
+  const grant = (samples: number) => sink['receive'](worker, { type: 'capacity', samples })
+  await sink['receive'](worker, { type: 'ready' })
+  await grant(2)
+  await sink.submit({ samples: new Float32Array(2), sampleRate: 48000 },
+    { id: 'x', index: 0, text: 'x', emotion: 'neutral' }, new AbortController().signal)
+  await grant(1)
+  await grant(1)
+  const progress = sink['lastCreditAt']
+  await grant(0)
+  await sink['receive'](worker, { type: 'ready' })
+  await assert.rejects(grant(1), /invalid device credit/)
+  assert.deepEqual(grants, [2, 1, 2, 2])
+  assert.equal(sink['lastCreditAt'], progress)
+  assert.equal(sink['credit'], 2)
+})
+
 test('tracing includes same-emotion playout and only acknowledges a real cutoff frame', async () => {
   const metrics = new Metrics()
   const event = makeEvent()

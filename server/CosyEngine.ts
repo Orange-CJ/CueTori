@@ -385,6 +385,7 @@ export class CosyEngine implements SentenceEngine {
     if (e === null || typeof e !== 'object' || typeof e.type !== 'string')
       throw new Error('invalid Cosy frame')
     if (e.type === 'ready') {
+      if (this.ready) return
       if (e.sampleRate !== 24000 || e.channels !== 1) throw new Error('Cosy must output 24 kHz mono')
       const { executablePath, cosyLibraryPath, ...ready } = e
       // Never guess which copy of a bare command PATH resolved.
@@ -403,6 +404,7 @@ export class CosyEngine implements SentenceEngine {
         baseRevision: typeof e.baseRevision === 'string' && /^[a-f0-9]{40}$/u.test(e.baseRevision) ? e.baseRevision : null,
       }
       this.observe({ ...ready, ...build })
+      if (this.stopped || this.worker !== worker) return
       this.lastOpening = undefined
       this.cold = true
       this._workerInfo =
@@ -424,6 +426,7 @@ export class CosyEngine implements SentenceEngine {
       this.clearReadyTimer()
       this.ready = true
       this.publishGpuBusy(false)
+      if (this.stopped || this.worker !== worker) return
       this.failures = 0
       this.metrics.faults.delete('tts_exit')
       this.metrics.clearFaultSource('config_io', 'tts_start')
@@ -626,20 +629,21 @@ export class CosyEngine implements SentenceEngine {
     try {
       // Pause background work first. A synchronous stop here owns no native job yet.
       this.publishGpuBusy(true)
-      if (this.active !== job) return
-      if (signal.aborted) {
-        this.active = null
-        job.discard()
-        this.publishGpuBusy(false)
-        return
-      }
-      signal.addEventListener('abort', cancel, { once: true })
-      await this.sendCommand(worker, command)
-      job.resume()
-      for await (const chunk of job.channel) {
-        if (signal.aborted || job.discarded) break
-        yield chunk
-        await this.returnCredit(worker, job)
+      if (this.active === job) {
+        if (signal.aborted) {
+          this.active = null
+          job.discard()
+          this.publishGpuBusy(false)
+          return
+        }
+        signal.addEventListener('abort', cancel, { once: true })
+        await this.sendCommand(worker, command)
+        job.resume()
+        for await (const chunk of job.channel) {
+          if (signal.aborted || job.discarded) break
+          yield chunk
+          await this.returnCredit(worker, job)
+        }
       }
       if (signal.aborted) return
       if (job.error !== null) throw job.error

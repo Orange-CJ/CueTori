@@ -536,6 +536,22 @@ test('a stuck Cosy cancel expires independently and a waiting sentence can itsel
   assert.equal(samples, 64)
 })
 
+test('synchronous close on GPU busy reports the pending sentence without dispatch', async t => {
+  const { engine } = await startFlowWorker(t)
+  const send = t.mock.method(engine['worker']!, 'send')
+  const failures: string[] = []
+  engine.onGpuBusy = busy => {
+    if (!busy) return
+    engine.onGpuBusy = undefined
+    void engine.close()
+  }
+  const job = SpeechJob.prepare(engine, sentenceFor('close'))
+  assert.ok((await engine.synthesize(job, new AbortController().signal, f => failures.push(f)).next()).done)
+  assert.equal(send.mock.callCount(), 0)
+  assert.deepEqual(failures, ['failed'])
+  assert.equal(engine.ready, false)
+})
+
 test('matching Cosy end totals cannot credit implausibly short Mandarin output as complete', async t => {
   const { engine, metrics } = await startFlowWorker(t)
   const signal = new AbortController().signal
@@ -573,10 +589,11 @@ test('Cosy exit breaks a real DeviceSink credit wait and the same sink plays the
   }, null, { workerArgs: ['-e', `
     const send = frame => console.log(JSON.stringify(frame))
     send({type:'ready'})
-    send({type:'capacity',samples:1})
+    send({type:'capacity',samples:64})
+    let queued = 0
     require('node:readline').createInterface({input:process.stdin}).on('line', line => {
-      const {type,id} = JSON.parse(line)
-      if (type === 'submit') send({type:'submitted'})
+      const {type,id,sampleCount} = JSON.parse(line)
+      if (type === 'submit' && (id !== 'queued' || (queued += sampleCount) === 64)) send({type:'submitted'})
       if (type === 'cutoff') {
         send({type:'cutoff_done',id})
         send({type:'capacity',samples:64})

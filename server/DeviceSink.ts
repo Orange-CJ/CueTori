@@ -216,9 +216,23 @@ export class DeviceSink {
       this.stall(source, String(e.message ?? 'device error'), at - delay)
       return this.observe(e)
     }
+    if (e.type === 'capacity') {
+      // The first grant fixes this worker's capacity. Only consumed samples can be returned.
+      const samples = e.samples
+      if (typeof samples !== 'number' || !Number.isSafeInteger(samples) || samples < 0 ||
+          this.credit + samples > (this.capacity || MAX_DEVICE_CAPACITY))
+        throw new Error('invalid device credit')
+      if (!samples) return this.observe(e)
+      this.capacity ||= samples
+      this.queueProgress()
+      this.credit += samples
+      this.waiters.splice(0).forEach(r => r())
+      return this.observe(e)
+    }
     this.observe(e.type === 'ready' ? { ...e, devicePid: this.pid, launchCount: this.launchCount } : e)
+    if (source !== this.worker) return
     if (e.type === 'ready') {
-      if (source !== this.worker || exited(source)) return
+      if (this.ready || exited(source)) return
       clearTimeout(this.readyTimer)
       this.ready = true
       this.failures = 0
@@ -226,13 +240,6 @@ export class DeviceSink {
       this.fillerReady = e.fillers === true
       this.metrics.faults.delete('device_down')
       notify('device.ready', () => this.onWorkerReady?.(this.pid, this.launchCount))
-    } else if (e.type === 'capacity') {
-      if (typeof e.samples !== 'number' || !Number.isSafeInteger(e.samples) || e.samples < 0 || e.samples > MAX_DEVICE_CAPACITY)
-        throw new Error('invalid device credit')
-      if (e.samples > 0) this.queueProgress()
-      this.credit += e.samples
-      this.capacity = Math.max(this.capacity, this.credit)
-      this.waiters.splice(0).forEach(r => r())
     } else if (e.type === 'envelope') {
       if (
         typeof e.id !== 'string' ||
