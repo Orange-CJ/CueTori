@@ -141,6 +141,18 @@ def main():
     cut_remaining = 0
     underflow = False
 
+    # The writer may still be draining events when the stream fails. Compare
+    # device deadlines to the failure time, not to the time stdout unblocks.
+    lost_at = None
+
+    def fail_stream(message):
+        nonlocal lost_at
+        if stopping.is_set():
+            return
+        lost_at = time.time() * 1000
+        events.put({'type': 'error', 'message': message, 'ts': lost_at})
+        stopping.set()
+
     def write_events(files):
         pending_timers = {}
         if recording:
@@ -158,18 +170,16 @@ def main():
             while True:
                 event = events.get()
                 if event is None:
-                    for timer in list(pending_timers):
-                        timer.cancel()
-                        emit_stdout(pending_timers.pop(timer))
+                    # Shutdown does not prove the remaining DAC deadlines were reached.
+                    # The finally block cancels timers that have not delivered their marker.
                     if recording:
                         files.close()
                         emit_stdout({'type': 'tap_end', 'samples': tap_frames})
                     return
                 if event['type'] == '_ack_due':
-                    pending_event = pending_timers.pop(event['timer'], None)
-                    if pending_event is not None:
-                        emit_stdout(pending_event)
-                    continue
+                    event = pending_timers.pop(event['timer'], None)
+                    if event is None:
+                        continue
                 if event['type'] == '_render':
                     pcm = event.pop('pcm')
                     input_tap.write(event.pop('input').tobytes())
@@ -181,7 +191,11 @@ def main():
                     continue
                 if event['type'] in ('ended', 'cutoff_done') and 'ts' in event:
                     remaining = event['ts'] / 1000 - time.time()
-                    if remaining > 0 and not stopping.is_set():
+                    if lost_at is not None and event['ts'] > lost_at:
+                        continue
+                    if remaining > 0:
+                        if stopping.is_set():
+                            continue
                         marker = {'type': '_ack_due'}
                         timer = threading.Timer(remaining, events.put, args=(marker,))
                         timer.daemon = True
@@ -271,8 +285,7 @@ def main():
                     events.put({'type': 'underrun', 'active': speech_active, 'missingSamples': frames - pos if gap else 0, 'driver': bool(status.output_underflow), 'ts': audible_at})
                 underflow = gap
         except Exception as error:
-            events.put({'type': 'error', 'message': f'audio callback error: {error}'})
-            stopping.set()
+            fail_stream(f'audio callback error: {error}')
             raise sd.CallbackAbort
 
     def read_commands():
@@ -333,7 +346,7 @@ def main():
                 else:
                     raise ValueError('unknown device command')
         except (ValueError, KeyError, TypeError) as error:
-            events.put({'type': 'error', 'message': str(error)})
+            fail_stream(str(error))
         finally:
             stopping.set()
 
@@ -361,9 +374,7 @@ def main():
         output_device, settings = output_settings(config['device'])
 
         def on_stream_finished():
-            if not stopping.is_set():
-                events.put({'type': 'error', 'message': 'audio stream stopped unexpectedly'})
-                stopping.set()
+            fail_stream('audio stream stopped unexpectedly')
 
         with sd.OutputStream(device=output_device, samplerate=RATE, channels=1, dtype='float32', blocksize=HOP, callback=callback, finished_callback=on_stream_finished, extra_settings=settings, latency='low') as stream:
             events.put({'type': 'ready', 'audioPid': os.getpid(), 'sampleRate': RATE, 'channels': 1,
@@ -374,15 +385,13 @@ def main():
             stalled_ticks = 0
             while not stopping.wait(0.5):
                 if not stream.active:
-                    events.put({'type': 'error', 'message': 'audio stream inactive'})
-                    stopping.set()
+                    fail_stream('audio stream inactive')
                     break
                 current_blocks = callback_blocks
                 if current_blocks == last_blocks:
                     stalled_ticks += 1
                     if stalled_ticks >= 4:
-                        events.put({'type': 'error', 'message': 'audio callback stalled'})
-                        stopping.set()
+                        fail_stream('audio callback stalled')
                         break
                 else:
                     last_blocks = current_blocks

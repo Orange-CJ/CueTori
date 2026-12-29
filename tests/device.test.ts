@@ -63,6 +63,38 @@ test('tracing includes same-emotion playout and only acknowledges a real cutoff 
   assert.equal(steps.at(-1)?.code, 'cutoff_done')
 })
 
+async function submitSegment(sink: DeviceSink, worker: WorkerProcess, id: string, index = 0) {
+  await sink['receive'](worker, { type: 'capacity', samples: 1 })
+  assert.ok(await sink.submit({ samples: Float32Array.of(0.5), sampleRate: 48000 },
+    { id, index, text: '测试', emotion: 'neutral' }, new AbortController().signal))
+}
+
+test('a pending cutoff owns the gate through ended and settles before observers', async () => {
+  const worker = Object.create(WorkerProcess.prototype)
+  worker.send = async () => {}
+  const events: (string | boolean)[] = []
+  const sink = new DeviceSink(makeDummyConfig(), new Metrics(), e => events.push(e.type), e => {
+    if (e.type === 'cutoff_done') sink['resetState']()
+  })
+  sink['worker'] = worker
+  await sink['receive'](worker, { type: 'ready' })
+  sink.onPlaybackChange = () => events.push(sink.playing)
+  sink.bindPlayback((_id, _ts, index) => events.push('played ' + index))
+  const id = 'race'
+  // Submitted speech can have more than 256 short segments before the first played frame.
+  for (let i = 0; i < 257; i++) await submitSegment(sink, worker, id, i)
+  for (const index of [257, 0, 0])
+    await sink['receive'](worker, { type: 'played', id, index, ts: Date.now(), latencyMs: 0 })
+  const end = sink.end(id)
+  const stop = sink.cutoff(id)
+  await sink['receive'](worker, { type: 'ended', id, ts: Date.now() })
+  assert.equal(await end, false)
+  assert.equal(sink.playing, true)
+  await sink['receive'](worker, { type: 'cutoff_done', id })
+  assert.equal(await stop, true)
+  assert.deepEqual(events, ['played 0', true, 'playback_start', false])
+})
+
 test('a fading first segment still gates input until cutoff, without a turn or stage acknowledgement', async () => {
   const worker = Object.create(WorkerProcess.prototype)
   worker.send = async () => {}
@@ -72,7 +104,7 @@ test('a fading first segment still gates input until cutoff, without a turn or s
   sink.bindPlayback(() => events.push('played'))
   sink.onPlaybackChange = () => events.push(sink.playing)
   await sink['receive'](worker, { type: 'ready' })
-  sink['claimTurn']('fade', worker)
+  await submitSegment(sink, worker, 'fade')
   const frame = { type: 'played', id: 'fade', ts: 1, latencyMs: 0 }
   const stop = sink.cutoff('fade')
   await sink['receive'](worker, frame)
@@ -94,9 +126,9 @@ test('a played observer can cut the turn only after the segment was acknowledged
     }
   })
   sink['worker'] = worker
-  sink['claimTurn']('turn', worker)
   sink.bindPlayback((_id, _ts, index) => order.push('played ' + index))
   await sink['receive'](worker, { type: 'ready' })
+  await submitSegment(sink, worker, 'turn', 1)
   await sink['receive'](worker, { type: 'played', id: 'turn', index: 1, ts: Date.now(), latencyMs: 0 })
   await sink['receive'](worker, { type: 'cutoff_done', id: 'turn' })
   assert.deepEqual(order, ['played 1', 'observe'])
@@ -136,15 +168,57 @@ test('stage failures leave valid device frames and playout progress intact', asy
   await sink['receive'](worker, { type: 'ready', fillers: true })
   assert.ok(sink.filler('test'))
   await sink['receive'](worker, { type: 'envelope', id: 'test', frames: [0.1], ts: 1, latencyMs: 0 })
+  sink.bindPlayback(() => { throw Error('played observer failed') })
+  await submitSegment(sink, worker, 'test')
   await sink['receive'](worker, { type: 'played', id: 'test', index: 0, ts: 1, latencyMs: 0 })
-  const ended = sink.end('test')
+  const ended = sink.end('test', () => Promise.reject(Error('end observer failed')))
   await sink['receive'](worker, { type: 'ended', id: 'test', ts: 2 })
   assert.ok(await ended)
   await sink['receive'](worker, { type: 'played', id: 'test', index: 0, ts: 3, latencyMs: 0 })
   assert.equal(sink.playing, false)
   assert.deepEqual(frames, ['FILLER_TRIGGER', 'envelope', 'playback_start', 'speech_end'])
   assert.deepEqual(errors.mock.calls.map(call => call.arguments[0]),
-    ['device.FILLER_TRIGGER', 'device.envelope', 'device.playback_start'])
+    ['device.FILLER_TRIGGER', 'device.envelope', 'device.played', 'device.playback_start', 'device.ended'])
+})
+
+test('an acknowledged cutoff wins over a late write failure for both callers', async () => {
+  const worker = Object.create(WorkerProcess.prototype)
+  let reject!: (e: Error) => void
+  worker.send = () => new Promise<void>((_, fail) => { reject = fail })
+  worker.close = async () => {}
+  const sink = new DeviceSink(makeDummyConfig(), new Metrics(), () => {}, event => {
+    if (event.type === 'cutoff_done') void sink.close()
+  })
+  sink['worker'] = worker
+  await sink['receive'](worker, { type: 'ready' })
+  const stops = [sink.cutoff('x'), sink.cutoff('x')]
+  await sink['receive'](worker, { type: 'cutoff_done', id: 'x' })
+  reject(Error('closed during write'))
+  assert.deepEqual(await Promise.all(stops), [true, true])
+})
+
+test('exit drains the final device receipt before failing outstanding stops', async t => {
+  const sink = new DeviceSink(makeDummyConfig(), new Metrics(), () => {})
+  t.after(() => sink.close())
+  const worker = Object.create(WorkerProcess.prototype)
+  let drain!: () => void
+  worker.stdoutDrained = new Promise<void>(resolve => { drain = resolve })
+  worker.send = worker.close = async () => {}
+  sink['worker'] = worker
+  await sink['receive'](worker, { type: 'ready', fillers: true })
+  const end = sink.end('spoken')
+  const stop = sink.cutoff('stopping')
+  worker.child = { exitCode: 0 }
+  sink['stall'](worker, 'exit')
+  const duringExit = [sink.ready, sink.fillerReady]
+  await sink['receive'](worker, { type: 'ready', fillers: true })
+  await sink['receive'](worker, { type: 'ended', id: 'spoken', ts: 1 })
+  const triggered = sink.filler('next')
+  drain()
+  assert.deepEqual(duringExit, [false, false])
+  assert.equal(triggered, false)
+  assert.deepEqual(await Promise.all([end, stop]), [true, false])
+  assert.equal(sink.ready, false)
 })
 
 test('a failed end notification does not poison device IO or suppress the acknowledgement', async t => {
