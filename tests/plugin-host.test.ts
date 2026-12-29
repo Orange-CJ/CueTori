@@ -597,6 +597,114 @@ test('built-in preferences fail closed and never commit a failed grant change', 
   assert.match(corrupt.status().errors[0], /plugins-builtin.json/)
 })
 
+test('combined manifests reserve even unavailable built-ins and isolate errors by source', async t => {
+  const { root, runtime, configPath, load, host } = await hostFixture(t, ['stage.read'], [sendReady], { includeBuiltins: true })
+  const builtins = ['meme-wiki', 'voice-input', 'vision-input']
+  assert.deepEqual(host.status().plugins.map(p => p.id), [...builtins, 'fixture'])
+  const reload = async () => {
+    const copy = await load()
+    t.after(() => copy.close())
+    return copy.status()
+  }
+  await mkdir(runtime)
+  await writeFile(join(runtime, 'plugins-builtin.json'), '{')
+  const fixture = { manifest: 'plugin.json', grant: ['stage.read'] }
+  await writeFile(join(root, 'shadow.json'), JSON.stringify({
+    id: 'meme-wiki', apiVersion: 1, entry: 'plugin.mjs', permissions: ['stage.read'],
+  }))
+  await writeFile(configPath, JSON.stringify({ plugins: [
+    { ...fixture, manifest: 'shadow.json' },
+    { manifest: join(process.cwd(), 'plugins/voice-input/plugin.json'), grant: ['admin.provide', 'chat.publish', 'context.provide'] },
+    { ...fixture, grant: ['chat.publish'] }, fixture, { ...fixture, grant: [] },
+  ] }))
+  const partial = await reload()
+  assert.deepEqual(partial.plugins.map(p => p.id), ['voice-input', 'vision-input', 'fixture'])
+  assert.deepEqual(partial.plugins.at(-1)?.granted, ['stage.read'])
+  assert.equal(partial.errors.length, 5)
+  await writeFile(configPath, '{')
+  const broken = await reload()
+  assert.deepEqual(broken.plugins.map(p => p.id), ['voice-input', 'vision-input'])
+  assert.equal(broken.errors.length, 2)
+})
+
+for (const [id, filename] of [
+  ['meme-wiki', 'plugins-builtin.json'], ['voice-input', 'plugins-voice.json'], ['vision-input', 'plugins-vision.json'],
+] as const) {
+  test(`combined plugins never overwrite a launch list in ${filename}`, async t => {
+    const runtime = await tempDir(t)
+    const file = join(runtime, filename)
+    const list = JSON.stringify({
+      ...(id === 'meme-wiki' ? { enabled: false, context: true, tools: false } : { enabled: true }),
+      plugins: [{ manifest: join(process.cwd(), 'plugins/examples/stage-caption/plugin.json'), grant: ['stage.read'] }],
+    })
+    await writeFile(file, list)
+    const host = await PluginHost.load(file, runtime, {
+      includeBuiltins: true, onChat: () => assert.fail(), getStagePlayback: () => [],
+      isPlaying: () => false, isAudioReady: () => false, count() {},
+    })
+    t.after(() => host.close())
+    const action = await host.control(id, id === 'meme-wiki' ? 'enableTools' : 'disable')
+    assert.equal(await readFile(file, 'utf8'), list)
+    assert.equal(action, 'unknown')
+    assert.ok(host.status().errors.some(error => error.includes(filename)))
+    assert.deepEqual(host.status().plugins.map(p => p.id),
+      ['meme-wiki', 'voice-input', 'vision-input', 'stage-caption'].filter(key => key !== id))
+    assert.equal(await host.control('stage-caption', 'disable'), 'ok')
+    assert.equal(await readFile(file, 'utf8'), list)
+  })
+}
+
+test('combined plugins never overwrite an external plugin manifest in a preference file', async t => {
+  const { root, configPath, load } = await hostFixture(t, ['stage.read'], [sendReady], { includeBuiltins: true })
+  const file = join(root, 'plugins-voice.json')
+  const manifest = JSON.stringify({ apiVersion: 1, id: 'fixture', entry: 'plugin.mjs', permissions: ['stage.read'], enabled: true })
+  await writeFile(file, manifest)
+  await writeFile(configPath, JSON.stringify({ plugins: [{ manifest: 'plugins-voice.json', grant: ['stage.read'] }] }))
+  const host = await load(configPath, root)
+  t.after(() => host.close())
+  assert.equal(await host.control('voice-input', 'disable'), 'unknown')
+  assert.equal(await host.control('fixture', 'disable'), 'ok')
+  assert.equal(await readFile(file, 'utf8'), manifest)
+})
+
+test('combined plugins keep grants, data paths and disabled IDs with their original owners', async t => {
+  const { root, runtime, configPath, load, frames, host } = await hostFixture(t, ['stage.read'], [
+    "if (frame.type === 'hello') appendFileSync(new URL('./dir', import.meta.url), process.env.VTUBER_PLUGIN_DATA_DIR)",
+    sendReady,
+  ], { includeBuiltins: true })
+  const wiki = 'meme-wiki'
+  const external = 'fixture'
+  const canonical = process.platform === 'win32' ? configPath.toLowerCase() : configPath
+  const file = join(runtime, 'plugins-' + createHash('sha256').update(canonical).digest('hex').slice(0, 16) + '.json')
+  const prefs = join(runtime, 'plugins-builtin.json')
+  assert.equal(await host.control(wiki, 'enableTools'), 'ok')
+  await host.close()
+  await writeFile(file, JSON.stringify({ disabled: [wiki, 'absent'] }))
+  const combined = await load()
+  t.after(() => combined.close())
+  assert.equal(await combined.control(external, 'enableTools'), 'forbidden')
+  assert.equal(await combined.control(wiki, 'enable'), 'ok')
+  combined.start()
+  await until(() => combined.status().plugins.filter(p => p.state === 'ready').length === 2)
+  assert.deepEqual((await frames())[0], { type: 'hello', apiVersion: 1, id: external, granted: ['stage.read'] })
+  assert.equal(await readFile(join(root, 'dir'), 'utf8'), join(runtime, 'plugins', external))
+  assert.equal(combined.modelTools().length, 2)
+  const saved = await readFile(prefs, 'utf8')
+  assert.equal(await combined.control(external, 'disable'), 'ok')
+  assert.equal(await readFile(prefs, 'utf8'), saved)
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')).disabled.sort(), ['absent', external, wiki])
+  await combined.close()
+  const again = await load()
+  t.after(() => again.close())
+  assert.deepEqual(again.status().plugins.filter(p => p.enabled).map(p => p.id), [wiki])
+  await rm(file)
+  await mkdir(file)
+  await assert.rejects(again.control(external, 'enable'))
+  assert.equal(again.status().plugins.find(p => p.id === external)?.enabled, false)
+  assert.equal(await again.control(wiki, 'disable'), 'ok')
+  assert.equal(JSON.parse(await readFile(prefs, 'utf8')).enabled, false)
+})
+
 test('explicit inputs require the bundled entry, interpreter and complete protections', async t => {
   const root = await tempDir(t)
   const path = join(root, 'plugins.json')

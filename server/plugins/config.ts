@@ -12,6 +12,7 @@ import { isRecord } from '../types'
 import { sanitizeChildEnv } from '../childEnv'
 
 export interface PluginConfigOptions {
+  includeBuiltins?: boolean
   python?: string
   count: (name: string) => void
 }
@@ -67,11 +68,19 @@ function stateStem(path: string): string {
   return 'plugins-' + createHash('sha256').update(path).digest('hex').slice(0, 16)
 }
 
+async function readPreferences(runtime: string, file: string): Promise<unknown> {
+  const state = await readJson(resolve(runtime, file))
+  // Preference saves replace the entire file, including any launch list or manifest stored there.
+  if (isRecord(state) && ('plugins' in state || ('apiVersion' in state && 'entry' in state)))
+    throw new Error(`请将插件清单或声明移出偏好文件 ${file}`)
+  return state
+}
+
 async function readOptOuts(runtime: string, stem: string): Promise<string[] | null> {
   const file = stem + '.json'
   let state: unknown
   try {
-    state = await readJson(resolve(runtime, file))
+    state = await readPreferences(runtime, file)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
     console.error('plugin.preferences', file, String(error))
@@ -83,14 +92,18 @@ async function readOptOuts(runtime: string, stem: string): Promise<string[] | nu
   return state.disabled
 }
 
-export async function loadPluginConfig(
-  path: string, options: { python?: string; onError?: (index: number, error: unknown) => void } = {},
-): Promise<PluginDefinition[]> {
-  return parsePluginConfig(dirname(path), await readJson(path), options.onError, options.python)
+interface ManifestOptions {
+  python?: string
+  reserved?: ReadonlySet<string>
+  onError?: (index: number, error: unknown) => void
+}
+
+export async function loadPluginConfig(path: string, options: ManifestOptions = {}): Promise<PluginDefinition[]> {
+  return parsePluginConfig(dirname(path), await readJson(path), options)
 }
 
 async function parsePluginConfig(
-  directory: string, config: unknown, onError?: (index: number, error: unknown) => void, python?: string,
+  directory: string, config: unknown, { python, reserved, onError }: ManifestOptions,
 ): Promise<PluginDefinition[]> {
   if (!isRecord(config) || !Array.isArray(config.plugins)) throw new Error('plugin config requires a plugins array')
   const project = await realpath(projectRoot)
@@ -111,6 +124,7 @@ async function parsePluginConfig(
       const entryPath = manifest.entry.trim()
       if (!entryPath || isAbsolute(entryPath)) throw new Error('invalid V1 plugin manifest')
       const { id } = manifest
+      if (reserved?.has(id)) throw new Error(`reserved built-in plugin id ${id}`)
       if (definitions.has(id)) throw new Error(`duplicate plugin id ${id}`)
       const requested = capabilities(manifest.permissions)
       const granted = capabilities(item.grant)
@@ -157,6 +171,7 @@ async function parsePluginConfig(
 const wikiId = 'meme-wiki'
 const builtinStem = 'plugins-builtin'
 const inputStems = new Map([['voice-input', 'plugins-voice'], ['vision-input', 'plugins-vision']])
+const builtinIds = new Set([wikiId, ...inputStems.keys()])
 const projectRoot = fileURLToPath(new URL('../../', import.meta.url))
 
 function pluginPython(python = 'python'): string {
@@ -174,12 +189,12 @@ async function loadBuiltinInput(kind: 'voice' | 'vision', runtime: string, disab
   const { id, grant, adminActions } = builtinInputs.find(spec => spec.kind === kind)!
   const [input] = await parsePluginConfig(projectRoot, { plugins: [{
     manifest: `plugins/${id}/plugin.json`, grant, adminActions,
-  }] }, (_, error) => { throw error }, python)
+  }] }, { python, onError: (_, error) => { throw error } })
   if (input.builtinInput !== kind) throw new Error(`内置插件 ${id} 入口无效`)
   disabled.add(id)
   const file = inputStems.get(id) + '.json'
   try {
-    const state = await readJson(resolve(runtime, file))
+    const state = await readPreferences(runtime, file)
     if (!isRecord(state) || typeof state.enabled !== 'boolean') throw new Error(`invalid settings in ${file}`)
     if (state.enabled) disabled.delete(id)
   } catch (error) {
@@ -195,13 +210,13 @@ async function loadBuiltinWiki(runtime: string, disabled: Set<string>): Promise<
     manifest: 'plugins/meme-wiki/plugin.json',
     grant: ['context.provide', 'tool.provide', 'admin.provide'],
     tools: ['lookup', 'example'], adminActions: ['list', 'test', 'upsert', 'delete'],
-  }] }, (_, error) => { throw error })
+  }] }, { onError: (_, error) => { throw error } })
   if (wiki.id !== wikiId || !wiki.tools || relative(root, wiki.entry) !== ['plugins', wikiId, 'index.mjs'].join(sep))
     throw new Error('内置梗百科入口无效')
   const file = builtinStem + '.json'
   let state: unknown
   try {
-    state = await readJson(resolve(runtime, file))
+    state = await readPreferences(runtime, file)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
     state = { enabled: false, context: true, tools: false }
@@ -234,37 +249,71 @@ export async function supervisorPython(options: PluginConfigOptions): Promise<st
   }
 }
 
-export async function loadPluginSettings(path: string | undefined, runtime: string, options: PluginConfigOptions):
-  Promise<{ definitions: PluginDefinition[]; preferences: PluginPreferences }> {
+interface PluginSettings {
+  definitions: PluginDefinition[]
+  preferences: PluginPreferences
+}
+
+export async function loadPluginSettings(path: string | undefined, runtime: string, options: PluginConfigOptions): Promise<PluginSettings> {
+  if (path === undefined) return loadBuiltins(runtime, options)
+  if (!options.includeBuiltins) return loadManifest(path, runtime, options)
+
+  const { definitions: builtins, preferences: local } = await loadBuiltins(runtime, options)
+  const { definitions: external, preferences: listed } = await loadManifest(path, runtime, options)
+  // Keep old manifest-only opt-outs for bundled IDs on disk, but don't apply them to the built-ins.
+  const disabled = new Set(local.disabled)
+  const dormant: string[] = []
+  for (const id of listed.disabled) {
+    if (builtinIds.has(id)) dormant.push(id)
+    else disabled.add(id)
+  }
+  return {
+    definitions: [...builtins, ...external],
+    preferences: {
+      name: listed.name + ' (--with-builtin-plugins)',
+      errors: [...local.errors, ...listed.errors],
+      disabled,
+      save: (ids, granted, id) => builtinIds.has(id)
+        ? local.save(ids, granted, id)
+        : listed.save([...dormant, ...ids.filter(key => !builtinIds.has(key))], granted, id),
+    },
+  }
+}
+
+async function loadBuiltins(runtime: string, options: PluginConfigOptions): Promise<PluginSettings> {
+  const definitions: PluginDefinition[] = []
+  const errors: string[] = []
+  const disabled = new Set<string>()
+  for (const [name, load] of [
+    [wikiId, () => loadBuiltinWiki(runtime, disabled)],
+    ['voice-input', () => loadBuiltinInput('voice', runtime, disabled, options.python ?? 'python')],
+    ['vision-input', () => loadBuiltinInput('vision', runtime, disabled, options.python ?? 'python')],
+  ] as const) {
+    try {
+      definitions.push(await load())
+    } catch (error) {
+      options.count('plugin.config.failed')
+      console.error('plugin.builtin', name, String(error))
+      errors.push(name + ' · ' + configError(error))
+    }
+  }
+  const preferences: PluginPreferences = {
+    name: '内置插件', errors, disabled,
+    save: (ids, granted, id) => {
+      const stem = inputStems.get(id) ?? builtinStem
+      const enabled = !ids.includes(id)
+      return writeJsonAtomic(runtime, stem + '.json', stem, stem !== builtinStem ? { enabled } : {
+        enabled, context: granted.includes('context.provide'), tools: granted.includes('tool.provide'),
+      }, 'plugin.temp_cleanup')
+    },
+  }
+  return { definitions, preferences }
+}
+
+async function loadManifest(path: string, runtime: string, options: PluginConfigOptions): Promise<PluginSettings> {
   const errors: string[] = []
   const disabled = new Set<string>()
   let definitions: PluginDefinition[] = []
-  if (path === undefined) {
-    for (const [name, load] of [
-      [wikiId, () => loadBuiltinWiki(runtime, disabled)],
-      ['voice-input', () => loadBuiltinInput('voice', runtime, disabled, options.python ?? 'python')],
-      ['vision-input', () => loadBuiltinInput('vision', runtime, disabled, options.python ?? 'python')],
-    ] as const) {
-      try {
-        definitions.push(await load())
-      } catch (error) {
-        options.count('plugin.config.failed')
-        console.error('plugin.builtin', name, String(error))
-        errors.push(name + ' · ' + configError(error))
-      }
-    }
-    const preferences: PluginPreferences = {
-      name: '内置插件', errors, disabled,
-      save: (ids, granted, id) => {
-        const stem = inputStems.get(id) ?? builtinStem
-        const enabled = !ids.includes(id)
-        return writeJsonAtomic(runtime, stem + '.json', stem, stem !== builtinStem ? { enabled } : {
-          enabled, context: granted.includes('context.provide'), tools: granted.includes('tool.provide'),
-        }, 'plugin.temp_cleanup')
-      },
-    }
-    return { definitions, preferences }
-  }
   const absolute = resolve(path)
   let stem = ''
   const save = (ids: string[]) => writeJsonAtomic(runtime, stem + '.json', stem, { disabled: ids }, 'plugin.temp_cleanup')
@@ -274,6 +323,7 @@ export async function loadPluginSettings(path: string | undefined, runtime: stri
     stem = stateStem(canonical)
     const entries = await loadPluginConfig(physical, {
       python: options.python,
+      reserved: options.includeBuiltins ? builtinIds : undefined,
       onError(index, error) {
         options.count('plugin.config.failed')
         errors.push(`第 ${index + 1} 项 · ${configError(error)}`)
