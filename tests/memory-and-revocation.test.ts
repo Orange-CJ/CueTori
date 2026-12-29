@@ -1021,6 +1021,24 @@ for (const arrival of ['during', 'after']) test(`a revocation ${arrival} the fif
   assert.equal(writer.status.failures, 0)
 })
 
+test('a revocation forced inside the save callback cannot be overwritten by the older snapshot', async () => {
+  const saved: PersistedMemory[] = []
+  let next!: Promise<boolean>
+  const writer = new MemoryWriter(async state => {
+    if (state.revokedEventIds?.length === 1) {
+      context.revoke(['B'])
+      next = writer.force()
+    }
+    saved.push(state)
+  }, new Metrics())
+  const context = new ContextManager(null, writer.schedule)
+  context.revoke(['A'])
+  assert.equal(await writer.force(), true)
+  assert.equal(await next, true)
+  assert.deepEqual(saved.map(state => state.revokedEventIds), [['A'], ['A', 'B']])
+  assert.equal(context.revocationStatus('B'), 'saved')
+})
+
 test('shutdown retries an in-flight failure and waits for a revoke arriving during its last save', async () => {
   const lastSave = gate()
   const release = gate()

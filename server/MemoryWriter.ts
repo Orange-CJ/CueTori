@@ -17,6 +17,10 @@ export class MemoryWriter {
   private closing = false
   private lastSavedAt: number | null = null
 
+  /**
+   * save may enqueue a successor, but must not await or return this writer's
+   * force(), flush() or drain(). They can depend on the current save finishing.
+   */
   constructor(private readonly save: (state: PersistedMemory) => Promise<void>, private readonly metrics: Metrics) {}
 
   get status() {
@@ -64,9 +68,8 @@ export class MemoryWriter {
       for (const pairs of [snapshot.history, snapshot.pendingSummary])
         for (const pair of pairs ?? []) notify('memory.trace', () => this.metrics.traces.memoryResult(pair.id, saved))
     }
-    // Start this revision immediately. A synchronous throw follows the same retry path as a rejection.
-    let write: Promise<void>
-    try { write = this.save(snapshot) } catch (error) { write = Promise.reject(error) }
+    let resolveWrite!: (operation: Promise<void>) => void
+    const write = new Promise<void>(resolve => { resolveWrite = resolve })
     const done = write.then(
       () => {
         this.saved = revision
@@ -91,7 +94,9 @@ export class MemoryWriter {
       // Stop retrying an unchanged snapshot, but always give a newer revision a first attempt.
       if (this.revision !== revision || this.failures < autoDelaysMs.length) this.scheduleTimer()
     })
+    // Claim this revision before storage can synchronously schedule or force its successor.
     this.active = { revision, done }
+    try { resolveWrite(this.save(snapshot)) } catch (error) { resolveWrite(Promise.reject(error)) }
     return done
   }
 
