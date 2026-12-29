@@ -18,7 +18,7 @@ import { observeChatTools, ToolRound } from '../server/ModelTools'
 import { invokeTools, type ModelTool } from '../server/turn/ModelCompletion'
 import { StandaloneWSServer } from '../server/StandaloneWSServer'
 import { sanitizeChildEnv } from '../server/childEnv'
-import { observedWindow } from './fixtures/turn'
+import { observedWindow, waitingWindow } from './fixtures/turn'
 import { isRecognizedViewer } from '../contracts/chatIdentity'
 import { baseSettings, makeDummyConfig, makeEvent } from './fixtures'
 
@@ -452,6 +452,10 @@ async function externalServer(t: TestContext, ingress: ExternalEvents, metrics: 
 const binding = { source: 'studio-a', room: '123456', grants: ['chat.publish'], maxPriority: 1 }
 const v2Chat = { schemaVersion: 2, source: binding.source, type: 'chat', roomId: binding.room, ts: 1, eventId: 'm-7',
   payload: { viewerId: '42', nickname: ' Alex ', text: '  请问  ' } }
+const v2Gift = { ...v2Chat, type: 'gift', eventId: 'g-9', payload: {
+  viewerId: '42', nickname: ' Alex ', giftId: '0', giftName: ' Ｓtar ', quantity: 2,
+  value: { unit: 'bits', amount: 10 }, messageId: 'm-7',
+} }
 
 test('external V2 binds credentials and rooms once across both versions', () => {
   const key = 'a'.repeat(40)
@@ -459,7 +463,7 @@ test('external V2 binds credentials and rooms once across both versions', () => 
   const rules = JSON.stringify([binding])
   assert.deepEqual(sanitizeChildEnv({ Vtuber_Event_Tokens_V2: keys, VTUBER_EVENT_SOURCES_v2: rules, OK: '1' }), { OK: '1' })
   for (const patch of [{ room: '' }, { room: '*' }, { room: ['123'] }, { room: 123 }, { rooms: [] },
-    { grants: ['gift.publish'] }, { grants: ['chat.publish', 'chat.publish'] }, { maxPriority: 6 },
+    { grants: ['sc.publish'] }, { grants: ['chat.publish', 'chat.publish'] }, { maxPriority: 6 },
     { maxPriority: 0.5 }, { maxPriority: undefined }, { platform: 'test' }, { trustLevel: 1 }])
     assert.throws(() => externalTokens('', keys, JSON.stringify([{ ...binding, ...patch }])))
   for (const [old, tokens, policy] of [
@@ -493,7 +497,8 @@ test('external V2 checks version, source, capability and normalized rank before 
   assert.equal(await post('x'.repeat(65536)), 413)
   const denied = { ...v2Chat, source: 'other', payload: {} }
   assert.equal(await post(denied, c), 403)
-  assert.equal(await post({ ...denied, type: 'gift' }, c), 422)
+  assert.equal(await post({ ...denied, type: 'gift' }, c), 403)
+  assert.equal(ingress.submit(binding.source, JSON.stringify(v2Gift).replace('"amount":10', '"amount":-1e-400')), 403)
   assert.equal(await post({ ...v2Chat, type: 'message_delete' }), 422)
   for (const patch of [{ schemaVersion: 1 }, { source: undefined }, { roomId: 123456 }, { roomId: '*' },
     { eventId: 'x'.repeat(97) }, { eventId: 9 }, { ts: 0 }, { priority: 1 }, { verified: true }, { payload: [] }])
@@ -503,14 +508,14 @@ test('external V2 checks version, source, capability and normalized rank before 
   assert.equal(await post({ ...v2Chat, type: 'gift', roomId: '0123456' }), 403)
   assert.equal(await post(denied), 403)
   assert.equal(await post({ ...v2Chat, payload: { ...v2Chat.payload, text: '请问 ＠主\u200b播' } }), 403)
-  assert.deepEqual((await sources()).map(r => r.lastRejected?.status), [undefined, 403, 422])
+  assert.deepEqual((await sources()).map(r => r.lastRejected?.status), [undefined, 403, 403])
   assert.equal(received.length, 0)
   t.mock.timers.enable({ apis: ['setTimeout'] })
   try {
     assert.equal(await post(v2Chat), 202)
     assert.equal(await post(v2Chat), 202)
     assert.equal(await post(v2Chat), 429)
-    assert.equal(await post({ ...v2Chat, type: 'gift' }), 422)
+    assert.equal(await post(v2Gift), 403)
   } finally { t.mock.timers.reset() }
   const digest = '7fcb899ed4582faf04a279c340d145b95b4000bcc14be05a12d996079e4aa0bf'
   assert.deepEqual(received[0], { source: 'external:studio-a', id: 'external:studio-a:v2:' + digest,
@@ -524,6 +529,101 @@ test('external V2 checks version, source, capability and normalized rank before 
     type: 'chat', payload: { ...v2Chat.payload, messageId: digest } })), 202)
   assert.equal(received[2].uid, received[0].uid)
   assert.equal(received[2].id, 'external:studio-a::' + digest)
+})
+
+test('external V2 gifts require a separate grant, an allowed unit and sufficient priority', () => {
+  const received: WorldEvent[] = []
+  const open = (patch: object = {}) => new ExternalEvents(externalTokens('', JSON.stringify({ 'studio-a': 'a'.repeat(32) }),
+    JSON.stringify([{ ...binding, grants: ['gift.publish'], paidUnits: ['bits'], maxPriority: 3, ...patch }])),
+    makeDummyConfig(), event => received.push(event))
+  const units = Array.from({ length: 16 }, (_, i) => 'unit-' + i)
+  for (const paidUnits of [null, 'bits', ['Bits'], ['x '], [1], ['bits', 'bits'], [...units, 'extra']])
+    assert.throws(() => open({ paidUnits }))
+  open({ paidUnits: units })
+  assert.throws(() => open({ grants: ['chat.publish'] }))
+  assert.throws(() => open({ grants: ['gift.publish', 'gift.publish'] }))
+  const submit = (ingress: ExternalEvents, body: unknown) => ingress.submit(binding.source, JSON.stringify(body))
+  const limited = open({ maxPriority: 2 })
+  assert.equal(submit(limited, v2Chat), 403)
+  assert.equal(submit(limited, v2Gift), 403)
+  for (const patch of [{ viewerId: '' }, { nickname: ' ' }, { giftName: '\u200b' }, { giftName: ' '.repeat(256) + 'a' },
+    { giftId: '' }, { messageId: 9 }, { quantity: 0 }, { quantity: '1' }, { value: null }, { value: { amount: 1 } },
+    { value: { unit: 'other', amount: -1 } }, { value: { unit: 'Bits', amount: 1 } },
+    { value: { ...v2Gift.payload.value, extra: 1 } }, { paid: true }])
+    assert.equal(submit(limited, { ...v2Gift, payload: { ...v2Gift.payload, ...patch } }), 400)
+  assert.equal(received.length, 0)
+  for (const value of [undefined, { unit: 'bits', amount: 0 }, { unit: 'points', amount: 3 }]) {
+    const payload = { ...v2Gift.payload, value, giftName: '@主播 请问'.padEnd(256, 'a') }
+    assert.equal(submit(open({ maxPriority: 0 }), { ...v2Gift, payload }), 202)
+    assert.deepEqual(received.at(-1)?.tags, ['free_gift'])
+    assert.equal(received.at(-1)?.gift?.name.length, 80)
+  }
+  assert.equal(submit(open({ paidUnits: undefined }), v2Gift), 202)
+  assert.deepEqual(received.at(-1)?.tags, ['free_gift'])
+})
+
+test('external V2 gifts keep paidUnits scoped to each source', () => {
+  const policy = { room: binding.room, grants: ['gift.publish'], maxPriority: 3 }
+  const keys = JSON.stringify({ a: 'a'.repeat(32), b: 'b'.repeat(32) })
+  const tokens = externalTokens('', keys, JSON.stringify([
+    { ...policy, source: 'a', paidUnits: ['bits'] },
+    { ...policy, source: 'b', paidUnits: ['points'] },
+  ]))
+  const received: WorldEvent[] = []
+  const ingress = new ExternalEvents(tokens, makeDummyConfig(), e => received.push(e))
+  for (const source of ['a', 'b']) for (const [eventId, unit] of [['g-9', 'bits'], ['g-10', 'points']]) {
+    const payload = { ...v2Gift.payload, value: { unit, amount: 10 } }
+    assert.equal(ingress.submit(source, JSON.stringify({ ...v2Gift, source, eventId, payload })), 202)
+  }
+  assert.deepEqual(received.map(e => [e.source, e.tags[0]]), [
+    ['external:a', 'gift'], ['external:a', 'free_gift'],
+    ['external:b', 'free_gift'], ['external:b', 'gift'],
+  ])
+})
+
+test('external V2 gift literals cannot round into paid inputs or override HTTP refusal order', async t => {
+  const received: WorldEvent[] = []
+  const key = 'a'.repeat(32)
+  const tokens = externalTokens('', JSON.stringify({ 'studio-a': key }), JSON.stringify([
+    { ...binding, grants: ['chat.publish', 'gift.publish'], maxPriority: 3, paidUnits: ['bits'] },
+  ]))
+  const metrics = new Metrics()
+  const { window, queue } = waitingWindow(metrics)
+  t.after(() => window.close())
+  const ingress = new ExternalEvents(tokens, makeDummyConfig(), e => { received.push(e); window.accept(e) })
+  const { origin } = await externalServer(t, ingress, metrics)
+  const post = async (body: string) => (await fetch(origin + '/v2/events', { method: 'POST', body,
+    headers: { authorization: 'Bearer ' + key, 'content-type': 'application/json' } })).status
+  const raw = JSON.stringify(v2Gift)
+  const rounded = raw.replace('"amount":10', '"amount":0.99999999999999999')
+  assert.equal(await post(rounded.replace(binding.room, 'other')), 403)
+  assert.equal(await post(rounded.replace('"gift"', '"guard"')), 422)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    for (const n of ['0.99999999999999999', '1e2', '2.0', '-0', '-1e-400', '9007199254740991.1', '9007199254740992']) {
+      assert.equal(await post(raw.replace('"amount":10', '"amount":' + n)), 400)
+      assert.equal(await post(raw.replace('"quantity":2', '"quantity":' + n)), 400)
+    }
+    assert.equal(await post(raw), 202)
+    assert.equal(await post(JSON.stringify({ ...v2Chat, eventId: 'g-9' })), 202)
+    assert.equal(await post(raw), 429)
+    assert.deepEqual(received[0], {
+      source: 'external:studio-a', id: 'external:studio-a:v2:1e902c2213a07aad6083917fa4664de2e3a1b5ef6bdf8ad53ed202fcae7c0e0f',
+      ts: 1, uid: 'external:studio-a:42', nickname: 'Alex', text: '送出 Star ×2', tags: ['gift'], intensity: 0.6,
+      gift: { room: '123456', id: '0', name: 'Star', count: 2 },
+    })
+    assert.notEqual(received[0].id, received[1].id)
+    assert.equal(received[0].uid, received[1].uid)
+    window.flush()
+    t.mock.timers.tick(100)
+    assert.equal(await post(raw), 202)
+    assert.equal(await post(raw.replace('g-9', 'g-10').replace('"quantity":2', '"quantity":3')), 202)
+    window.flush()
+    assert.equal(metrics.counters.get('drop.duplicate_id'), 1)
+    assert.equal(queue.head?.selected.gift?.count, 5)
+    queue.clear('operator')
+    assert.deepEqual(queue.snapshot(null, false).recentPaid.map(p => [p.text, p.outcome]), [['送出 Star ×5', 'cancelled']])
+  } finally { t.mock.timers.reset() }
 })
 
 test('external V2 rejects malformed UTF-8 before admission and leaves V1 decoding unchanged', async t => {
@@ -595,6 +695,7 @@ test('external event input binds tokens to sources, only accepts normalized chat
   assert.equal(await post({ ...data, payload: { ...payload, tags: ['sc'] } }), 400)
   assert.equal(await post({ ...data, type: 'speak' }), 422)
   assert.equal(await post({ ...data, type: 'sc' }), 422)
+  assert.equal(await post({ ...data, type: 'gift', payload: v2Gift.payload }), 422)
   assert.equal(await post({ ...data, payload: { ...payload, text: ' '.repeat(65536) } }), 413)
   assert.equal(received.length, 0)
   t.mock.timers.enable({ apis: ['setTimeout'] })
@@ -868,8 +969,10 @@ function externalChat(source: string, id: number, viewer = id) {
     payload: { messageId: String(id), viewerId: String(viewer), nickname: 'viewer', text: 'chat' } })
 }
 
-test('external V2 shares one admission budget with V1 and does not enable V1 alone', async t => {
-  const policies = JSON.stringify(['c', 'd'].map(source => ({ ...binding, source })))
+test('external V2 chat and gifts share one admission budget with V1 and do not enable V1 alone', async t => {
+  const policies = JSON.stringify(['c', 'd'].map(source => ({
+    ...binding, source, grants: ['chat.publish', 'gift.publish'], maxPriority: 3, paidUnits: ['bits'],
+  })))
   const keys = JSON.stringify({ c: 'c'.repeat(32), d: 'd'.repeat(32) })
   const received: WorldEvent[] = []
   const open = (v1: string) => externalServer(t, new ExternalEvents(externalTokens(v1, keys, policies),
@@ -879,10 +982,11 @@ test('external V2 shares one admission budget with V1 and does not enable V1 alo
   const { origin } = await open(JSON.stringify({ a: 'a'.repeat(32), b: 'b'.repeat(32) }))
   const send = async (source: string, i: number, credential = source) => {
     const v1 = source === 'a' || source === 'b'
+    const input = i % 2 ? v2Gift : v2Chat
     return (await fetch(origin + (v1 ? '/v1/events' : '/v2/events'), { method: 'POST',
       headers: { authorization: 'Bearer ' + credential.repeat(32), 'content-type': 'application/json' },
-      body: v1 ? externalChat(source, i) : JSON.stringify({ ...v2Chat, source, eventId: String(i),
-        payload: { ...v2Chat.payload, viewerId: String(i) } }),
+      body: v1 ? externalChat(source, i) : JSON.stringify({ ...input, source, eventId: String(i),
+        payload: { ...input.payload, viewerId: String(i) } }),
     })).status
   }
   t.mock.timers.enable({ apis: ['setTimeout'] })
@@ -891,6 +995,7 @@ test('external V2 shares one admission budget with V1 and does not enable V1 alo
     for (let i = 0; i < 8; i++) for (const source of 'acbd')
       assert.equal(await send(source, i), i < 4 ? 202 : 429)
     assert.equal(received.length, 16)
+    assert.equal(received.filter(e => e.tags[0] === 'gift').length, 4)
     t.mock.timers.tick(99)
     assert.equal(await send('d', 7), 429)
     t.mock.timers.tick(1)

@@ -1,14 +1,16 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { pluginIdentifierPattern, pluginIdPattern } from '../contracts/chatIdentity'
 import { maxExternalSources } from '../contracts/externalSources'
-import type { WorldEvent } from '../contracts/index'
+import { giftText, type WorldEvent } from '../contracts/index'
 import type { Config } from './config'
+import { clean, makeWorld } from './input/chat'
 import { decodePluginChat, normalizePluginChat } from './input/published'
 import { priority } from './ReplyCandidates'
 import { isRecord } from './types'
 
-type Policy = { room: string; chat: boolean; maxPriority: number }
+type Policy = { room: string; grants: ReadonlySet<string>; paidUnits: ReadonlySet<string>; maxPriority: number }
 type Credential = { token: Buffer; policy?: Policy }
+const validUnit = (unit: unknown): unit is string => typeof unit === 'string' && /^[a-z0-9][a-z0-9_-]{0,31}$/u.test(unit)
 
 function parse(value: string | undefined, name: string, empty: unknown): unknown {
   if (!value?.trim()) return empty
@@ -20,13 +22,20 @@ function bindings(value?: string) {
   const policies = new Map<string, Policy>()
   if (!Array.isArray(rows) || rows.length > maxExternalSources) throw new Error('invalid VTUBER_EVENT_SOURCES_V2')
   for (const row of rows) {
-    if (!isRecord(row) || Object.keys(row).length !== 4 ||
+    if (!isRecord(row) || Object.keys(row).length !== ('paidUnits' in row ? 5 : 4) ||
         typeof row.source !== 'string' || !pluginIdPattern.test(row.source) || policies.has(row.source) ||
         typeof row.room !== 'string' || !pluginIdentifierPattern.test(row.room) ||
-        !Array.isArray(row.grants) || row.grants.length > 1 || row.grants.some(g => g !== 'chat.publish') ||
+        !Array.isArray(row.grants) || row.grants.length > 2 || row.grants.some(g => g !== 'chat.publish' && g !== 'gift.publish') ||
         typeof row.maxPriority !== 'number' || !Number.isInteger(row.maxPriority) || row.maxPriority < 0 || row.maxPriority > 5)
       throw new Error('invalid V2 event source binding')
-    policies.set(row.source, { room: row.room, chat: row.grants.length === 1, maxPriority: row.maxPriority })
+    const grants = new Set<string>(row.grants)
+    const units = 'paidUnits' in row ? row.paidUnits : []
+    if (grants.size !== row.grants.length || !Array.isArray(units) || units.length > 16 ||
+        !units.every(validUnit) || (units.length && !grants.has('gift.publish')))
+      throw new Error('invalid V2 event source grants or units')
+    const paidUnits = new Set<string>(units)
+    if (paidUnits.size !== units.length) throw new Error('duplicate V2 paid unit')
+    policies.set(row.source, { room: row.room, grants, paidUnits, maxPriority: row.maxPriority })
   }
   return policies
 }
@@ -56,11 +65,38 @@ export function externalTokens(v1?: string, v2?: string, sources?: string) {
   return tokens
 }
 
+// Node 22+ exposes the original numeric token. Keep invalid fields present until after authorization.
+function giftNumber(key: string, value: unknown, context?: { source?: string }) {
+  if ((key === 'quantity' || key === 'amount') && typeof value === 'number' &&
+      !/^[0-9]+$/u.test(context?.source ?? '')) return null
+  return value
+}
+
+function decodeGift(payload: Record<string, unknown>, policy: Policy) {
+  const { viewerId, nickname, giftId, giftName, quantity, value, messageId } = payload
+  if (Object.keys(payload).length !== 5 + Number('value' in payload) + Number('messageId' in payload) ||
+      typeof viewerId !== 'string' || !pluginIdentifierPattern.test(viewerId) ||
+      typeof nickname !== 'string' || nickname.length > 128 ||
+      typeof giftId !== 'string' || !pluginIdentifierPattern.test(giftId) ||
+      typeof giftName !== 'string' || giftName.length > 256 ||
+      typeof quantity !== 'number' || !Number.isSafeInteger(quantity) || quantity <= 0 ||
+      (messageId !== undefined && (typeof messageId !== 'string' || !pluginIdentifierPattern.test(messageId)))) return null
+  const name = clean(giftName, 80)
+  if (!name) return null
+  let paid = false
+  if (value !== undefined) {
+    if (!isRecord(value) || Object.keys(value).length !== 2 || !validUnit(value.unit) ||
+        typeof value.amount !== 'number' || !Number.isSafeInteger(value.amount) || value.amount < 0) return null
+    paid = value.amount > 0 && policy.paidUnits.has(value.unit)
+  }
+  return { viewerId, nickname, paid, gift: { room: policy.room, id: giftId, name, count: quantity } }
+}
+
 // Leave room for other inputs in the shared filter RPCs and window, across both HTTP versions.
 const burst = { total: 16, perSource: 8, perViewer: 2, holdMs: 100 }
 
 export class ExternalEvents {
-  private readonly recent = new Set<{ source: string; viewerId: string }>()
+  private readonly recent = new Set<Pick<WorldEvent, 'source' | 'uid'>>()
 
   constructor(
     private readonly tokens: ReadonlyMap<string, Credential>,
@@ -101,7 +137,7 @@ export class ExternalEvents {
     if (!credential) return 403
     const { policy } = credential
     let raw: unknown
-    try { raw = JSON.parse(body) } catch { return 400 }
+    try { raw = JSON.parse(body, policy ? giftNumber : undefined) } catch { return 400 }
     if (!isRecord(raw) || raw.schemaVersion !== (policy ? 2 : 1) || !Number.isSafeInteger(raw.ts) || Number(raw.ts) <= 0 ||
         typeof raw.source !== 'string' || typeof raw.type !== 'string' ||
         !isRecord(raw.payload) || Object.keys(raw).length !== (policy ? 7 : 5)) return 400
@@ -109,28 +145,44 @@ export class ExternalEvents {
         typeof raw.roomId !== 'string' || !pluginIdentifierPattern.test(raw.roomId) ||
         typeof raw.eventId !== 'string' || !pluginIdentifierPattern.test(raw.eventId))) return 400
     if (source !== raw.source || (policy && raw.roomId !== policy.room)) return 403
-    if (raw.type !== 'chat') return 422
-    if (policy && !policy.chat) return 403
-    if (Object.keys(raw.payload).length !== (policy ? 3 : 4)) return 400
-    const chat = decodePluginChat(policy ? { ...raw.payload, messageId: raw.eventId } : raw.payload)
-    if (!chat) return 400
-    const event = normalizePluginChat(chat, source, Number(raw.ts), this.config, 'external')
-    if (!event) return 400
-    if (policy) {
-      if (priority(event) > policy.maxPriority) return 403
-      const key = JSON.stringify([policy.room, 'message', chat.messageId])
-      event.id = event.source + ':v2:' + createHash('sha256').update(key).digest('hex')
+    const { payload, type } = raw
+    if (type !== 'chat' && !(policy && type === 'gift')) return 422
+    if (policy && !policy.grants.has(type + '.publish')) return 403
+    const origin = 'external:' + source
+    const eventKey = () => {
+      const key = JSON.stringify([raw.roomId, type === 'gift' ? 'gift' : 'message', raw.eventId])
+      return origin + ':v2:' + createHash('sha256').update(key).digest('hex')
     }
+    let event: WorldEvent | null
+    if (policy && type === 'gift') {
+      const input = decodeGift(payload, policy)
+      if (!input) return 400
+      const { gift, viewerId, nickname, paid } = input
+      event = makeWorld(paid ? 'gift' : 'free_gift', giftText(gift), nickname, origin + ':' + viewerId,
+        eventKey(), Number(raw.ts), origin, this.config, { gift })
+    } else {
+      if (Object.keys(payload).length !== (policy ? 3 : 4)) return 400
+      const chat = decodePluginChat(policy ? { ...payload, messageId: raw.eventId } : payload)
+      if (!chat) return 400
+      event = normalizePluginChat(chat, source, Number(raw.ts), this.config, 'external')
+      if (policy && event) event.id = eventKey()
+    }
+    if (!event || !event.nickname) return 400
+    if (policy && priority(event) > policy.maxPriority) return 403
+    return this.admit(event)
+  }
+
+  private admit(event: WorldEvent): 202 | 429 {
     if (this.recent.size >= burst.total) return 429
     let bySource = 0, byViewer = 0
     for (const slot of this.recent) {
-      if (slot.source !== source) continue
+      if (slot.source !== event.source) continue
       bySource++
-      if (slot.viewerId === chat.viewerId) byViewer++
+      if (slot.uid === event.uid) byViewer++
     }
     if (bySource >= burst.perSource || byViewer >= burst.perViewer) return 429
 
-    const slot = { source, viewerId: chat.viewerId }
+    const slot = { source: event.source, uid: event.uid }
     this.recent.add(slot)
     try {
       this.accept(event)
