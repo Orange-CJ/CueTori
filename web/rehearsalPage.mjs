@@ -10,14 +10,14 @@ const scriptPath = realpathSync.native(fileURLToPath(import.meta.url))
 const root = dirname(scriptPath)
 
 // Build one self-contained document without reading Vite env files or copying web/public.
-export async function rehearsalHtml() {
+export async function rehearsalHtml(playground = false) {
   const result = await build({
     root,
     configFile: false, envDir: false, publicDir: false, logLevel: 'error',
     define: { 'process.env.NODE_ENV': '"production"' },
     build: {
       write: false, target: 'es2022',
-      lib: { entry: 'src/rehearsal/index.tsx', name: 'CueToriRehearsal', formats: ['iife'] },
+      lib: { entry: playground ? 'src/playground/index.tsx' : 'src/rehearsal/index.tsx', name: 'CueToriOffline', formats: ['iife'] },
     },
   })
   const [bundle] = Array.isArray(result) ? result : [result]
@@ -32,12 +32,13 @@ export async function rehearsalHtml() {
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="${policy}">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>CueTori · 离线试播</title><style>${css.source}</style></head>
+<title>CueTori · ${playground ? 'Interactive test' : '离线试播'}</title><style>${css.source}</style></head>
 <body><div id="app"></div><script>${script}</script></body></html>`
 }
 
 if (process.argv[1] && existsSync(process.argv[1]) && realpathSync.native(process.argv[1]) === scriptPath) {
   await mkdir(join(root, 'dist'), { recursive: true })
   await writeFile(join(root, 'dist/rehearsal.html'), await rehearsalHtml())
-  console.log('web/dist/rehearsal.html')
+  await writeFile(join(root, 'dist/playground.html'), await rehearsalHtml(true))
+  console.log('web/dist/rehearsal.html, web/dist/playground.html')
 }
