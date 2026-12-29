@@ -337,7 +337,9 @@ BliveChat 与 Web 直连共用聚合窗口、回复优先级和抢占限频。�
 
 [插件接入指南](PLUGIN-HOOKS.zh-CN.md)包含事件订阅与过滤、模型请求前补充资料、具名工具调用与结果回传，以及默认关闭的 `POST /v1/events`。可选清单 `plugins/meme-wiki/with-tools.json` 授予两个查询工具，模型主动调用会多一次请求。原 V1 插件可沿用原有权限和握手。
 
-加 `--plugins-config <文件>` 时仅加载指定清单，保留清单授权和原有开关记录。显式加载随包语音、视觉时须保留[完整输入保护](PLUGIN-HOOKS.zh-CN.md#协议与授权)。下面用独立端口和运行目录加载两个示例。启动前按上面的环境准备完成候选配置所需的模型和音色。
+单独加 `--plugins-config <文件>` 时仅加载指定清单，保留清单授权和原有开关记录。若要同时保留内置梗百科、语音和视觉，在新内核的同一命令末尾加 `--with-builtin-plugins`，清单中只列外部插件。详见[组合加载与停用记录](PLUGIN-HOOKS.zh-CN.md#自定义清单)。回放沿用单独加载方式。
+
+显式加载随包语音、视觉时须保留[完整输入保护](PLUGIN-HOOKS.zh-CN.md#协议与授权)。下面用独立端口和运行目录加载两个示例。启动前按上面的环境准备完成候选配置所需的模型和音色。
 
 ```powershell
 npm run dev -- --config config.local.json --runtime-dir runtime/plugin-v1 --port 18787 --plugins-config plugins/examples/plugins.json
@@ -345,7 +347,7 @@ npm run dev -- --config config.local.json --runtime-dir runtime/plugin-v1 --port
 
 `stage-caption` 把舞台快照和字幕、情绪、播放事件写到内核的 stderr。`chat-greeting` 等 TTS 和音频设备首次就绪后提交一条普通聊天并打印 `chat.result`。`ok: true` 表示消息已交给内核输入入口。是否回复取决于去重、插件过滤、调度和 LLM 状态。`--input` 回放模式下，聊天提交返回 `replay_read_only`。
 
-桌面版可以用 `.\启动桌面.cmd --plugins-config plugins/examples/plugins.json` 启动。参数只在新内核启动时生效，复用内核时以该内核实际加载的清单为准。回放未指定清单时不加载插件。
+桌面版可以用 `.\启动桌面.cmd --plugins-config plugins/examples/plugins.json` 启动。端口已有内核时，单独传 `--plugins-config` 会沿用该内核已加载的插件，不会应用新清单。同时传 `--with-builtin-plugins` 时，桌面端会拒绝连接，请先关闭旧内核或选择空闲端口。回放未指定清单时不加载插件。
 
 Windows 下每代插件由一个独立的 Python 进程监督，使用内核的 `python` 配置和标准库。停止、停用、重启或插件异常退出时，同一 Job Object 内的后代也会退出。需要独立常驻的服务应单独启动。监督进程不可用时插件页会报错。
 
