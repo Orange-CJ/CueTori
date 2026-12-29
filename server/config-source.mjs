@@ -12,6 +12,14 @@ export const portableDataDir = process.versions.electron &&
 export const defaultConfigPath = join(portableDataDir ?? '', 'config.local.json')
 export const modelImportLock = '.prepare-assets-lock'
 
+// Only the live kernel needs the HTTP ingress credentials and room bindings.
+export function withoutEventSources(base = process.env) {
+  const env = { ...base }
+  for (const key of Object.keys(env))
+    if (/^VTUBER_EVENT_(TOKENS|TOKENS_V2|SOURCES_V2)$/i.test(key)) delete env[key]
+  return env
+}
+
 /** @param {string | undefined} configured */
 export function cudaDirectories(configured) {
   const override = process.env.LIVE2D_CUDA_BIN?.trim()

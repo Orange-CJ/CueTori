@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { EventEmitter, once } from 'node:events'
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, rmdir, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -87,6 +87,31 @@ test('desktop language survives relaunch and the bridge only accepts the origina
   assert.equal(send('zh-CN'), true)
   initLocale(dir)
   assert.equal(send(), 'zh-CN')
+})
+
+test('source launcher hides event bindings from the build and restores them for desktop', { skip: process.platform !== 'win32' }, async t => {
+  const dir = await fixtureDir(t)
+  await mkdir(join(dir, 'desktop'))
+  await mkdir(join(dir, 'server'))
+  await copyFile('启动桌面.cmd', join(dir, 'launch.cmd'))
+  for (const file of ['desktop/cli.mjs', 'desktop/locale.mjs', 'server/config-source.mjs'])
+    await copyFile(file, join(dir, file))
+  // Preload the same probe in the config check and the two stand-ins for npm and Electron.
+  const keys = ['VTUBER_EVENT_TOKENS', 'VTUBER_EVENT_TOKENS_V2', 'VTUBER_EVENT_SOURCES_V2']
+  await copyFile(process.execPath, join(dir, 'electron.exe'))
+  await writeFile(join(dir, 'npm.cmd'), '@"%NODE_BIN%" desktop/main.mjs build\r\n')
+  await writeFile(join(dir, 'desktop/main.mjs'), `
+    const keys = ${JSON.stringify(keys)}
+    console.log(process.argv[2] ?? (process.argv[1] ? 'desktop' : 'preflight'), keys.filter(k => k in process.env).length)
+  `)
+  const result = spawnSync('cmd.exe', ['/d', '/c', 'launch.cmd'], {
+    cwd: dir, windowsHide: true, encoding: 'utf8', timeout: 10000, input: '',
+    env: { SystemRoot: process.env.SystemRoot, PATH: process.env.PATH, PATHEXT: process.env.PATHEXT,
+      NODE_EXE: process.execPath, ELECTRON_OVERRIDE_DIST_PATH: dir, NODE_OPTIONS: '--import=./desktop/main.mjs',
+      ...Object.fromEntries(keys.map(key => [key, 'fixture'])) },
+  })
+  assert.equal(result.status, 0, result.stderr)
+  assert.match(result.stdout, /preflight 0.*build 0\r?\ndesktop 3/s)
 })
 
 test('only an omitted --config tolerates a missing config.local.json in desktop and kernel', async t => {
@@ -738,7 +763,7 @@ test('P2-4 desktop forwards --port to managed kernel and loadConfig / server enf
     'process.chdir = () => {}; await import(process.argv[1])',
     new URL('../server/main.ts', import.meta.url).href, '--config', cfgPath, '--port', '12450'], {
     cwd: dir, windowsHide: true, timeout: 10000, stdio: ['ignore', 'ignore', 'pipe'],
-    env: { ...process.env, VTUBER_EVENT_TOKENS: '' },
+    env: { ...process.env, VTUBER_EVENT_TOKENS: '', VTUBER_EVENT_TOKENS_V2: '', VTUBER_EVENT_SOURCES_V2: '' },
   })
   let stderr = ''
   child.stderr.setEncoding('utf8').on('data', text => { stderr += text })

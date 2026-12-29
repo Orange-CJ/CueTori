@@ -8,7 +8,7 @@ import { shutdownMs } from '../contracts/shutdown.mjs'
 import { vtsPreflightMs } from '../contracts/vts.mjs'
 import { bindLocale, checkLocalDirectory, initLocale, t } from './locale.mjs'
 import { voiceSetupBase } from './setupCheck.mjs'
-import { isNativeStart, portableDataDir, readConfigSource, resolveBlivechatPort, usesBlivechat } from '../server/config-source.mjs'
+import { isNativeStart, portableDataDir, readConfigSource, resolveBlivechatPort, usesBlivechat, withoutEventSources } from '../server/config-source.mjs'
 import { controlExternalUrl, createOperatorHeaderFilter, exchangeVerifiedSession, probeKernelHealth } from './auth.mjs'
 import { buildManagedKernelArgs, buildRelaunchArgs, desktopAppArgs, nativeCheckMessage, parseDesktopArgs, vtsCheckMessage } from './cli.mjs'
 import { desktopExitCode, releaseControlCapture, stopManagedKernel } from './shutdown.mjs'
@@ -90,8 +90,7 @@ let vtsReleaseWarning = false
 let rendererCheck = null
 let setupJob = null
 
-function nodeRuntime() {
-  const env = { ...process.env }
+function nodeRuntime(env = withoutEventSources()) {
   const nodeBin = app.isPackaged ? process.execPath :
     (process.env.NODE_EXE || process.env.npm_node_execpath || 'node').replace(/^"|"$/g, '')
   if (app.isPackaged) {
@@ -134,7 +133,7 @@ async function forceStop(child) {
       ? join(process.env.SystemRoot, 'System32', 'taskkill.exe')
       : 'taskkill'
     await new Promise(resolveKill => {
-      execFile(taskkill, ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: shutdownMs.taskkill }, error => {
+      execFile(taskkill, ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: shutdownMs.taskkill, env: withoutEventSources() }, error => {
         if (error && error.code !== 128) {
           console.error('desktop.taskkill', String(error))
         }
@@ -233,7 +232,7 @@ async function startManagedKernel(port) {
   }
   writeLog(`\n--- desktop launch ${new Date().toISOString()} ---\n`)
 
-  const { nodeBin, env } = nodeRuntime()
+  const { nodeBin, env } = nodeRuntime({ ...process.env })
   const kernelArgs = buildManagedKernelArgs(cli, port)
 
   const child = spawn(nodeBin, kernelArgs, {

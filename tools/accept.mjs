@@ -3,7 +3,7 @@ import { realpathSync } from 'node:fs'
 import { join, posix, win32 } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { kernelGraceMs, shutdownMs } from '../contracts/shutdown.mjs'
-import { parseLaunchArgs, parseSpeakArgs } from '../server/config-source.mjs'
+import { parseLaunchArgs, parseSpeakArgs, withoutEventSources } from '../server/config-source.mjs'
 
 /**
  * @param {Pick<import('node:child_process').ChildProcess, 'exitCode' | 'signalCode' | 'kill'> & { pid?: number } & Pick<import('node:events').EventEmitter, 'once' | 'off'>} child
@@ -46,7 +46,7 @@ export function attachChildSignals(
       const taskkill = process.env.SystemRoot
         ? join(process.env.SystemRoot, 'System32', 'taskkill.exe')
         : 'taskkill'
-      execFile(taskkill, ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: shutdownMs.taskkill }, () => {
+      execFile(taskkill, ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: shutdownMs.taskkill, env: withoutEventSources() }, () => {
         if (alive()) killDirect()
       })
       return
@@ -79,9 +79,10 @@ export function attachChildSignals(
   child.once('error', cleanup)
 }
 
-const launch = argv => {
+const launch = (argv, env = withoutEventSources()) => {
   const child = spawn(process.execPath, ['--import', 'tsx', ...argv], {
     cwd: fileURLToPath(new URL('..', import.meta.url)),
+    env,
     stdio: 'inherit',
     windowsHide: true,
   })
@@ -97,8 +98,8 @@ const launch = argv => {
 
 export function runAcceptance([command = 'dev', ...args] = process.argv.slice(2)) {
   if (command === 'dev') {
-    parseLaunchArgs(args)
-    launch(['server/main.ts', ...args])
+    const { options } = parseLaunchArgs(args)
+    launch(['server/main.ts', ...args], options.has('--input') ? undefined : process.env)
   } else if (command === 'record' || command === 'replay') {
     const { options, speed } = parseLaunchArgs(args, command)
     const pathOption = command === 'record' ? '--out' : '--input'
@@ -110,7 +111,7 @@ export function runAcceptance([command = 'dev', ...args] = process.argv.slice(2)
       kernelArgs.push(name)
       if (value !== undefined) kernelArgs.push(value)
     }
-    launch(['server/main.ts', ...kernelArgs])
+    launch(['server/main.ts', ...kernelArgs], command === 'record' ? process.env : undefined)
   } else if (
     command === 'latency' ||
     command === 'snapshot' ||

@@ -21,11 +21,20 @@ test('accept entrypoint matches Windows paths regardless of casing', () => {
 test('B12 original wrapper argv interception verifies record/replay isolation and invalid flags', t => {
   const originalSpawn = childProcess.spawn
   const calls: string[][] = []
+  const originalEnv = process.env
+  const keys = ['VTUBER_EVENT_TOKENS', 'VTUBER_EVENT_TOKENS_V2', 'VTUBER_EVENT_SOURCES_V2']
+  const inherited: number[] = []
   const signals = ['SIGINT', 'SIGTERM'] as const
   const originalListeners = signals.map(signal => process.listeners(signal))
-  childProcess.spawn = ((_bin: string, args: string[]) => { calls.push(args); return new EventEmitter() }) as typeof childProcess.spawn
+  childProcess.spawn = ((_bin: string, args: string[], options: { env: NodeJS.ProcessEnv }) => {
+    calls.push(args)
+    const env = options.env ?? process.env
+    inherited.push(keys.filter(key => env[key] === 'fixture').length)
+    return new EventEmitter()
+  }) as typeof childProcess.spawn
   syncBuiltinESMExports()
   try {
+    process.env = { ...originalEnv, ...Object.fromEntries(keys.map(key => [key, 'fixture'])) }
     runAcceptance(['record', '--out', 'fixture.jsonl', '--config', 'isolated.json', '--runtime-dir', 'isolated-state'])
     runAcceptance(['replay', '--input', 'fixture.jsonl', '--config', 'isolated.json', '--runtime-dir', 'isolated-state'])
     assert.deepEqual(calls.map(args => args.slice(3)), [
@@ -46,8 +55,13 @@ test('B12 original wrapper argv interception verifies record/replay isolation an
     assert.equal(record.options.get('--runtime-dir'), '-c')
     assert.equal(parseLaunchArgs(calls[3].slice(3)).options.get('--input'), '-')
     assert.equal(parseSpeakArgs(calls[4].slice(3)).text, '-h')
+    runAcceptance(['dev'])
+    runAcceptance(['dev', '--input', 'fixture.jsonl'])
+    runAcceptance(['doctor'])
+    assert.deepEqual(inherited, [3, 0, 3, 0, 0, 3, 0, 0])
     t.diagnostic('B12: both original argv lists included --config and --runtime-dir; invalid flags did not launch a child')
   } finally {
+    process.env = originalEnv
     childProcess.spawn = originalSpawn
     syncBuiltinESMExports()
     signals.forEach((signal, index) => {
@@ -240,7 +254,7 @@ test('D02 hardware session reports failed scene restore, still restores the prof
 
   // Run the real dotenv loader with the kernel's spawn options, without opening a port or audio device.
   const keys = ['DEEPSEEK_API_KEY', 'GEMINI_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'LLM_API_KEY',
-    'BILI_COOKIE', 'VTUBER_EVENT_TOKENS']
+    'BILI_COOKIE', 'VTUBER_EVENT_TOKENS', 'VTUBER_EVENT_TOKENS_V2', 'VTUBER_EVENT_SOURCES_V2']
   await writeFile(join(root, '.env'), keys.map(key => key + '=fixture-file').join('\n'))
   await writeFile(join(root, 'probe-kernel.mjs'), `
     import { loadDotEnv } from ${JSON.stringify(pathToFileURL(resolve('server/config.ts')).href)}

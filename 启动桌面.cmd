@@ -1,11 +1,20 @@
 @echo off
 setlocal DisableDelayedExpansion
-chcp 65001 >nul
 cd /d "%~dp0"
 
 set "NODE_BIN=node"
 if defined NODE_EXE set "NODE_BIN=%NODE_EXE:"=%"
 if defined NODE_EXE for %%I in ("%NODE_BIN%") do set "PATH=%%~dpI;%PATH%"
+rem The npm Electron shim may download a missing binary. Launch only a local executable.
+set "ELECTRON_BIN=node_modules\electron\dist\electron.exe"
+if defined ELECTRON_OVERRIDE_DIST_PATH set "ELECTRON_BIN=%ELECTRON_OVERRIDE_DIST_PATH:"=%\electron.exe"
+
+rem Keep source credentials and room bindings out of preflight and the web build.
+setlocal
+set "VTUBER_EVENT_TOKENS="
+set "VTUBER_EVENT_TOKENS_V2="
+set "VTUBER_EVENT_SOURCES_V2="
+chcp 65001 >nul
 "%NODE_BIN%" --version >nul 2>&1
 if errorlevel 1 (
   echo [ERROR] 无法运行 Node.js。需要 Node.js 22.12+ 或 24.x，请核对 PATH 和 NODE_EXE。
@@ -21,9 +30,6 @@ if errorlevel 1 (
   exit /b 1
 )
 
-rem The npm Electron shim may download a missing binary. Launch only a local executable.
-set "ELECTRON_BIN=node_modules\electron\dist\electron.exe"
-if defined ELECTRON_OVERRIDE_DIST_PATH set "ELECTRON_BIN=%ELECTRON_OVERRIDE_DIST_PATH:"=%\electron.exe"
 if not exist "%ELECTRON_BIN%" (
   echo [ERROR] 缺少 Electron 桌面程序 "%ELECTRON_BIN%"。请按 docs/USAGE.zh-CN.md 的「环境准备」安装 Electron。
   pause
@@ -57,6 +63,7 @@ if "%NEED_BUILD%"=="1" (
     exit /b 1
   )
 )
+endlocal
 
 "%ELECTRON_BIN%" desktop/main.mjs %*
 set "DESKTOP_EXIT=%ERRORLEVEL%"

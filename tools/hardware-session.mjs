@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { kernelGraceMs } from '../contracts/shutdown.mjs'
 import { probeKernelHealth } from '../desktop/auth.mjs'
-import { parseConfigJson } from '../server/config-source.mjs'
+import { parseConfigJson, withoutEventSources } from '../server/config-source.mjs'
 import { loadHardwareRoute, loadObsScene } from './hardware-config.mjs'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
@@ -43,13 +43,13 @@ const hashFile = async name => createHash('sha256').update(await readFile(name))
 const before = Object.fromEntries(await Promise.all(protectedFiles.map(async name => [name, await hashFile(name)])))
 await writeFile(join(directory, 'protected-before.json'), JSON.stringify(before, null, 2))
 const failures = []
-const childEnv = { ...process.env, PYTHONIOENCODING: 'utf-8' }
+const childEnv = { ...withoutEventSources(), PYTHONIOENCODING: 'utf-8' }
 for (const key of Object.keys(childEnv)) {
-  if (/^((deepseek|llm|gemini|openai|anthropic)_api_key|bili_cookie|blc_token|vtuber_event_tokens|vtuber_plugin_data_dir)$/i.test(key)) delete childEnv[key]
+  if (/^((deepseek|llm|gemini|openai|anthropic)_api_key|bili_cookie|blc_token|vtuber_plugin_data_dir)$/i.test(key)) delete childEnv[key]
 }
 // The kernel fills missing keys from the project's .env. Empty values prevent that fallback.
 const kernelEnv = { ...childEnv, DEEPSEEK_API_KEY: '', LLM_API_KEY: '', GEMINI_API_KEY: '', OPENAI_API_KEY: '',
-  ANTHROPIC_API_KEY: '', BILI_COOKIE: '', VTUBER_EVENT_TOKENS: '' }
+  ANTHROPIC_API_KEY: '', BILI_COOKIE: '', VTUBER_EVENT_TOKENS: '', VTUBER_EVENT_TOKENS_V2: '', VTUBER_EVENT_SOURCES_V2: '' }
 const terminateChild = async (child, name) => {
   if (child === null || child.exitCode !== null || child.signalCode !== null) return
   const exited = new Promise(done => child.once('exit', done))
