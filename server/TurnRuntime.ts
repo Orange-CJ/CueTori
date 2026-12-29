@@ -9,10 +9,11 @@ import { OperatorCommands, type OperatorDeps, type OperatorHub } from './Operato
 import { TurnCoordinator } from './TurnCoordinator'
 import { silentDiagnostics } from './turn/diagnostics'
 import type { TurnDeps } from './turn/types'
+import { errorMessage } from './types'
 
 type ContextOptions = ConstructorParameters<typeof ContextManager>
 
-// A supplied context already owns its hooks. A writer must own both scheduling and flushing.
+// Supplied contexts are memory-only. Persistence requires a single writer for scheduling and flushing.
 type ContextBinding = {
   context: ContextManager
   summarize?: never
@@ -53,7 +54,8 @@ export class TurnRuntime extends TurnCoordinator<OperatorHub> {
 
   constructor(input: CoordinatorDeps) {
     const { config, metrics, shutdownSignal, memory } = input
-    if (memory && (input.context || typeof memory.schedule !== 'function' || typeof memory.flush !== 'function'))
+    if (input.context?.hasWriter ||
+        (memory && (input.context || typeof memory.schedule !== 'function' || typeof memory.flush !== 'function')))
       throw new Error('Memory persistence requires a new context and a complete writer')
     const context = input.context ?? new ContextManager(input.summarize ?? null,
       memory?.schedule.bind(memory), input.profiles, shutdownSignal, input.onMemoryChange)
@@ -156,7 +158,7 @@ export class TurnRuntime extends TurnCoordinator<OperatorHub> {
     this.deps.observe('demo', { type: 'submitted', id, text: request.text, emotion: request.emotion })
     void playback.catch(error => {
       this.deps.metrics.faults.add('tts_sentence')
-      this.deps.observe('demo', { type: 'error', id, message: String(error) })
+      this.deps.observe('demo', { type: 'error', id, message: errorMessage(error) })
     })
     return reply(true, '已提交', id)
   }

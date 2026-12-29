@@ -12,7 +12,7 @@ import { saveSettings, saveStageState, type Config } from './config'
 import type { ContextManager } from './ContextManager'
 import type { Metrics } from './Metrics'
 import { validateModelAssets, type ModelAssetValidation } from './modelAssets'
-import type { Submit } from './types'
+import { errorMessage, type Submit } from './types'
 
 export interface OperatorDeps {
   config: Pick<Config, 'modelUrl'>
@@ -109,7 +109,7 @@ export class OperatorCommands {
         const message = await this.deps.controlBlivechatHost(frame.action)
         ack(true, message)
       } catch (error) {
-        ack(false, `${frame.action === 'start' ? '启动' : '停止'}失败：${error instanceof Error ? error.message : String(error)}`)
+        ack(false, `${frame.action === 'start' ? '启动' : '停止'}失败：${error instanceof Error ? error.message : errorMessage(error)}`)
       }
       return
     }
@@ -133,7 +133,7 @@ export class OperatorCommands {
         const ok = await playback
         ack(ok, ok ? '试听结束' : '试听未完整播放')
       } catch (error) {
-        ack(false, `试听失败：${String(error)}`)
+        ack(false, `试听失败：${errorMessage(error)}`)
       }
       return
     }
@@ -187,7 +187,7 @@ export class OperatorCommands {
       this.deps.metrics.clearFaultSource('config_io', 'stage_state_load')
     } catch (error) {
       this.deps.metrics.setFaultSource('config_io', 'stage_state_save')
-      console.error('stage-state.save', String(error))
+      console.error('stage-state.save', errorMessage(error))
       this.actions.emit({ type: 'health', ...this.deps.metrics.health() })
       ack(false, '舞台状态写入失败')
       return { writeError: error }
@@ -206,13 +206,19 @@ export class OperatorCommands {
     // Cancel before the first await, including when persistence later fails.
     this.actions.memoryChanged(frame)
     this.actions.emit({ type: 'memory_snapshot', ...this.deps.context.getMemorySnapshot() }, 'operator')
-    if (frame.op !== 'flush_summary' && this.deps.flushMemory) {
-      const flushed = await this.deps.flushMemory()
-      if (!flushed) {
-        this.actions.emit({ type: 'health', ...this.deps.metrics.health() })
-        ack(false, '记忆已更新，但写入磁盘失败')
-        return { writeError: new Error('memory flush failed') }
+    let writeError = result.writeError
+    if (!writeError && frame.op !== 'flush_summary' && this.deps.flushMemory) {
+      try {
+        if (!await this.deps.flushMemory()) writeError = new Error('memory flush failed')
+      } catch (cause) {
+        console.error('memory.flush', errorMessage(cause))
+        writeError = new Error('memory flush failed', { cause })
       }
+    }
+    if (writeError) {
+      this.actions.emit({ type: 'health', ...this.deps.metrics.health() })
+      ack(false, '记忆已更新，但写入磁盘失败')
+      return { writeError }
     }
     ack(true, result.message)
   }
@@ -227,7 +233,7 @@ export class OperatorCommands {
       try {
         await this.deps.switchDanmakuSource(frame.source)
       } catch (error) {
-        ack(false, `切换失败：${error instanceof Error ? error.message : String(error)}`)
+        ack(false, `切换失败：${error instanceof Error ? error.message : errorMessage(error)}`)
         return
       }
       next = { ...this.settings, danmakuSource: frame.source, revision: this.settings.revision + 1 }
@@ -255,7 +261,7 @@ export class OperatorCommands {
     } catch (error) {
       failure = { writeError: error }
       this.deps.metrics.setFaultSource('config_io', 'settings_save')
-      console.error('settings.save', String(error))
+      console.error('settings.save', errorMessage(error))
       if (frame.type !== 'DANMAKU_SOURCE_SET') {
         this.actions.emit({ type: 'health', ...this.deps.metrics.health() })
         ack(false, '配置写入失败')

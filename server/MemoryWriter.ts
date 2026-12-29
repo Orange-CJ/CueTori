@@ -1,7 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import type { PersistedMemory } from './ContextManager'
 import type { Metrics } from './Metrics'
-import { notify } from './types'
+import { errorMessage, notify } from './types'
 
 const saveDelayMs = 500
 const maxFailures = 5
@@ -64,7 +64,10 @@ export class MemoryWriter {
       for (const pairs of [snapshot.history, snapshot.pendingSummary])
         for (const pair of pairs ?? []) notify('memory.trace', () => this.metrics.traces.memoryResult(pair.id, saved))
     }
-    const done = this.save(snapshot).then(
+    // Start this revision immediately. A synchronous throw follows the same retry path as a rejection.
+    let write: Promise<void>
+    try { write = this.save(snapshot) } catch (error) { write = Promise.reject(error) }
+    const done = write.then(
       () => {
         this.saved = revision
         this.lastSavedAt = Date.now()
@@ -79,7 +82,7 @@ export class MemoryWriter {
       error => {
         this.failures++
         this.metrics.setFaultSource('config_io', 'memory_save')
-        console.error('memory.save', String(error))
+        console.error('memory.save', errorMessage(error))
         report(false)
         return false
       }

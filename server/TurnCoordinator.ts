@@ -747,6 +747,7 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
   close(): void {
     if (this.closed) return
     this.closed = true
+    this.deps.context.stopSummaries()
     this.clearPendingTimer()
     this.clearIdleTimer()
     this.queue?.clear('operator')

@@ -451,10 +451,10 @@ test('summary shutdown during the third attempt preserves the batch and its two 
   const shutdown = new AbortController()
   const batch = Array.from({ length: 8 }, (_, i) => pair(String(i)))
   let attempts = 0
-  const context = new ContextManager(async () => {
+  const context = new ContextManager(async (_, _batch, signal) => {
     if (++attempts === 3) {
-      await once(shutdown.signal, 'abort')
-      throw shutdown.signal.reason
+      await once(signal, 'abort')
+      throw signal.reason
     }
     throw new Error('provider failure')
   }, undefined, contextOptions, shutdown.signal)
@@ -468,6 +468,7 @@ test('summary shutdown during the third attempt preserves the batch and its two 
   await setImmediate()
   context.resumePendingSummary()
   assert.equal(attempts, 3)
+  assert.equal(context.getCounts().summarizing, false)
   assert.equal(context.droppedSummaryPairs, 0)
   assert.deepEqual(context.exportState().pendingSummary, batch)
   assert.equal(context.exportState().summary, '原摘要')
@@ -742,6 +743,56 @@ test('a replacement writer receives both schedule and flush on the same instance
   assert.deepEqual(events.filter(e => e.type === 'ack').map(e => e.ok), [true])
 })
 
+test('closing a runtime stops summaries even for a context without a shutdown signal', async t => {
+  let requests = 0
+  const context = new ContextManager(async (_, _batch, signal) => {
+    requests++
+    await once(signal, 'abort')
+    return 'late'
+  }, undefined, contextOptions)
+  const { coordinator } = setupCoordinator(t, context, async function* () {})
+  const pendingSummary = Array.from({ length: initial.summaryBatch }, (_, i) => pair(String(i)))
+  context.importState({ ...emptyMemory, pendingSummary })
+  coordinator.close()
+  await setImmediate()
+  assert.equal(requests, 1)
+  assert.equal(context.getCounts().summarizing, false)
+  assert.equal(context.exportState().summary, '')
+  assert.deepEqual(context.exportState().pendingSummary, pendingSummary)
+})
+
+test('a preloaded context cannot supply scheduling without a flush binding', t => {
+  const writer = new MemoryWriter(async () => {}, new Metrics())
+  const context = new ContextManager(null, writer.schedule)
+  assert.throws(() => setupCoordinator(t, context, async function* () {}), /complete writer/)
+})
+
+test('resaving an unchanged summary retries a failed handoff without another edit', async t => {
+  const writes: string[] = []
+  const writer = new MemoryWriter(async state => { writes.push(state.summary) }, new Metrics())
+  t.after(() => writer.beginShutdown())
+  let fail = false
+  const { coordinator, context, events } = setupCoordinator(t, {
+    schedule(snapshot, saved) {
+      if (fail) throw Error('not scheduled')
+      writer.schedule(snapshot, saved)
+    },
+    flush: writer.flush,
+  }, async function* () {})
+  const save = (baseSummary: string, summary: string) => coordinator.handleCommand({
+    type: 'MEMORY_OP', requestId: baseSummary + summary, op: 'set_summary', baseSummary, summary,
+  })
+  await save('', 'A')
+  fail = true
+  await save('A', 'B')
+  const version = context.getDirtyPayload().version
+  fail = false
+  await save('B', 'B')
+  assert.deepEqual(events.filter(e => e.type === 'ack').map(e => e.ok), [true, false, true])
+  assert.deepEqual(writes, ['A', 'B'])
+  assert.equal(context.getDirtyPayload().version, version)
+})
+
 test('a rejected save handoff cannot skip SC cleanup or repeat it on retry', async t => {
   const started = gate(), finish = gate()
   t.after(finish.release)
@@ -779,6 +830,32 @@ test('a rejected save handoff cannot skip SC cleanup or repeat it on retry', asy
   assert.deepEqual(context.exportState().history, [])
 })
 
+test('a failed schedule leaves live settlement and manual edits observable', async t => {
+  let flushes = 0
+  const { coordinator, window, context, metrics, events } = setupCoordinator(t, {
+    schedule() { throw Error('schedule unavailable') },
+    async flush() { flushes++; return true },
+  }, async function* () {
+    yield { type: 'text', delta: '欢迎你来到直播间。' }
+    yield { type: 'done', finishReason: 'stop' }
+  })
+  window.accept(makeEvent({ id: 'A', uid: '11', tags: ['chat'] }))
+  window.flush()
+  await coordinator.waitForActiveTurn()
+  window.accept(makeEvent({ id: 'B', uid: '11', text: '追问', tags: ['chat'] }))
+  assert.equal(metrics.counters.get('drop.recent_viewer'), 1)
+  assert.equal(metrics.counters.get('turn.error'), undefined)
+  assert.equal(events.filter(e => e.type === 'metrics').length, 1)
+  assert.equal(context.getMemorySnapshot().pairs.length, 1)
+  const version = context.getDirtyPayload().version
+  const result = await coordinator.handleCommand({ type: 'MEMORY_OP', requestId: 'edit', op: 'clear_history' })
+  assert.ok(result?.writeError)
+  assert.equal(context.getDirtyPayload().version, version + 1)
+  assert.ok(events.some(e => e.type === 'memory_snapshot' && !e.pairs.length))
+  assert.deepEqual(events.filter(e => e.type === 'ack').map(e => e.ok), [false])
+  assert.equal(flushes, 0)
+})
+
 test('MEMORY_OP waits for disk flush and reports a failed write after updating memory', async t => {
   const flush = gate()
   const { coordinator, context, events } = setupCoordinator(t, {
@@ -800,6 +877,24 @@ test('MEMORY_OP waits for disk flush and reports a failed write after updating m
   assert.deepEqual(events.at(-1), {
     type: 'ack', requestId: 'save-memory', ok: false, revision: baseSettings.revision,
     message: '记忆已更新，但写入磁盘失败',
+  })
+})
+
+for (const mode of ['throw', 'reject'] as const) test('MEMORY_OP reports a flush ' + mode + ' as a memory failure', async t => {
+  const { coordinator, events } = setupCoordinator(t, {
+    schedule() {},
+    flush() {
+      if (mode === 'throw') throw Error('flush offline')
+      return Promise.reject(Object.create(null))
+    },
+  }, async function* () {})
+  const result = await coordinator.handleCommand({
+    type: 'MEMORY_OP', requestId: 'edit', op: 'set_summary', baseSummary: '', summary: 'edited',
+  })
+  assert.ok(result?.writeError)
+  assert.deepEqual(events.map(e => e.type), ['memory_snapshot', 'health', 'ack'])
+  assert.deepEqual(events.at(-1), {
+    type: 'ack', requestId: 'edit', ok: false, revision: baseSettings.revision, message: '记忆已更新，但写入磁盘失败',
   })
 })
 
@@ -872,8 +967,10 @@ test('automatic retries stop at five failures but a duplicate revoke can force o
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const metrics = new Metrics()
   let attempts = 0
-  const writer = new MemoryWriter(async () => {
-    if (++attempts <= 6) throw new Error('injected memory write failure')
+  const writer = new MemoryWriter(() => {
+    if (++attempts === 1) throw Error('synchronous write failure')
+    if (attempts <= 6) return Promise.reject(Error('injected memory write failure'))
+    return Promise.resolve()
   }, metrics)
   writer.schedule(emptyMemory)
   for (const ms of [500, 500, 1000, 2000, 4000, 30000]) {

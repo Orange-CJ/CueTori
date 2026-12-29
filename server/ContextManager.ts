@@ -10,7 +10,7 @@ import type {
   WorldEvent,
 } from '../contracts/index'
 import type { ChatPair, Prompt } from './types'
-import { clip, isRecord, normalizeEventId, notify, SummaryAuthError, SummaryUnavailable, viewerKind } from './types'
+import { clip, errorMessage, isRecord, normalizeEventId, notify, SummaryAuthError, SummaryUnavailable, viewerKind } from './types'
 import { formatSummary, layeredLimit, legacySummaryLimit, parseSummary, summarySections, validSummary } from '../contracts/summary'
 import { SummaryFormatError } from './Summary'
 import { summaryBatch } from './SummaryFilter'
@@ -75,14 +75,23 @@ export class ContextManager {
   private memoryVersion = 0
   droppedSummaryPairs = 0
   constructor(
-    private readonly summarize: ((old: string, batch: readonly ChatPair[], signal: AbortSignal, compact?: boolean) => Promise<string>) | null,
-    private readonly onDirty: (state: PersistedMemory, onSaved: () => void) => void = () => {},
+    private summarize: ((old: string, batch: readonly ChatPair[], signal: AbortSignal, compact?: boolean) => Promise<string>) | null,
+    private readonly onDirty?: (state: PersistedMemory, onSaved: () => void) => void,
     private readonly viewerProfiles: ViewerProfileOptions = { enabled: false, ttlDays: initial.viewerProfileTtlDays },
     private readonly shutdownSignal?: AbortSignal,
     private readonly onChange: (dirty: MemoryDirtyPayload) => void = () => {}
   ) {
     this.profiles = new ViewerProfiles(viewerProfiles)
-    shutdownSignal?.addEventListener('abort', () => this.clearSummaryRetry(), { once: true })
+    if (shutdownSignal?.aborted) this.stopSummaries()
+    else shutdownSignal?.addEventListener('abort', this.stopSummaries, { once: true })
+  }
+
+  // A supplied context may not share the coordinator's shutdown signal.
+  readonly stopSummaries = (): void => {
+    this.shutdownSignal?.removeEventListener('abort', this.stopSummaries)
+    this.summarize = null
+    this.clearSummaryRetry()
+    this.summaryRequest?.abort()
   }
 
   private clearSummaryRetry(): void {
@@ -96,7 +105,9 @@ export class ContextManager {
     notify('memory.dirty', () => this.onChange(this.getDirtyPayload()))
   }
 
-  private persist(background?: 'revocation' | 'summary'): void {
+  get hasWriter(): boolean { return this.onDirty !== undefined }
+
+  private persist(background?: 'commit' | 'revocation' | 'summary'): void {
     // Only records included in this snapshot can be confirmed, even after key reuse.
     const snapshot = this.exportState()
     const pending = [...this.revocations.values()].filter(mark => mark.state !== 'saved')
@@ -104,9 +115,14 @@ export class ContextManager {
       // Reserve retries before entering the writer, just as revoke reserves new targets.
       for (const mark of pending) if (mark.state === 'retry') mark.state = 'submitting'
       try {
-        this.onDirty(snapshot, () => {
+        const result: unknown = this.onDirty?.(snapshot, () => {
           for (const mark of pending) mark.state = 'saved'
         })
+        // Scheduling is synchronous. Only onSaved confirms a completed write.
+        if (result != null && typeof (result as PromiseLike<unknown>).then === 'function') {
+          notify('memory.schedule.async', () => result)
+          throw Error('Memory schedule must be synchronous')
+        }
         for (const mark of pending) if (mark.state !== 'saved') mark.state = 'pending'
       } catch (error) {
         // A nested full snapshot may already have accepted or confirmed these records.
@@ -118,9 +134,14 @@ export class ContextManager {
     else schedule()
   }
 
-  private persistAndNotify(): void {
-    this.persist()
-    this.notifyChange()
+  private edited(message: string, changed = true) {
+    // The edit already took effect. Invalidate prompts and publish it even if scheduling failed.
+    let writeError: Error | undefined
+    try { this.persist() } catch (cause) {
+      writeError = new Error('memory schedule failed', { cause })
+    }
+    if (changed) this.notifyChange()
+    return { ok: true, message, writeError }
   }
 
   get viewerProfilesEnabled(): boolean {
@@ -182,7 +203,7 @@ export class ContextManager {
     this.activeBatchFailures = 0
   }
 
-  applyMemoryOp(command: MemoryOp): { ok: boolean; message: string } {
+  applyMemoryOp(command: MemoryOp): { ok: boolean; message: string; writeError?: Error } {
     const now = Date.now()
     switch (command.op) {
       case 'set_summary': {
@@ -193,21 +214,20 @@ export class ContextManager {
           return { ok: false, message: '摘要格式错误或超过字数限制，原摘要未修改。' }
         }
         const next = command.summary.trim()
-        if (next === this.summary) return { ok: true, message: '摘要未变更' }
+        // A previous edit may have changed memory without reaching the writer.
+        if (next === this.summary) return this.edited('摘要未变更', false)
         this.invalidateInFlightSummary()
         this.summary = next
         this.summarizedEventIds.clear()
         this.hasUnattributedSummary = Boolean(next)
-        this.persistAndNotify()
-        return { ok: true, message: next ? '长期摘要已更新' : '长期摘要已清空' }
+        return this.edited(next ? '长期摘要已更新' : '长期摘要已清空')
       }
       case 'clear_summary': {
         this.invalidateInFlightSummary()
         this.summary = ''
         this.summarizedEventIds.clear()
         this.hasUnattributedSummary = false
-        this.persistAndNotify()
-        return { ok: true, message: '长期摘要已清空' }
+        return this.edited('长期摘要已清空')
       }
       case 'flush_summary': {
         if (!this.summarize) return { ok: false, message: '未配置 LLM 密钥，无法压缩摘要' }
@@ -229,23 +249,21 @@ export class ContextManager {
         const idxHistory = this.history.findIndex(item => item.id === command.id)
         if (idxHistory !== -1) {
           this.history.splice(idxHistory, 1)
-          this.persistAndNotify()
-          return { ok: true, message: '已删除该轮对话记忆' }
+          return this.edited('已删除该轮对话记忆')
         }
         const idxPending = this.pending.findIndex(item => item.id === command.id)
         if (idxPending !== -1) {
           this.pending.splice(idxPending, 1)
-          this.persistAndNotify()
-          return { ok: true, message: '已删除该轮待压缩对话' }
+          return this.edited('已删除该轮待压缩对话')
         }
         if (this.activeBatch !== null) {
           if (this.activeBatch.some(item => item.id === command.id)) {
             const remaining = this.activeBatch.filter(item => item.id !== command.id)
             this.activeBatch = remaining.length > 0 ? remaining : null
             this.invalidateInFlightSummary()
-            this.persistAndNotify()
+            const result = this.edited('已删除压缩批次中的该轮对话')
             void this.drain()
-            return { ok: true, message: '已删除压缩批次中的该轮对话' }
+            return result
           }
         }
         return { ok: false, message: '未找到对应对话记录' }
@@ -257,16 +275,14 @@ export class ContextManager {
         this.activeBatch = null
         this.summaryPaused = false
         this.clearSummaryRetry()
-        this.persistAndNotify()
-        return { ok: true, message: '已清空短期对话与待摘要队列' }
+        return this.edited('已清空短期对话与待摘要队列')
       }
       case 'add_trait':
       case 'delete_trait':
       case 'delete_profile':
       case 'clear_profiles': {
         const result = this.profiles.apply(command, now)
-        if (result.ok) this.persistAndNotify()
-        return result
+        return result.ok ? this.edited(result.message) : result
       }
       case 'reset_all': {
         this.invalidateInFlightSummary()
@@ -279,8 +295,7 @@ export class ContextManager {
         this.summarizedEventIds.clear()
         this.hasUnattributedSummary = false
         this.profiles.clear()
-        this.persistAndNotify()
-        return { ok: true, message: '已全量重置对话、摘要与观众画像' }
+        return this.edited('已全量重置对话、摘要与观众画像')
       }
     }
   }
@@ -467,7 +482,7 @@ export class ContextManager {
     }
     const recordViewer = this.viewerProfiles.enabled && pair.ending === 'done' && viewerUid !== null
     if (recordViewer) this.profiles.record(viewerUid, pair.ask, eventId)
-    if (recordViewer || this.viewerProfiles.persistHistory) this.persist()
+    if (recordViewer || this.viewerProfiles.persistHistory) this.persist('commit')
     this.notifyChange()
     void this.drain()
   }
@@ -610,7 +625,7 @@ export class ContextManager {
     } catch (error) {
       if (this.shutdownSignal?.aborted) return
       if (!request.signal.aborted) {
-        console.error(JSON.stringify({ type: 'summary.failed', message: String(error) }))
+        console.error(JSON.stringify({ type: 'summary.failed', message: errorMessage(error) }))
         if (error instanceof SummaryAuthError) {
           // Preserve this batch until an explicit flush or a new session with updated credentials.
           this.summaryRetryAt = Infinity
@@ -635,7 +650,7 @@ export class ContextManager {
               type: 'summary.dropped',
               count: batch.length,
               attempts: maxSummaryBatchFailures,
-              message: String(error),
+              message: errorMessage(error),
             })
           )
         }
