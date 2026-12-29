@@ -1,5 +1,7 @@
 # 本地插件与梗百科
 
+开发插件可以从[离线检查和三个独立示例](#从源码检查插件)开始。查看[版本兼容与七种授权](#v1-兼容表)。
+
 ## 直接试用
 
 双击 `启动桌面.cmd`，打开「插件 → 梗百科」。首次启动时梗百科处于停用状态。可以先选好功能，再打开「启用梗百科」。内核只注册指定的内置入口，不扫描插件目录。
@@ -89,6 +91,66 @@ try {
 
 在已安装 Electron 的 Windows 开发环境中，设置 `VTUBER_TEST_VOICE_UI=1` 后运行 `node --import tsx --test tests/studio.test.ts`，可额外验证切页监听、顶部停止和按键取消。测试使用隐藏窗口和模拟插件，无需打开麦克风。
 
+## 从源码检查插件
+
+在干净的源码根目录使用 Node.js 22.12+（22.x）或 24.x。安装依赖后可离线运行下面的检查。在 Windows 上，下面的握手测试通过 PATH 查找 `python`（建议 3.11 或 3.12）来监督插件进程。正式内核使用配置中的 `python`，Windows 默认值为 `.venv/Scripts/python.exe`。无需直播配置、设备、模型或密钥。便携包[只携带指定内置插件](../server/runtimeFiles.mjs)，不含这组开发示例和检查工具。
+
+```powershell
+npm ci --ignore-scripts
+node --import tsx tools/check-plugins.ts --plugins-config plugins/examples/hooks.json
+node --import tsx tools/check-plugins.ts --plugins-config plugins/examples/hooks.json --with-builtin-plugins
+```
+
+**先查清单。** 把路径换成自己的加载清单，保留与预期启动方式一致的组合开关。工具复用[应用配置装配](../server/plugins/config.ts)，只用空临时目录，退出时移除。相对清单路径从源码根目录解析。默认使用应用的解释器设置（Windows 为 `.venv/Scripts/python.exe`，其他系统为 `python`）。工具不读 `config.local.json`。若已更改其中的 `python`，用检查工具的 `--python PATH` 传入相同值，便于核对随包输入的显式解释器。检查过程不会启动解释器或插件。
+
+- 标准输出的 `configuration-only` 报告列出 API 版本、加载顺序、清单授权及已收窄的工具和管理动作。以上两次分别应看到 3 项、6 项，`errors` 为空。组合报告中内置项按首次使用的默认偏好显示。插件列表不代表已启用、已握手或模型可用。
+- 退出码 0 表示配置检查通过。空清单和空授权都合法。路径错误、跳过某项、版本错误、越权或参数错误均非零退出。即使保留了其他合法项，也要检查 `errors` 和本机 stderr。分享日志前去掉路径和本机信息。
+- 这一步不验证依赖可用性、现有运行目录中的开关与词库、实际收发或代码是否可信。只执行自己信任的本机代码。
+
+**再验真实握手。** 这条命令只运行[三项源码示例](../plugins/examples/hooks.json)，使用独立临时目录、合成输入和本机模型替身。不会执行上一步传入的自定义清单。
+
+```powershell
+node --import tsx --test --test-name-pattern="^V1 examples" tests/plugin-host.test.ts
+```
+
+日志应有 `stage.snapshot` 和 `stage.event`。测试将 `!topic` 交给原输入窗口，只有普通聊天整句匹配才改写。选中问题后，模型请求的 `untrustedPluginData` 增加一条主题。停用改写后再发同样的聊天，正文保留原样且没有附加资料。旧的 [plugins.json](../plugins/examples/plugins.json) 会主动发问候，授权与此处不同。
+
+### 单独试跑 JSONL
+
+从下面任选一段，用 PowerShell 7 在源码根目录运行。每行是一帧宿主输入，首条 stdout 应为 `{"type":"ready","apiVersion":1}`。这些固定样本只用来检查插件代码，直接运行没有宿主的权限、时限或重启机制。
+
+**[舞台订阅](../plugins/examples/stage-caption/index.mjs)** 只向 stderr 打印快照和字幕，适合合成样本。用于真实直播前先移除全文日志。
+
+```powershell
+@'
+{"type":"hello","apiVersion":1,"id":"stage-caption","granted":["stage.read"]}
+{"type":"stage.snapshot","seq":0,"events":[]}
+{"type":"stage.event","seq":1,"event":{"type":"caption","turnId":"t1","emotion":"neutral","text":"Hello!"}}
+'@ | node plugins/examples/stage-caption/index.mjs
+```
+
+**[单轮资料](../plugins/examples/topic-note/index.mjs)** 对 `c1` 返回一条 `Today's topic is the night sky.`，对 `c2` 返回空数组。无需另授事件读取权限。
+
+```powershell
+@'
+{"type":"hello","apiVersion":1,"id":"topic-note","granted":["context.provide"]}
+{"type":"context.request","requestId":"c1","text":"What is today's topic?","tags":["chat"]}
+{"type":"context.request","requestId":"c2","text":"Hello","tags":["chat"]}
+'@ | node plugins/examples/topic-note/index.mjs
+```
+
+**[聊天改写](../plugins/examples/chat-rewrite/index.mjs)** 对 `f1` 返回 `replace` 和 `What is today's topic?`，对 `f2` 返回 `pass`。这个示例只改普通聊天，授予过滤能力本身也允许读取和拦截付费事件。
+
+```powershell
+@'
+{"type":"hello","apiVersion":1,"id":"chat-rewrite","granted":["event.filter"]}
+{"type":"event.filter","requestId":"f1","event":{"source":"demo","id":"1","ts":1,"nickname":"Guest","text":"!topic","tags":["chat"],"intensity":0.2}}
+{"type":"event.filter","requestId":"f2","event":{"source":"demo","id":"2","ts":2,"nickname":"Guest","text":"!topic","tags":["gift"],"intensity":0.2}}
+'@ | node plugins/examples/chat-rewrite/index.mjs
+```
+
+要试自己的代码，复制其中一个示例目录，修改 `plugin.json` 中的 `id` 与 `permissions`，用新的独立清单只列这一个 `manifest` 和最小 `grant`。先静态检查，再按[自定义清单](#自定义清单)启动隔离实例。仅修改示例程序可在插件页重启，清单、授权或声明变化需重启内核。
+
 ## 自定义清单
 
 启动新内核时选择一种加载方式。更换清单或修改授权后需要重启，连接已运行的内核不会重新加载。
@@ -99,7 +161,7 @@ try {
 | `--plugins-config <文件>` | 仅指定清单，保留原有授权和停用记录 |
 | `--plugins-config <文件> --with-builtin-plugins` | 内置插件在前，外部插件按清单顺序追加。保留各自的启用状态，无需复制内置声明 |
 
-例如，保留内置插件并加载两个[随包示例](../plugins/examples/plugins.json)。请先检查清单，示例会向日志写入舞台事件，音频就绪后还会提交一条普通聊天。
+例如，保留内置插件并加载两个[源码示例](../plugins/examples/plugins.json)。请先检查清单，示例会向日志写入舞台事件，音频就绪后还会提交一条普通聊天。
 
 ```powershell
 .\启动桌面.cmd --plugins-config plugins/examples/plugins.json --with-builtin-plugins
@@ -159,6 +221,15 @@ try {
 
 ## 协议与授权
 
+### V1 兼容表
+
+| 检查点 | 兼容条件 | 不满足时 |
+| --- | --- | --- |
+| 加载声明 | `apiVersion` 为数字 `1`，插件 ID 满足 `^[a-z0-9][a-z0-9_-]{0,47}$`，入口是声明目录内的相对文件。只使用[已有协议](../contracts/plugin.ts) | 缺版本、字符串版本、未知版本、冲突 ID 或授权超出声明时跳过该项，不尝试降级 |
+| 启动握手 | 宿主先发 `hello`，含 `apiVersion`、`id`、`granted` 及按授权出现的 `tools`、`adminActions`。插件回同版本 `ready`，之后才发请求或通知 | 3 秒未就绪、回错版本、重复就绪、握手前发业务帧或 stdout 关闭都会撤下该进程。连续失败最多自动重启 3 次，就绪稳定 30 秒后恢复额度 |
+| 直播与录制 | 旧清单按原方式加载。新开组合选项才追加外部项。运行时以当前进程的 `hello` 和就绪状态为准 | 停止仅影响本次，停用在保存成功后生效。重启后旧回包不能满足新请求 |
+| 回放 | 只加载显式清单，可收舞台及输入只读通知 | 不接受组合开关，不发过滤、资料和工具请求。已获授权的合法聊天提交返回 `replay_read_only` |
+
 加载清单、插件声明及梗词库可使用带 BOM 的 UTF-8 JSON。通信沿用 `apiVersion: 1` 和 UTF-8 JSONL。子进程在 `hello` 后 3 秒内回 `{"type":"ready","apiVersion":1}`。日志只写 stderr。每条插件输出上限 8 KiB，授予 `admin.provide` 后该进程的单帧上限为 64 KiB。授权取自清单的 `grant`，必须是插件 `permissions` 的子集。只加载可信本机程序，协议授权不能限制其操作系统文件或网络权限。
 
 清单中的每个插件项只接受 `manifest`、`grant`、`interpreter`、`tools` 和 `adminActions`。未知字段、重复或未知的工具名或管理操作会导致该项被跳过，插件页显示错误。清单中的 `manifest` 相对清单解析，入口相对插件声明所在目录解析。解释器请用绝对路径或 PATH 命令，内核启动进程时以插件目录为工作目录，解释器不会按清单目录补全。插件须保持 stdout 打开，意外 EOF 会撤下该进程的能力并进入有限重试。
@@ -175,21 +246,34 @@ Windows 下，内核用配置的 `python` 启动[监督进程](../workers/plugin
 
 停止、停用和重启先关闭标准输入，给插件 2 秒自行收尾。入口退出、超时强停或内核连接断开后，同一个 Job 内的后代进程也会终止，包括分离运行的 helper。请在入口退出前完成必要的保存。需要独立常驻的服务请另行管理。其他平台仍沿用原有进程关闭方式。
 
-| 授权 | 内核发往插件 | 插件发往内核 | 限制 |
-| --- | --- | --- | --- |
-| `stage.read` | `stage.snapshot`、`stage.event` | 无 | 保留原有字幕、情绪、播放和轮次事件 |
-| `chat.publish` | `chat.audio_ready`、`chat.result` | `chat.publish` | 普通弹幕，按插件隔离 ID |
-| `event.read` | `event.received` | 无 | 只读，积压超过 64 条时丢弃新通知 |
-| `event.filter` | `event.filter` | `event.result` | 40 ms，放行、拦截或改写普通弹幕 |
-| `context.provide` | `context.request` | `context.result` | 40 ms，并行查询，只附加本轮资料 |
-| `tool.provide` | `tool.call` | `tool.result` | 每次等待 150 ms，每轮最多一批、四次调用 |
-| `admin.provide` | `admin.call` | `admin.result` | 仅操作员，2000 ms，直播 RPC 优先 |
+| 授权 | 允许收发的字段与作用 | 边界与失败结果 |
+| --- | --- | --- |
+| `stage.read` | `stage.snapshot` 给出 `seq, events`，增量 `stage.event` 给出 `seq, event`。事件含 `turnId` 与字幕文字、情绪、起播或结束时间等对应字段。无需回包 | 就绪发快照，待发队列满 32 帧时用新快照重同步。`turn_end` 也可能来自打断，不能据此确认正文已播、计分或结算 |
+| `event.read` | `event.received.event` 仅含 `source, id, ts, nickname, text, tags, intensity`。SC ID 为摘要。无观众 UID、平台原包或记忆 | 按事件 ID 去重后提供过滤前的原文，跳过自己提交的聊天。同时获授 `event.filter` 时，过滤请求可能先于只读通知到达。积压 64 条时丢新通知。收到通知不保证入选 |
+| `chat.publish` | 插件给出 `requestId, messageId, viewerId, nickname, text`。宿主生成 `plugin:<id>` 归属，收到 `chat.result` 时，回执包含同一 `requestId` 和 `ok`，失败带 `error` | `forbidden`、`invalid_chat` 或 `replay_read_only`。成功只表示已交给普通输入入口。停用不撤销已提交聊天。`chat.audio_ready` 只通知音频就绪 |
+| `event.filter` | 请求自带同一事件投影，也能看见自己发出的聊天。回 `event.result` 的 `action` 为 `pass`、`drop` 或带 `text` 的 `replace` | 40 ms。可拦截付费事件。只接受普通聊天的正文改写，重新清洗和分类。缺票不拦截，其他插件的合法拦截仍有效 |
+| `context.provide` | `context.request` 自带选中事件的 `text, tags`。回 `context.result.entries`，只向当轮请求附加不可信资料 | 40 ms。缺失视为空。无需再授 `event.read`。已放入请求的资料不能追回 |
+| `tool.provide` | `tool.call` 仅发本地工具名 `name` 和校验后的 `arguments`，回 `tool.result.text` | 单次 150 ms，缺失报告不可用。模型配置可能禁用工具，至多提供 16 个，每轮最多一批、4 次调用 |
+| `admin.provide` | 操作员路由只派发获准的 `admin.call` 动作 `action` 和可选 `payload`，`admin.result` 返回 `ok` 和数据或错误 | 未授权返回 403，忙时 429。通常等待 2000 ms，`astraFrames` 请求预算为 120 ms。已派发后断连或 504 时结果未知，先核对再决定是否重试 |
 
-请求由内核生成 `requestId`，回包必须带同一个 ID 和正确的结果类型。每个进程最多同时挂起 32 个请求。有效回包与超时回调以先处理者为准。计时器因主进程繁忙推迟时，仍接收先处理的有效回包，耗时按实际值记录。超时、队列满、退出、停用或重启时，缺失的过滤决定按放行处理，缺失的上下文按空处理，工具返回不可用。迟到、重复、跨进程或类型不符的回复无法完成其他请求。切断轮次会取消等待，已经发送给子进程的操作无法回滚，工具宜做只读查询。
+`event.filter` 和 `context.provide` 独立授予，都能看到各自的输入，不依赖 `event.read`。随包输入的 `voice.playback` 和 `vision.pause` 只用于语音避让和视觉暂停。内置视觉的 `astraFrames` 不对操作员开放。订阅舞台或声明相同管理视图都不能取得这些内部接线。
+
+`chat.publish` 的三个 ID 均为 1–96 个 ASCII 字母、数字、点、下划线或连字符。昵称与正文分别最多 128、1024 个 UTF-16 单元，宿主还会清洗并限制长度。
+
+`requestId` 非法，或回执队列已积压 64 帧时继续提交，宿主会终止当前插件进程。此前已受理的聊天也可能收不到回执，请勿因缺少回执就换用新 `messageId` 重发。下例第一行为插件提交，第二行为宿主回执。
+
+```jsonl
+{"type":"chat.publish","requestId":"send1","messageId":"m1","viewerId":"v1","nickname":"Guest","text":"Hello!"}
+{"type":"chat.result","requestId":"send1","ok":true}
+```
+
+**回包限长分两步。** 改写正文、每条补充资料、工具结果分别最多 1024、320、2048 个 UTF-16 单元，超限时整份对应结果无效。有效输入再清洗，分别最多保留 256、160、1024 个 Unicode 码点。
+
+对过滤、资料、工具和管理调用，宿主生成 `requestId`，回包必须带同一个 ID 和正确的结果类型。每个进程最多同时挂起 32 个请求。有效回包与超时回调以先处理者为准。计时器因主进程繁忙推迟时，仍接收先处理的有效回包，耗时按实际值记录。超时、队列满、退出、停用或重启时，缺失的过滤决定按放行处理，缺失的上下文按空处理，工具返回不可用。迟到、重复、跨进程或类型不符的回复无法完成其他请求。切断轮次会取消等待，已经发送给子进程的操作无法回滚，工具宜做只读查询。
 
 ### 操作员管理接口
 
-操作员可通过 `GET /plugins` 查看运行状态。内置梗百科（`meme-wiki`）和语音识别（`voice-input`）都带有 `builtin: true`。
+操作员可通过 `GET /plugins` 查看运行状态。内置梗百科（`meme-wiki`）、语音识别（`voice-input`）和视觉输入（`vision-input`）都带有 `builtin: true`。
 
 梗百科的被动匹配和主动查询分别对应 `granted` 中的 `context.provide` 和 `tool.provide`。可选的 `toolBlock` 说明本机模型配置为何无法使用工具。向 `POST /plugins` 发送 `{"id":"meme-wiki","action":"enableContext"}` 可设置被动匹配，另支持 `disableContext`、`enableTools`、`disableTools`。这四个操作仅适用于梗百科，对语音识别或自定义清单项使用时返回 403。
 

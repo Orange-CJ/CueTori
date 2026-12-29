@@ -366,7 +366,7 @@ Windows 下每代插件由一个独立的 Python 进程监督，使用内核的 
 
 首次升级建议沿用原来的启动路径。没有新版状态文件时，内核会从本次启动路径和清单真实路径对应的旧文件中合并停用记录，原子写入新版文件并保留旧文件。此后以新版文件为准。无法匹配的旧文件不会自动合并，内核日志会提示核对启用状态。匹配到的状态文件损坏时，该清单中的插件都不会启动。面板只显示简要错误，详细信息请查内核日志。
 
-**接入新插件**。参考 [舞台读取示例](../plugins/examples/stage-caption/index.mjs) 或 [弹幕提交示例](../plugins/examples/chat-greeting/index.mjs)，为插件创建 `plugin.json`，声明唯一的 `id`、`apiVersion: 1`、相对插件目录的 `entry` 和 `permissions`。在[加载清单](../plugins/examples/plugins.json)的 `plugins` 数组中注册 `{ "manifest": "相对清单的路径", "grant": ["stage.read"] }`，授权必须是声明权限的子集。内核默认用当前 Node 启动入口文件，也可以在清单中指定 `interpreter`，填可执行文件绝对路径或 PATH 中的命令。修改清单、入口路径或授权后重启内核。只修改插件程序时，在插件页单独重启它即可。
+**接入新插件**。开发者可先做[清单静态检查和三个源码示例的离线验证](PLUGIN-HOOKS.zh-CN.md#从源码检查插件)，无需启动直播。参考 [舞台读取示例](../plugins/examples/stage-caption/index.mjs) 或 [弹幕提交示例](../plugins/examples/chat-greeting/index.mjs)，为插件创建 `plugin.json`，声明唯一的 `id`、`apiVersion: 1`、相对插件目录的 `entry` 和 `permissions`。在[加载清单](../plugins/examples/plugins.json)的 `plugins` 数组中注册 `{ "manifest": "相对清单的路径", "grant": ["stage.read"] }`，授权必须是声明权限的子集。内核默认用当前 Node 启动入口文件，也可以在清单中指定 `interpreter`，填可执行文件绝对路径或 PATH 中的命令。修改清单、入口路径或授权后重启内核。只修改插件程序时，在插件页单独重启它即可。
 
 插件通过 UTF-8 JSONL 通信，每条消息以换行结尾，日志写 stderr。内核发 `hello` 后，插件在 3 秒内回 `ready`。`stage.read` 建连后先收 `stage.snapshot`，后续 `stage.event` 的 `caption.text` 是增量。队列积压时内核发送新的 `stage.snapshot`，插件用快照替换当前字幕和播放状态。`chat.publish` 握手后即可提交，内核按 `requestId` 返回 `chat.result`，并按插件隔离消息和观众 ID。需要等音频可用的插件可以等 `chat.audio_ready`，每次连接首次就绪时发送一次。完整字段见 [插件协议](../contracts/plugin.ts)。子进程以当前用户权限运行，请加载可信的本地插件。
 
