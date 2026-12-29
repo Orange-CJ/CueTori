@@ -232,6 +232,32 @@ for (const phase of ['headers', 'first text', 'device end', 'unrelated']) {
   })
 }
 
+test('provider invalidation can revoke a prompt source before memory commit', async t => {
+  let revoked = false
+  const turn = await setupTurn(t, () => assert.fail('no backup'), {
+    replyProvider: {
+      ready: true, firstClauseChars: 7, recover: () => Infinity,
+      invalidate() {
+        if (revoked) return
+        revoked = true
+        turn.coordinator.revokeEvents(['old-sc'])
+      },
+      async *stream(prompt) {
+        assert.match(JSON.stringify(prompt), /old-marker/)
+        yield { type: 'text', delta: firstSentence }
+        yield { type: 'error', code: 'llm_cut', status: 500 }
+      },
+    },
+  })
+  turn.context.commit({ id: 'old', eventId: 'old-sc', ask: 'old-marker', said: 'reply', ending: 'done' })
+  const result = await turn.start(makeEvent({ id: 'current' }))
+  await turn.coordinator.waitForActiveTurn()
+  assert.equal(result.ok, false)
+  assert.ok(revoked && turn.context.isEventRevoked('old-sc'))
+  assert.deepEqual(turn.deviceCalls, ['submit', 'end', 'speak_done'])
+  assert.deepEqual(turn.context.getMemorySnapshot().pairs, [])
+})
+
 test('ContextManager persists recent history and the failed summary batch separately', async () => {
   let summaryCalls = 0
   const cm = new ContextManager(

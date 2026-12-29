@@ -6,7 +6,6 @@ interface ReplyResult {
   finishAccepted: boolean
   audioOk: boolean
   said: string
-  hasSentenceFailure: boolean
   retryIfUndelivered: boolean
   canRetryPaid: boolean
 }
@@ -35,11 +34,16 @@ export function decideReply(turn: ActiveTurn, text: TurnTextStream, result: Repl
   const captionOnly = !ok && !aborted && playback.firstAccepted === null && !blocked && hasCaption
   const requested = turn.interruptedBy === 'priority' || (result.retryIfUndelivered && !hasCaption)
   const requeue = shouldRetryPaid(turn, blocked, result.canRetryPaid, requested)
-  const skip = turn.revoked || turn.sourceRevoked ? 'revoked' : blocked ? 'blocked' :
-    requeue ? 'retry' : !hasCaption ? 'no_caption' : undefined
-  const delivery: MemoryChatPair['delivery'] = skip ? undefined :
-    said ? (playback.ended && !result.hasSentenceFailure ? 'spoken' : 'partial') :
-    captionOnly ? 'caption_only' : 'unconfirmed'
   const markReplied = decision.kind !== 'idle' && !turn.revoked && !requeue && ((ok && !!said) || blocked)
-  return { ok, ending, paidOutcome, captionOnly, cancelled, requeue, skip, delivery, markReplied } as const
+  return { ok, ending, paidOutcome, captionOnly, cancelled, requeue, hasCaption, markReplied } as const
+}
+
+// Provider invalidation can synchronously withdraw a prompt source after playback has settled.
+export function decideMemory(turn: ActiveTurn, blocked: boolean, result: ReplySettlement, said: string, hasSentenceFailure: boolean) {
+  const skip = turn.revoked || turn.sourceRevoked ? 'revoked' : blocked ? 'blocked' :
+    result.requeue ? 'retry' : !result.hasCaption ? 'no_caption' : undefined
+  const delivery: MemoryChatPair['delivery'] = skip ? undefined :
+    said ? (turn.playback.ended && !hasSentenceFailure ? 'spoken' : 'partial') :
+    result.captionOnly ? 'caption_only' : 'unconfirmed'
+  return { skip, delivery } as const
 }

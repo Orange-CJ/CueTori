@@ -6,7 +6,7 @@ import type { Window } from '../Window'
 import { notify, notifyTrace, readDiagnostic, viewerKind, viewerText } from '../types'
 import { ReplyModel, type ReplyRequest } from './ReplyModel'
 import { ReplyOutput } from './ReplyOutput'
-import { decideReply, shouldRetryPaid, type ReplySettlement } from './ReplySettlement'
+import { decideMemory, decideReply, shouldRetryPaid, type ReplySettlement } from './ReplySettlement'
 import type { ActiveTurn, ReplyContext, ReplyDeps, ReplyHost, TurnSettings } from './types'
 
 function elapsed(start: number | null | undefined, end: number | null | undefined): number | null {
@@ -63,14 +63,16 @@ export class LiveReply {
     return { settings, selectedInDiscussion, session }
   }
 
-  private commit(request: ReplyRequest, settlement: ReplySettlement, said: string, window: Pick<Window, 'markReplied'>): void {
+  private commit(request: ReplyRequest, settlement: ReplySettlement, said: string, pipeline: TTSPipeline,
+    window: Pick<Window, 'markReplied'>): MemoryChatPair['delivery'] {
     const { turn, context, output: { text } } = request
     const { decision } = turn
     const { settings, selectedInDiscussion } = context
-    const { ok, ending, delivery, skip } = settlement
+    const { ok, ending } = settlement
     const { traces } = this.deps.metrics
     // A backup failure must not retire an unrelated provider warmup.
     if (!request.usedFallback && (!ok || text.blocked || turn.revoked || text.clamped)) this.invalidateProvider()
+    const { skip, delivery } = decideMemory(turn, text.blocked, settlement, said, pipeline.hasSentenceFailure)
     if (skip) {
       notifyTrace(traces, decision.id, 'skipped', { memory: skip })
     } else {
@@ -91,7 +93,7 @@ export class LiveReply {
       )
       notifyTrace(traces, decision.id, 'committed', { memory: delivery })
     }
-    if (decision.kind === 'idle' || turn.revoked) return
+    if (decision.kind === 'idle' || turn.revoked) return delivery
     if (settlement.markReplied) window.markReplied(decision.selected)
     if (ok) {
       this.lastReplyAt = Date.now()
@@ -99,6 +101,7 @@ export class LiveReply {
     } else if (!turn.abort.signal.aborted && !text.blocked) {
       this.replyFailures++
     }
+    return delivery
   }
 
   private recordTimings(
@@ -166,12 +169,12 @@ export class LiveReply {
         const said = playback.confirmedText(audio.pipeline)
         settlement = decideReply(turn, text, {
           finishAccepted: request.finishAccepted, audioOk,
-          said, hasSentenceFailure: audio.pipeline.hasSentenceFailure,
+          said,
           retryIfUndelivered: request.retryIfUndelivered, canRetryPaid: this.host.canRetryPaid(),
         })
         playback.release()
-        this.commit(request, settlement, said, window)
-        const { ok, cancelled, delivery } = settlement
+        const delivery = this.commit(request, settlement, said, audio.pipeline, window)
+        const { ok, cancelled } = settlement
         this.recordTimings(request, audio.pipeline, ok ? 'ok' : cancelled ? 'interrupted' : 'incomplete', delivery)
       }
     } finally {
