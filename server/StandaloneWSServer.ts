@@ -8,7 +8,7 @@ import { shutdownMs } from '../contracts/shutdown.mjs'
 import { tuning } from './config'
 import { decodeControl } from './transport/control'
 import { HttpRoutes, type HttpOptions } from './transport/HttpRoutes'
-import { isRecord, notify, readDiagnostic } from './types'
+import { errorMessage, isRecord, notify, notifyCount, readDiagnostic } from './types'
 
 export { decodeControl, decodeStageState } from './transport/control'
 
@@ -34,7 +34,7 @@ export class StandaloneWSServer {
   private readonly routes: HttpRoutes
   private http = createServer((req, res) => {
     void this.routes.handle(req, res).catch(error => {
-      console.error('http.io', String(error))
+      console.error('http.io', errorMessage(error))
       if (!res.headersSent) res.writeHead(500)
       res.end()
     })
@@ -169,28 +169,28 @@ export class StandaloneWSServer {
           this.send(client, { type: 'STATE_THINKING', id: this.stageThinkingId })
         for (const event of this.stagePlaybackSnapshot()) this.send(client, event)
         client.on('close', () => this.clients.delete(client))
-        client.on('error', error => console.error('ws.io', String(error)))
+        client.on('error', error => console.error('ws.io', errorMessage(error)))
         client.on('message', data => {
           if (!operator) return
           let raw: unknown
           try {
             raw = JSON.parse(data.toString())
           } catch {
-            this.options.metrics.count('control.invalid')
+            notifyCount(this.options.metrics, 'control.invalid')
             return
           }
           let frame: ClientFrame
           try {
             frame = decodeControl(raw)
           } catch (error) {
-            this.options.metrics.count('control.invalid')
+            notifyCount(this.options.metrics, 'control.invalid')
             if (isRecord(raw) && typeof raw.requestId === 'string' && raw.requestId.length <= 80) {
               this.send(client, {
                 type: 'ack',
                 requestId: raw.requestId,
                 ok: false,
                 revision: this.settings.revision,
-                message: `参数校验失败：${error instanceof Error ? error.message : String(error)}`,
+                message: `参数校验失败：${error instanceof Error ? error.message : errorMessage(error)}`,
               })
             }
             return
@@ -203,12 +203,12 @@ export class StandaloneWSServer {
             return
           }
           if (frame.type === 'BARGE_IN') {
-            void this.options.onCommand(frame).catch(error => console.error('control.interrupt', String(error)))
+            void this.options.onCommand(frame).catch(error => console.error('control.interrupt', errorMessage(error)))
             return
           }
           if (frame.type === 'PONG') {
             if (!this.shuttingDown) {
-              void this.options.onCommand(frame, true).catch(error => console.error('control.pong', String(error)))
+              void this.options.onCommand(frame, true).catch(error => console.error('control.pong', errorMessage(error)))
             }
             return
           }
@@ -232,7 +232,7 @@ export class StandaloneWSServer {
           }
           if (frame.type === 'QUEUE_CONTROL') {
             void this.options.onCommand(frame).catch(error => {
-              console.error('control.queue', String(error))
+              console.error('control.queue', errorMessage(error))
               this.send(client, { type: 'ack', requestId: frame.requestId, ok: false,
                 revision: this.settings.revision, message: '队列操作失败' })
             })
@@ -240,7 +240,7 @@ export class StandaloneWSServer {
           }
           if (frame.type === 'PREVIEW') {
             void this.options.onCommand(frame).catch(error => {
-              console.error('control.preview', String(error))
+              console.error('control.preview', errorMessage(error))
               this.send(client, {
                 type: 'ack',
                 requestId: frame.requestId,
@@ -255,7 +255,7 @@ export class StandaloneWSServer {
             const operation = this.options.onCommand(frame).then(result => {
               if (result !== undefined) this.recordShutdownWriteError(result.writeError)
             }).catch(error => {
-              console.error('control.blivechat_host', String(error))
+              console.error('control.blivechat_host', errorMessage(error))
               this.recordShutdownWriteError(error)
               this.send(client, {
                 type: 'ack',
@@ -274,7 +274,7 @@ export class StandaloneWSServer {
               if (result !== undefined) this.recordShutdownWriteError(result.writeError)
             })
             .catch(error => {
-              console.error('control.io', String(error))
+              console.error('control.io', errorMessage(error))
               this.recordShutdownWriteError(error)
               this.send(client, {
                 type: 'ack',
@@ -291,7 +291,7 @@ export class StandaloneWSServer {
     this.starting = new Promise<void>((done, reject) => {
       const onListening = () => {
         this.http.off('error', onError)
-        this.http.on('error', error => console.error('http.server', String(error)))
+        this.http.on('error', error => console.error('http.server', errorMessage(error)))
         const addr = this.http.address()
         if (addr && typeof addr === 'object') this.routes.port = addr.port
         done()
@@ -380,8 +380,8 @@ export class StandaloneWSServer {
       if (state === undefined) return
       if (client.readyState !== WebSocket.OPEN) return
       if (client.bufferedAmount > initial.slowClientBytes) {
-        this.options.metrics.count('ws.slow_client')
         client.terminate()
+        notifyCount(this.options.metrics, 'ws.slow_client')
         return
       }
       const now = Date.now()
@@ -468,7 +468,7 @@ export class StandaloneWSServer {
   }
   private recordShutdownWriteError(error: unknown): void {
     if (!this.shuttingDown) return
-    console.error('hub.shutdown_write', String(error))
+    console.error('hub.shutdown_write', errorMessage(error))
     this.shutdownWriteErrors.push(error)
   }
   beginShutdown(): void {

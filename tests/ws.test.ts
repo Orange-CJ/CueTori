@@ -128,6 +128,21 @@ test('VTS mode publishes external renderer health, hides native modelUrl and rej
   } finally { ws.terminate() }
 })
 
+test('an unprintable diagnostics failure ends the HTTP request and leaves the next one usable', async t => {
+  const server = new StandaloneWSServer({
+    settings: baseSettings, token: 'bootstrap', metrics: new Metrics(), onCommand: async () => {}, voices: [], modelUrl: '',
+    getDiagnostics() { throw Object.create(null) },
+  })
+  await server.listen(0)
+  t.after(() => server.close())
+  const origin = 'http://127.0.0.1:' + server.boundPort
+  const headers = { Authorization: 'Bearer ' + await exchangeSession(origin, 'bootstrap') }
+  const response = await fetch(origin + '/metrics?diagnostics=1', { headers, signal: AbortSignal.timeout(2000) })
+  assert.equal(response.status, 500)
+  assert.equal(await response.text(), '')
+  assert.equal((await fetch(origin + '/metrics', { headers })).status, 200)
+})
+
 test('diagnostics require operator auth and count only connected self-reported OBS pages', async t => {
   const metrics = new Metrics()
   const server = new StandaloneWSServer({
@@ -536,6 +551,25 @@ test('StandaloneWSServer reassembles multi-byte Chinese UTF-8 split across HTTP 
   } finally {
     await server.close()
   }
+})
+
+test('a failing counter cannot prevent slow client termination', async t => {
+  const metrics = new Metrics()
+  const server = new StandaloneWSServer({
+    settings: baseSettings, token: 'test', metrics, voices: [], modelUrl: '', onCommand: async () => {},
+  })
+  const calls: string[] = []
+  t.mock.method(metrics, 'count', () => {
+    calls.push('count')
+    if (calls.length === 2) throw Error('offline')
+    return Promise.reject(Error('offline'))
+  })
+  const client = { readyState: WebSocket.OPEN, bufferedAmount: Infinity,
+    terminate() { calls.push('terminate') } } as WebSocket
+  server['clients'].set(client, { role: 'stage', obs: true, seq: 0 })
+  for (let at = 0; at < 2; at++) server.publish({ type: 'tick', at })
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.deepEqual(calls, ['terminate', 'count', 'terminate', 'count'])
 })
 
 test('stage subscribers are isolated and a nested cutoff follows its control', async t => {
