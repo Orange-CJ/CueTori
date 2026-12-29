@@ -39,7 +39,7 @@ $env:CUETORI_PORT = '8787'
 node --import tsx tools/twitch/main.ts
 ```
 
-The process [validates the token](https://dev.twitch.tv/docs/authentication/validate-tokens/) before opening a fresh connection and every 55 minutes. If access expires or authorization is revoked, obtain a new authorized token and restart the reader. For `chat_user_banned`, the reader account has lost access to the channel. Resolve that with the channel owner before restarting. A `subscribed` line means the [chat subscription](https://dev.twitch.tv/docs/eventsub/reference/chat) was confirmed. After permission to test, have a different account post a designated message. Check the local console and the reader's 30-second counters.
+The process [validates the token](https://dev.twitch.tv/docs/authentication/validate-tokens/) before opening a fresh connection and every 55 minutes. If access expires or authorization is revoked, obtain a new authorized token and restart the reader. For `chat_user_banned`, the reader account has lost access to the channel. Resolve that with the channel owner before restarting. A `subscribed` line means the [chat subscription](https://dev.twitch.tv/docs/eventsub/reference/chat) was confirmed. After permission to test, have a different account post a designated message. Open **Health → External chat · V1** and check the last accepted message time for your source against the reader's 30-second counters. The list shows locally enabled inputs. Only the reader can report its Twitch connection. A 429 in this panel means the local endpoint limited delivery.
 
 | Output | Meaning |
 |---|---|
@@ -58,6 +58,8 @@ The process [validates the token](https://dev.twitch.tv/docs/authentication/vali
 在仓库根目录新开两个 PowerShell 7.2+ 窗口，分别执行上面两段命令。接收器也支持从 Windows 目录联接启动。第一段为内核配置本机来源密钥，第二段启动独立适配器。将两处 `42` 改成同一个频道数字 ID，`21` 改成令牌持有者的数字 ID。每个频道用独立随机密钥，本机两端输入同一把。Twitch 用户令牌只给第二个进程，使用所属应用的 Client ID 和 `user:read:chat` 权限。已有 V1 来源请在原映射内增加条目。回放模式关闭 V1。
 
 适配器启动和断线重建前校验授权，持续运行每 55 分钟复验。令牌到期或授权撤销后停用，重新授权再启动。收到 `chat_user_banned` 表示接收账号被频道封禁，请先联系频道管理者。创建订阅时返回 400 可能是连接已断，允许重新验证并新建一次会话，订阅成功才恢复这次重试机会。校验令牌时返回 400 或任一步出现 401、403 都直接停用。收到 `subscribed` 后，用另一账号发约定测试消息。每 30 秒输出脱敏计数，`accepted` 只表示本机受理，`gap` 到下一次订阅成功之间可能漏收。Ctrl+C 可单独停用。无需修改插件清单，禁止同时经 `chat.publish` 转发相同消息。
+
+在操作台「诊断 → 外部聊天 · V1」按来源核对最近受理时间和拒绝原因。已启用只说明本机配置了入口，Twitch 连接状态看接收器输出。面板的 429 表示本机限流。
 
 Twitch 返回 429 时（日志记为 `upstream_429`），接收器用同一响应的 `Date` 和 `Ratelimit-Reset` 计算等待时间，与重连退避取较长值。缺少有效的标准 HTTP 日期时才使用本机时钟。
 

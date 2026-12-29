@@ -1,8 +1,9 @@
 import { getLocale, t } from '../locale'
 import { operatorLabel } from '../operatorText'
 import { useEffect, useState } from 'react'
-import { Activity, Timer } from 'lucide-react'
-import { timingStages, type OperatorDiagnostics, type TimingStage } from '../../../contracts/diagnostics'
+import { Activity, MessagesSquare, Timer } from 'lucide-react'
+import { timingStages, type TimingStage } from '../../../contracts/diagnostics'
+import type { ExternalRejection, ExternalSourceStatus, HttpDiagnostics } from '../../../contracts/externalSources'
 import type { StageModel } from '../bus'
 import { inputStateLabel, llmLabels, watchDiagnostics } from '../state/diagnostics'
 import { TracePanel } from './TracePanel'
@@ -35,7 +36,39 @@ function ms(value: number | null) {
 }
 
 type Selection = { setTrace?: (id: string) => void; pin: string; setPin: (id: string) => void; external?: boolean }
-type Snapshot = { data: OperatorDiagnostics; notice?: string }
+type Snapshot = { data: HttpDiagnostics; notice?: string }
+
+function ExternalInputs({ rows, stale }: { rows: ExternalSourceStatus[]; stale: boolean }) {
+  const time = new Intl.DateTimeFormat(getLocale(), { dateStyle: 'short', timeStyle: 'medium', hour12: false })
+  const reasons: Record<ExternalRejection, string> = {
+    400: t('格式错误', 'Invalid message'), 403: t('来源不符', 'Source mismatch'),
+    413: t('请求过大', 'Payload too large'), 415: t('内容类型错误', 'Unsupported content type'),
+    422: t('不支持的事件', 'Unsupported event'), 429: t('本机限流', 'Local rate limit'),
+    503: t('正在关停', 'Shutting down'),
+  }
+  return (
+    <StudioCard title={t('外部聊天 · V1', 'External chat · V1')} icon={<MessagesSquare />}
+      badge={stale ? <StatusPill label={t('上次数据', 'Previous data')} tone="warn" />
+        : <StatusPill label={t(`已启用 ${rows.length} 个来源`, `${rows.length} enabled`)} />}
+      hint={t('适配器在线状态未知。本机受理后仍可能去重、过滤或跳过。',
+        'Adapter connectivity is unknown. Accepted messages may still be deduplicated, filtered or skipped.')}>
+      {rows.map(({ source, lastAcceptedAt, lastRejected }) => (
+        <div key={source} className="rounded-xl bg-[var(--well)] p-3">
+          <strong className="font-mono [overflow-wrap:anywhere]">{source}</strong>
+          <dl className="diagnostic-status mt-2">
+            <dt>{t('最近受理', 'Last accepted')}</dt>
+            <dd>{lastAcceptedAt === null ? t('尚未受理', 'None yet') : time.format(lastAcceptedAt)}</dd>
+            <dt>{t('最近拒绝', 'Last rejected')}</dt>
+            <dd>{lastRejected === null ? '—' : <>
+              {time.format(lastRejected.at)}
+              <div>{lastRejected.status} · {reasons[lastRejected.status]}</div>
+            </>}</dd>
+          </dl>
+        </div>
+      ))}
+    </StudioCard>
+  )
+}
 
 export function DiagnosticsReadout({ data, stage, pin, setPin, notice, setTrace, external }: Snapshot & Selection & { stage: StageModel | null }) {
   const { timing: { turns, percentiles }, input, tts, device, memory } = data
@@ -106,7 +139,9 @@ export function DiagnosticsReadout({ data, stage, pin, setPin, notice, setTrace,
           <dt>{t('语音合成', 'Speech synthesis')}</dt><dd>{tts.ready ? t('就绪', 'Ready') : t('未就绪', 'Not ready')} · PID {tts.pid || '—'} {t('· 重启', '· Restarts')} {tts.restarts} {t('次', '')}</dd>
           <dt>{t('音频设备', 'Audio device')}</dt><dd>{device.ready ? t('就绪', 'Ready') : t('未就绪', 'Not ready')} · PID {device.pid || '—'} {t('· 欠载', '· Underruns')} {device.underruns} {t('次', '')}</dd>
           <dt>{t('在途音频', 'Buffered audio')}</dt><dd>{device.bufferedMs === null ? '—' : t(`约 ${ms(device.bufferedMs)} ms`, `~${ms(device.bufferedMs)} ms`)}</dd>
-          <dt>{t('弹幕输入', 'Chat input')}</dt><dd>{operatorLabel(sources[input.source])} · {operatorLabel(inputStateLabel(input.state, input.source))} {t('· 待处理', '· Pending')} {input.pending} {t('轮', 'turns')}</dd>
+          <dt>{t('B 站 / 回放', 'Bilibili / replay')}</dt><dd>{operatorLabel(sources[input.source])} · {operatorLabel(inputStateLabel(input.state, input.source))}</dd>
+          {data.externalSources?.length === 0 && <><dt>{t('外部聊天 · V1', 'External chat · V1')}</dt><dd>{t('未启用', 'Disabled')}</dd></>}
+          <dt>{t('共用队列', 'Shared queue')}</dt><dd>{t(`待处理 ${input.pending} 轮`, `Pending turns · ${input.pending}`)}</dd>
           <dt>{t('丢弃统计', 'Dropped events')}</dt>
           <dd>{drops.length === 0 ? '0' : drops.map(([key, count]) => (
             <div key={key}>{Object.hasOwn(dropNames, key) ? operatorLabel(dropNames[key]) : key} · {count}</div>
@@ -120,6 +155,8 @@ export function DiagnosticsReadout({ data, stage, pin, setPin, notice, setTrace,
           <dt>{t('OBS 页面', 'OBS pages')}</dt><dd>{t('自报连接', 'Reported connections')} {data.obsConnections} {t('个 · 首帧未知', '· First frame unknown')}</dd>
         </dl>
       </StudioCard>
+      {data.externalSources && data.externalSources.length > 0 &&
+        <ExternalInputs rows={data.externalSources} stale={!!notice} />}
     </>
   )
 }

@@ -311,6 +311,10 @@ Invoke-WebRequest -Method Post -Uri 'http://127.0.0.1:8787/v1/events' -Headers @
 
 收到 `429` 表示本次没有交给输入处理，不触发去重、过滤或排队，也不会延长占用。适配器应限制积压，丢弃过时聊天。若仍需重试，请退避后沿用原消息 ID。可在已认证的 `/metrics` 查看 `external.<来源>.accepted` 和 `external.<来源>.limited`。这些额度只约束 V1 突发，其他输入或工具也会占用共享资源。
 
+在操作台「诊断」查看「外部聊天 · V1」。已启用指本机为该来源配置了接入口令。适配器停用后仍会列出，在线状态未知。没有挂载 V1 时显示未启用。共用队列的轮数包含各输入，不能据此判断某个来源的积压。
+
+仅操作员的 `/metrics?diagnostics=1` 提供 `externalSources`。每行按认证来源分别保留最近一次受理和最近一次拒绝的本机时间，拒绝另附 HTTP 状态码。重启清空。凭据无效不记入任何来源，已认证但来源不符的 `403` 归给凭据绑定方。来源 ID 会用于显示和计数，请勿填入密钥或个人信息。
+
 ## 排查与验证
 
 插件卡显示获准工具及本次内核启动后的命中、未命中、超时次数。已认证的 `/metrics` 提供 `plugin.<id>.context.request.ms`、`plugin.<id>.event.filter.ms`、`plugin.<id>.tool.call.ms` 和 `plugin.<id>.admin.call.ms` 的分位数，另有 `.timeout`、`.busy`、`.invalid` 和 `reply.unmatched` 等计数。
