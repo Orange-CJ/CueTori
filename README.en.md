@@ -14,6 +14,8 @@ The download above is beta.5 and predates this feature. In a build that includes
 
 From a source checkout with dependencies installed, run `npm run build:rehearsal`, then `npm run desktop -- --playground`. Use `npm run rehearsal` to try the scripted rehearsal first.
 
+For an authorized channel, see the experimental [Twitch chat reader](docs/TWITCH.md) in the source tree. Only synthetic chat has been tested so far.
+
 ## Try the published beta.5 offline
 
 This older package uses Chinese controls.
