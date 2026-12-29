@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url'
 import type { Writable } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
 import { shutdownMs } from '../contracts/shutdown.mjs'
-import { sanitizeChildEnv } from './types'
+import { sanitizeChildEnv } from './childEnv'
 /** 只负责进程 IO；各协议由具体入口解析，stdout 严禁混入日志。 */
 export class WorkerProcess {
   child!: ChildProcessWithoutNullStreams

@@ -20,7 +20,7 @@ import { TurnRuntime } from './TurnRuntime'
 import { defaults, loadConfig, saveMemory, ttsWorkerPath, type Config } from './config'
 import { live2dStatus } from './live2dComponents'
 import { portableWeb, validateModelAssets } from './modelAssets'
-import { sanitizeChildEnv } from './types'
+import { sanitizeChildEnv } from './childEnv'
 import type { AcceptanceReport } from './acceptance'
 import { cosyLibraries, verifyLoadedWorker, verifyRuntime } from './acceptanceManifest'
 

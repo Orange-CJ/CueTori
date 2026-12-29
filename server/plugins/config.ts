@@ -8,7 +8,8 @@ import { isPluginAdminInfo, pluginApiVersion, pluginCapabilities, pluginIdPatter
 import type { PluginAdminInfo, PluginCapability, PluginTool } from '../../contracts/plugin'
 import { writeJsonAtomic } from '../config'
 import { manifestTools } from '../PluginTools'
-import { isRecord, sanitizeChildEnv } from '../types'
+import { isRecord } from '../types'
+import { sanitizeChildEnv } from '../childEnv'
 
 export interface PluginConfigOptions {
   python?: string

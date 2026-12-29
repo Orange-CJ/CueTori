@@ -8,7 +8,7 @@ import { basename, resolve } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
 import { shutdownMs } from '../contracts/shutdown.mjs'
-import { sanitizeChildEnv } from './types'
+import { sanitizeChildEnv } from './childEnv'
 
 interface LoopbackCapture {
   child: ChildProcessByStdio<Writable, Readable, null>

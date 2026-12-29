@@ -6,7 +6,7 @@ import { finished } from 'node:stream/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { BliveChatHostState, BliveChatHostStatus } from '../contracts/index'
 import { defaultBlivechatPort } from './config-source.mjs'
-import { sanitizeChildEnv } from './types'
+import { sanitizeChildEnv } from './childEnv'
 
 export type BliveChatStartOutcome = 'started' | 'already_running' | 'external'
 export type BliveChatStopOutcome = 'stopped' | 'already_stopped'

@@ -5,7 +5,7 @@ import { basename, dirname, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { sha256File, type CosyWorkerInfo } from './CosyEngine'
 import { checkedFile, runtimeFiles, runtimeSources, supportFiles } from './runtimeFiles.mjs'
-import { sanitizeChildEnv } from './types'
+import { sanitizeChildEnv } from './childEnv'
 
 const bin = 'build/cosy-native/bin'
 export const cosyLibraries = ['cosyvoice.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll', 'ggml-cuda.dll'] as const

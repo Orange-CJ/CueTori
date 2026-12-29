@@ -10,14 +10,14 @@ export type BeforeEvent = (event: WorldEvent, signal: AbortSignal) => Promise<Fi
 // Call before dispatch with a stable, opaque conversation key. False requires a fresh thread.
 export type AttachProviderSession = (session: object, reused: boolean) => boolean
 
+export function errorMessage(error: unknown): string {
+  try { return String(error) } catch { return 'unprintable error' }
+}
+
 // Optional observers can throw or return a rejected promise even when typed as void.
 // Run synchronous callbacks in order, without making acknowledgements wait for them.
 export function notify(label: string, send: () => unknown): void {
-  const report = (error: unknown) => {
-    let message: string
-    try { message = String(error) } catch { message = 'unprintable error' }
-    console.error(label, message)
-  }
+  const report = (error: unknown) => console.error(label, errorMessage(error))
   try {
     const result = send()
     if (result !== undefined) void Promise.resolve(result).catch(report)
@@ -60,13 +60,6 @@ export const viewerText = (event: WorldEvent): string => event.paidMessage?.text
 export function viewerKind(event: WorldEvent): ReplyItem['kind'] {
   return event.tags.includes('sc') ? 'sc' : event.tags.includes('guard') ? 'guard'
     : event.tags.includes('gift') || event.tags.includes('free_gift') ? 'gift' : 'chat'
-}
-export function sanitizeChildEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const env = { ...baseEnv }
-  for (const key of Object.keys(env)) {
-    if (/^((deepseek|llm|gemini|openai|anthropic)_api_key|bili_cookie|vtuber_event_tokens|vtuber_plugin_data_dir|vtuber_astra_(home|enabled|model|keywords))$/i.test(key)) delete env[key]
-  }
-  return env
 }
 export type ChatPair = Omit<MemoryChatPair, 'bucket'>
 // Transport progress drives timeouts and prompt reuse. The final delta is consumed before onTailWait.
