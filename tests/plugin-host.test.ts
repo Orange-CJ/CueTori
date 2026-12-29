@@ -20,7 +20,8 @@ import { loadPluginConfig, PluginHost } from '../server/PluginHost'
 import { StandaloneWSServer } from '../server/StandaloneWSServer'
 import { WorkerProcess } from '../server/WorkerProcess'
 import { baseSettings, makeDummyConfig, makeEvent } from './fixtures'
-import { deferred, observedWindow, waitingWindow } from './fixtures/turn'
+import { deferred, firstSentence, observedWindow, setupTurn, waitingWindow } from './fixtures/turn'
+import { finishStream, writeDelta } from './fixtures/sse'
 import { isChat, type PendingReply } from '../server/ReplyCandidates'
 import { PluginRPC } from '../server/PluginRPC'
 
@@ -1224,6 +1225,69 @@ test('plugin preflight reports skipped entries without starting the subject', as
     assert.equal(check().status, 1)
     assert.equal(check('--python', 'python').status, 0)
   }
+})
+
+test('V1 examples explicitly pass SC and return no topic note', () => {
+  // Read the plugins' own replies before the host can ignore a rewrite or supply empty context.
+  const run = (id: string, grant: PluginCapability, request: PluginHostFrame) => {
+    const hello = { type: 'hello', apiVersion: 1, id, granted: [grant] }
+    const output = execFileSync(process.execPath, [join('plugins', 'examples', id, 'index.mjs')], {
+      input: JSON.stringify(hello) + '\n' + JSON.stringify(request) + '\n', encoding: 'utf8', timeout: 3000,
+    })
+    return output.trim().split(/\r?\n/u).map(line => JSON.parse(line))
+  }
+  const tags = ['sc'] as const
+  const event = { source: 'demo', id: '1', ts: 1, nickname: 'Guest', text: '!topic', tags, intensity: 1 }
+  assert.deepEqual(run('chat-rewrite', 'event.filter', { type: 'event.filter', requestId: 'f1', event }),
+    [ready, { type: 'event.result', requestId: 'f1', action: 'pass' }])
+  assert.deepEqual(run('topic-note', 'context.provide', {
+    type: 'context.request', requestId: 'c1', text: "What is today's topic?", tags,
+  }), [ready, { type: 'context.result', requestId: 'c1', entries: [] }])
+})
+
+test('V1 examples rewrite ordinary chat once and attach a note only to the selected turn', async t => {
+  const runtime = await tempDir(t)
+  const plugins = await PluginHost.load(join('plugins', 'examples', 'hooks.json'), runtime, {
+    onChat: () => assert.fail(), getStagePlayback: () => [control],
+    isPlaying: () => false, isAudioReady: () => true, count() {},
+  })
+  t.after(() => plugins.close())
+  assert.deepEqual(plugins.status().errors, [])
+  assert.deepEqual(plugins.status().plugins.map(p => [p.id, p.granted]), [
+    ['stage-caption', ['stage.read']], ['topic-note', ['context.provide']], ['chat-rewrite', ['event.filter']],
+  ])
+  const sent = t.mock.method(WorkerProcess.prototype, 'send')
+  const lookup = t.mock.method(plugins, 'references')
+  plugins.start()
+  await until(() => plugins.status().plugins.every(p => p.state === 'ready'))
+  plugins.publishStage(control)
+  const requests: { selected: { text: string }; untrustedPluginData?: string[] }[] = []
+  const rules = { ...config, keywords: ['topic?'] }
+  const turn = await setupTurn(t, async (req, res) => {
+    let body = ''
+    for await (const part of req) body += part
+    requests.push(JSON.parse(JSON.parse(body).messages.at(-1).content))
+    writeDelta(res, firstSentence)
+    finishStream(res)
+  }, { plugins, thinking: 'disabled', beforeEvent: (event, signal) => plugins.beforeEvent(event, rules, false, signal) })
+  const input = makeEvent({ text: '!topic' })
+  assert.ok((await turn.start(input)).ok)
+  const frames = sent.mock.calls.map(call => (call.arguments[0] as PluginHostFrame).type)
+  assert.deepEqual(frames.filter(type => type.startsWith('stage.')), ['stage.snapshot', 'stage.event'])
+  assert.deepEqual(frames.filter(type => type === 'event.filter' || type === 'context.request'),
+    ['event.filter', 'context.request'])
+  assert.deepEqual(lookup.mock.calls.map(call => call.arguments[0]), [
+    { ...input, text: "What is today's topic?", tags: ['chat', 'keyword'] },
+  ])
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].selected.text, "What is today's topic?")
+  assert.deepEqual(requests[0].untrustedPluginData, ["Today's topic is the night sky."])
+  assert.ok(!JSON.stringify(turn.context.exportState()).includes('night sky'))
+  assert.equal(await plugins.control('chat-rewrite', 'disable'), 'ok')
+  assert.ok((await turn.start(makeEvent({ text: '!topic', uid: '1002' }))).ok)
+  assert.equal(requests.length, 2)
+  assert.equal(requests[1].selected.text, '!topic')
+  assert.equal(requests[1].untrustedPluginData, undefined)
 })
 
 async function completeFilter(filter: ReturnType<PluginHost['beforeEvent']>) {
