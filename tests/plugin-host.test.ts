@@ -1,7 +1,7 @@
 import test, { type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { on, once } from 'node:events'
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -1186,6 +1186,44 @@ test('desktop CLI validates and forwards --plugins-config to the managed kernel'
   assert.throws(() => parseLaunchArgs(combined, 'replay'), /--with-builtin-plugins/)
   assert.throws(() => parseLaunchArgs([...combined, '--input', 'test']), /--with-builtin-plugins/)
   assert.ok(parseLaunchArgs(['--plugins-config', path, '--input', 'test'], 'replay').options.has('--plugins-config'))
+})
+
+test('plugin preflight reports skipped entries without starting the subject', async t => {
+  const root = await tempDir(t)
+  const configPath = join(root, 'plugins.json')
+  await writeFile(join(root, 'plugin.mjs'), "import { writeFileSync } from 'node:fs'; writeFileSync('started', 'yes')")
+  await writeFile(join(root, 'plugin.json'), JSON.stringify({
+    id: 'fixture', apiVersion: 1, entry: 'plugin.mjs', permissions: ['stage.read'],
+  }))
+  await writeFile(configPath, JSON.stringify({ plugins: [{ manifest: 'plugin.json', grant: ['stage.read'] }] }))
+  const before = await readdir(root)
+  const check = (...args: string[]) => spawnSync(process.execPath, ['--import', 'tsx', 'tools/check-plugins.ts',
+    '--plugins-config', configPath, ...args], { encoding: 'utf8', timeout: 10_000 })
+  const clean = check('--with-builtin-plugins')
+  assert.equal(clean.status, 0, clean.stderr)
+  const report = JSON.parse(clean.stdout)
+  assert.equal(report.check, 'configuration-only')
+  assert.deepEqual(report.plugins.map((p: { id: string }) => p.id), ['meme-wiki', 'voice-input', 'vision-input', 'fixture'])
+  assert.deepEqual(report.plugins.at(-1), { id: 'fixture', granted: ['stage.read'] })
+  const list = JSON.stringify({ plugins: [
+    { manifest: 'plugin.json', grant: ['event.filter'] }, { manifest: 'plugin.json', grant: [] },
+  ] })
+  await writeFile(configPath, list)
+  const partial = check('--with-builtin-plugins')
+  assert.equal(partial.status, 1, partial.stderr)
+  const { plugins, errors } = JSON.parse(partial.stdout)
+  assert.match(errors[0], /1 .*exceeds manifest/)
+  assert.deepEqual(plugins.at(-1), { id: 'fixture', granted: [] })
+  assert.deepEqual(await readdir(root), before)
+  assert.equal(await readFile(configPath, 'utf8'), list)
+
+  if (process.platform === 'win32') {
+    const manifest = join(process.cwd(), 'plugins/voice-input/plugin.json')
+    const grant = ['context.provide', 'chat.publish', 'admin.provide']
+    await writeFile(configPath, JSON.stringify({ plugins: [{ manifest, grant, interpreter: 'python' }] }))
+    assert.equal(check().status, 1)
+    assert.equal(check('--python', 'python').status, 0)
+  }
 })
 
 async function completeFilter(filter: ReturnType<PluginHost['beforeEvent']>) {
