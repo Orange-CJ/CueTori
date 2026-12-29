@@ -729,6 +729,56 @@ function setupCoordinator(
   return { coordinator, context: coordinator.context, window, metrics, events }
 }
 
+test('a replacement writer receives both schedule and flush on the same instance', async t => {
+  class Writer {
+    #snapshot?: PersistedMemory
+    schedule(state: PersistedMemory) { this.#snapshot = state }
+    async flush() { return this.#snapshot?.summary === 'edited' }
+  }
+  const { coordinator, events } = setupCoordinator(t, new Writer(), async function* () {})
+  await coordinator.handleCommand({
+    type: 'MEMORY_OP', requestId: 'edit', op: 'set_summary', baseSummary: '', summary: 'edited',
+  })
+  assert.deepEqual(events.filter(e => e.type === 'ack').map(e => e.ok), [true])
+})
+
+test('a rejected save handoff cannot skip SC cleanup or repeat it on retry', async t => {
+  const started = gate(), finish = gate()
+  t.after(finish.release)
+  let attempts = 0, stops = 0
+  let confirm!: () => void
+  const { coordinator, context, window, metrics } = setupCoordinator(t, {
+    schedule(state, saved) {
+      if (++attempts === 1) throw Error('schedule unavailable')
+      assert.deepEqual(state.revokedEventIds, ['active'])
+      confirm = saved
+    },
+    async flush() { return true },
+  }, async function* () {
+    started.release()
+    await finish.promise
+    yield { type: 'done', finishReason: 'stop' }
+  }, { async cutoff() { stops++ } })
+  window.accept(sc('active', '11'))
+  window.flush()
+  await started.promise
+  assert.equal(coordinator.revokeEvents(['active']).needsSave, true)
+  assert.equal(stops, 1)
+  assert.deepEqual(coordinator.operatorStatus.recentPaid.map(p => [p.outcome, p.nickname, p.text]), [['revoked', '', '']])
+  assert.equal(context.revocationStatus('active'), 'pending')
+  assert.equal(coordinator.revokeEvents(['active']).added.size, 0)
+  assert.equal(coordinator.revokeEvents(['active']).needsSave, true)
+  assert.equal(attempts, 2)
+  assert.equal(context.revocationStatus('active'), 'pending')
+  confirm()
+  assert.equal(context.revocationStatus('active'), 'saved')
+  finish.release()
+  await coordinator.waitForActiveTurn(1000)
+  assert.equal(stops, 1)
+  assert.equal(metrics.counters.get('sc.deleted'), 1)
+  assert.deepEqual(context.exportState().history, [])
+})
+
 test('MEMORY_OP waits for disk flush and reports a failed write after updating memory', async t => {
   const flush = gate()
   const { coordinator, context, events } = setupCoordinator(t, {
@@ -1092,6 +1142,47 @@ test('summary attribution becomes unavailable after exceeding its 1024-ID limit'
   assert.equal(context.exportState().summarizedEventIds, undefined)
   assert.equal(context.revoke(new Set(['unattributed-id'])).removed, 1)
   assert.equal(context.exportState().summary, '')
+})
+
+test('only a missed handoff needs a new snapshot when a pending target repeats', () => {
+  const saved: (() => void)[] = []
+  let calls = 0
+  const context = new ContextManager(null, (_, confirm) => {
+    if (++calls === 2) throw Error('B not scheduled')
+    saved.push(confirm)
+  })
+  context.revoke(['A'])
+  context.revoke(['B'])
+  context.revoke(['A'])
+  assert.equal(calls, 2)
+  saved[0]()
+  assert.equal(context.revocationStatus('B'), 'pending')
+  context.revoke(['B'])
+  assert.equal(calls, 3)
+  saved[1]()
+  assert.equal(context.revocationStatus('B'), 'saved')
+})
+
+test('a summary restarted by withdrawal survives a continuing schedule failure', async () => {
+  const old = gate()
+  let batches = 0, attempts = 0
+  const context = new ContextManager(async () => {
+    if (++batches === 1) await old.promise
+    return 'updated'
+  }, (_, confirm) => {
+    if (++attempts <= 2) throw Error('schedule unavailable')
+    confirm()
+  })
+  const clean = Array.from({ length: initial.summaryBatch }, (_, i) => pair(String(i)))
+  context.importState({ ...emptyMemory, pendingSummary: [pair('removed'), ...clean] })
+  context.revoke(['removed'])
+  old.release()
+  await setImmediate()
+  assert.equal(attempts, 2)
+  assert.equal(context.revocationStatus('removed'), 'pending')
+  context.revoke(['removed'])
+  assert.equal(context.revocationStatus('removed'), 'saved')
+  assert.deepEqual(context.exportState().summarizedEventIds, clean.map(p => p.id))
 })
 
 test('only a successful snapshot containing a revocation can release its slot', async t => {

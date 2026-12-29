@@ -62,7 +62,7 @@ export class ContextManager {
   private readonly profiles: ViewerProfiles
   // Keep only source IDs for live conversation keys, never the prompt or its edit callback.
   private sessions?: WeakMap<object, Pick<PromptSources, 'events' | 'unattributedSummary'>>
-  private readonly revocations = new Map<string, { saved: boolean }>()
+  private readonly revocations = new Map<string, { state: 'submitting' | 'retry' | 'pending' | 'saved' }>()
   private summary = ''
   private summarizedEventIds = new Set<string>()
   private hasUnattributedSummary = false
@@ -96,12 +96,26 @@ export class ContextManager {
     notify('memory.dirty', () => this.onChange(this.getDirtyPayload()))
   }
 
-  private persist(): void {
-    // Confirm only records in this snapshot. A later reuse of the same key has a different record.
-    const pending = [...this.revocations.values()].filter(mark => !mark.saved)
-    this.onDirty(this.exportState(), () => {
-      for (const mark of pending) mark.saved = true
-    })
+  private persist(background?: 'revocation' | 'summary'): void {
+    // Only records included in this snapshot can be confirmed, even after key reuse.
+    const snapshot = this.exportState()
+    const pending = [...this.revocations.values()].filter(mark => mark.state !== 'saved')
+    const schedule = () => {
+      // Reserve retries before entering the writer, just as revoke reserves new targets.
+      for (const mark of pending) if (mark.state === 'retry') mark.state = 'submitting'
+      try {
+        this.onDirty(snapshot, () => {
+          for (const mark of pending) mark.state = 'saved'
+        })
+        for (const mark of pending) if (mark.state !== 'saved') mark.state = 'pending'
+      } catch (error) {
+        // A nested full snapshot may already have accepted or confirmed these records.
+        for (const mark of pending) if (mark.state === 'submitting') mark.state = 'retry'
+        throw error
+      }
+    }
+    if (background) notify('memory.' + background + '.schedule', schedule)
+    else schedule()
   }
 
   private persistAndNotify(): void {
@@ -353,7 +367,7 @@ export class ContextManager {
         const id = normalizeEventId(restoreEventId(rawId))
         if (!this.revocations.has(id)) restored.add(id)
       }
-      for (const id of [...restored].reverse()) this.revocations.set(id, { saved: true })
+      for (const id of [...restored].reverse()) this.revocations.set(id, { state: 'saved' })
     }
     if (typeof data.summary === 'string') {
       this.summary = restoreSummary(data.summary)
@@ -460,7 +474,7 @@ export class ContextManager {
 
   revocationStatus(id: string): 'pending' | 'saved' | undefined {
     const mark = this.revocations.get(normalizeEventId(id))
-    return mark && (mark.saved ? 'saved' : 'pending')
+    return mark && (mark.state === 'saved' ? 'saved' : 'pending')
   }
 
   isEventRevoked = (id: string): boolean => this.revocationStatus(id) !== undefined
@@ -473,10 +487,11 @@ export class ContextManager {
     const evictable: string[] = []
     if (this.revocations.size + targets.size > maxRevokedEventIds) {
       for (const [id, mark] of this.revocations)
-        if (mark.saved && !targets.has(id)) evictable.push(id)
+        if (mark.state === 'saved' && !targets.has(id)) evictable.push(id)
     }
     let next = 0
     let needsSave = false
+    let retry = false
     const added = new Set<string>()
     const rejected = new Set<string>()
     for (const id of targets) {
@@ -484,7 +499,8 @@ export class ContextManager {
       if (known) {
         this.revocations.delete(id)
         this.revocations.set(id, known)
-        needsSave ||= !known.saved
+        needsSave ||= known.state !== 'saved'
+        retry ||= known.state === 'retry'
         continue
       }
       if (this.revocations.size === maxRevokedEventIds) {
@@ -495,11 +511,13 @@ export class ContextManager {
         }
         this.revocations.delete(oldest)
       }
-      this.revocations.set(id, { saved: false })
+      this.revocations.set(id, { state: 'submitting' })
       added.add(id)
       needsSave = true
     }
     const removed = added.size ? this.removeRevoked(added) : 0
+    if (added.size || retry) this.persist('revocation')
+    if (added.size) this.notifyChange()
     return { added, rejected, needsSave, removed }
   }
 
@@ -542,7 +560,6 @@ export class ContextManager {
       }
     }
 
-    this.persistAndNotify()
     return removed
   }
 
@@ -561,7 +578,8 @@ export class ContextManager {
     if (!forModel.length) {
       this.activeBatch = null
       this.activeBatchFailures = 0
-      this.persistAndNotify()
+      this.persist('summary')
+      this.notifyChange()
       void this.drain()
       return
     }
@@ -621,7 +639,7 @@ export class ContextManager {
             })
           )
         }
-        if (this.viewerProfiles.persistHistory) this.persist()
+        if (this.viewerProfiles.persistHistory) this.persist('summary')
         if (this.activeBatch !== null) return
       }
     } finally {
@@ -641,7 +659,7 @@ export class ContextManager {
             }
           }
         }
-        this.persist()
+        this.persist('summary')
       }
       this.notifyChange()
     }

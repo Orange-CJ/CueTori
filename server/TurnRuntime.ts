@@ -56,8 +56,8 @@ export class TurnRuntime extends TurnCoordinator<OperatorHub> {
     if (memory && (input.context || typeof memory.schedule !== 'function' || typeof memory.flush !== 'function'))
       throw new Error('Memory persistence requires a new context and a complete writer')
     const context = input.context ?? new ContextManager(input.summarize ?? null,
-      memory?.schedule, input.profiles, shutdownSignal, input.onMemoryChange)
-    const commands = new OperatorCommands({ ...input, context, flushMemory: memory?.flush }, {
+      memory?.schedule.bind(memory), input.profiles, shutdownSignal, input.onMemoryChange)
+    const commands = new OperatorCommands({ ...input, context, flushMemory: memory?.flush.bind(memory) }, {
       emit: (event, audience) => this.emit(event, audience),
       updateSettings: settings => this.hub.updateSettings(settings),
       updateStageState: (state, requestId) => this.hub.updateStageState(state, requestId),
