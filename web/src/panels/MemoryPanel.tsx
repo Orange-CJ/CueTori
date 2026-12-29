@@ -1,3 +1,5 @@
+import { t } from '../locale'
+import { operatorLabel } from '../operatorText'
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import {
   AlertTriangle,
@@ -80,8 +82,8 @@ function MeterTile({
   const clamped = Math.max(0, Math.min(100, pct))
   return (
     <div className="rounded-lg bg-studio-well border border-white/[0.07] px-2.5 py-2 flex flex-col gap-1.5">
-      <div className="flex items-center justify-between gap-1">
-        <span className="text-[10.5px] text-slate-400 truncate">{label}</span>
+      <div className="flex flex-wrap items-center justify-between gap-1">
+        <span className="text-[10.5px] text-slate-400">{label}</span>
         <span className="font-mono text-[11px] font-semibold tabular-nums text-slate-100">
           {valueText}
         </span>
@@ -119,7 +121,7 @@ function formatRemainingDays(expiresAt: number, now: number): { days: number; la
   const days = Math.ceil(remainingMs / 86_400_000)
   return {
     days,
-    label: days <= 1 ? '不足 1 天' : `剩余 ${days} 天`,
+    label: days <= 1 ? t('不足 1 天', 'Under a day left') : t(`剩余 ${days} 天`, `${days} days left`),
     low: days <= 5,
   }
 }
@@ -202,15 +204,15 @@ export function MemoryPanel({ store, active = true }: { store: MemoryStore; acti
   return (
     <>
       <StudioCard
-        title="记忆管线总览"
+        title={t('记忆管线总览', 'Memory overview')}
         icon={<Database className="w-3.5 h-3.5" />}
         badge={
           <div className="flex items-center gap-1.5">
             {counts?.summarizing ? (
-              <StatusPill label="摘要压缩中" tone="info" pulse />
+              <StatusPill label={t('摘要压缩中', 'Summarizing')} tone="info" pulse />
             ) : (
               <StatusPill
-                label={state.connected ? `v${state.version}` : '未连接'}
+                label={state.connected ? `v${state.version}` : t('未连接', 'Disconnected')}
                 tone={state.connected ? 'ok' : 'muted'}
               />
             )}
@@ -219,7 +221,7 @@ export function MemoryPanel({ store, active = true }: { store: MemoryStore; acti
               variant="ghost"
               disabled={!state.connected || state.loading}
               onClick={store.refresh}
-              title="刷新记忆快照"
+              title={t('刷新记忆快照', 'Refresh memory snapshot')}
             >
               <RefreshCw className={cn('w-3 h-3', state.loading && 'animate-spin')} />
             </StudioButton>
@@ -228,25 +230,25 @@ export function MemoryPanel({ store, active = true }: { store: MemoryStore; acti
       >
         <div className="grid grid-cols-2 gap-2">
           <MeterTile
-            label="L1 短期对话窗"
+            label={t('L1 短期对话窗', 'L1 Recent turns')}
             valueText={`${counts?.historyCount ?? 0} / ${counts?.historyLimit ?? 8}`}
             pct={((counts?.historyCount ?? 0) / Math.max(1, counts?.historyLimit ?? 8)) * 100}
             barColor="bg-sky-400"
           />
           <MeterTile
-            label="L2 待压缩队列"
+            label={t('L2 待压缩队列', 'L2 Pending summary')}
             valueText={`${queuedSummary} / ${summaryBatchSize}`}
             pct={(queuedSummary / Math.max(1, summaryBatchSize)) * 100}
             barColor={counts?.summarizing ? 'bg-violet-400' : 'bg-amber-400'}
           />
           <MeterTile
-            label="L3 长期摘要"
-            valueText={`${counts?.summaryChars ?? 0} / ${counts?.summaryLimit ?? 200} 字`}
+            label={t('L3 长期摘要', 'L3 Long-term summary')}
+            valueText={t(`${counts?.summaryChars ?? 0} / ${counts?.summaryLimit ?? 200} 字`, `${counts?.summaryChars ?? 0} / ${counts?.summaryLimit ?? 200} chars`)}
             pct={((counts?.summaryChars ?? 0) / Math.max(1, counts?.summaryLimit ?? 200)) * 100}
             barColor="bg-emerald-400"
           />
           <MeterTile
-            label="观众记忆画像"
+            label={t('观众记忆画像', 'Viewer profiles')}
             valueText={`${counts?.profileCount ?? 0} / ${counts?.profileLimit ?? 512}`}
             pct={((counts?.profileCount ?? 0) / Math.max(1, counts?.profileLimit ?? 512)) * 100}
             barColor="bg-violet-400"
@@ -257,15 +259,15 @@ export function MemoryPanel({ store, active = true }: { store: MemoryStore; acti
           <div className="flex items-center gap-1.5 rounded-lg bg-amber-500/10 border border-amber-500/25 px-2.5 py-1.5 text-[11px] text-amber-200">
             <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-400" />
             <span>
-              {counts.summaryFailures > 0 ? `当前批次重试 ${counts.summaryFailures}/3 次` : ''}
+              {counts.summaryFailures > 0 ? t(`当前批次重试 ${counts.summaryFailures}/3 次`, `Batch retries ${counts.summaryFailures}/3`) : ''}
               {counts.summaryFailures > 0 && counts.droppedSummaryPairs > 0 ? ' · ' : ''}
-              {counts.droppedSummaryPairs > 0 ? `累计丢弃待摘要 ${counts.droppedSummaryPairs} 轮` : ''}
+              {counts.droppedSummaryPairs > 0 ? t(`累计丢弃待摘要 ${counts.droppedSummaryPairs} 轮`, `Dropped ${counts.droppedSummaryPairs} pending turns`) : ''}
             </span>
           </div>
         )}
 
         <SegmentedControl
-          options={SUB_TABS}
+          options={SUB_TABS.map(tab => ({ ...tab, label: operatorLabel(tab.label) }))}
           value={state.subTab}
           onChange={store.setSubTab}
         />
@@ -276,15 +278,15 @@ export function MemoryPanel({ store, active = true }: { store: MemoryStore; acti
       {state.subTab === 'dialogue' && (
         <>
           <StudioCard
-            title="L3 长期对话摘要"
+            title={t('L3 长期对话摘要', 'L3 Long-term summary')}
             icon={<Sparkles className="w-3.5 h-3.5" />}
             badge={
               <span className="font-mono text-[10.5px] text-slate-400">
                 {state.hasUnattributedSummary
-                  ? '手动/未溯源'
+                  ? t('手动/未溯源', 'Manual / untracked')
                   : state.summarizedEventCount > 0
-                    ? `关联 ${state.summarizedEventCount} 事件`
-                    : '空白'}
+                    ? t(`关联 ${state.summarizedEventCount} 事件`, `${state.summarizedEventCount} linked events`)
+                    : t('空白', 'Empty')}
               </span>
             }
           >
@@ -292,28 +294,28 @@ export function MemoryPanel({ store, active = true }: { store: MemoryStore; acti
               <div className="flex flex-col gap-2">
                 {typeof draft !== 'string' ? summarySections.map(({ key, label, limit }) => (
                   <label key={key} className="text-[11px] text-slate-400">
-                    {label} · {Array.from(draft[key]).length} / {limit} 字
+                    {operatorLabel(label)} · {Array.from(draft[key]).length} / {limit} {t('字', 'chars')}
                     <StudioTextarea
                       rows={3}
                       value={draft[key]}
-                      placeholder={key === 'recent' ? '最近的进展和结果' : '每行一条'}
+                      placeholder={key === 'recent' ? t('最近的进展和结果', 'Recent developments and outcomes') : t('每行一条', 'One per line')}
                       onChange={e => store.setSummaryDraft({ ...draft, [key]: e.currentTarget.value })}
                     />
                   </label>
                 )) : (
                   <label className="text-[11px] text-slate-400">
-                    旧版摘要 · {Array.from(draft).length} / {legacySummaryLimit} 字 · 下次压缩成功后自动分栏
+                    {t('旧版摘要 ·', 'Legacy summary ·')} {Array.from(draft).length} / {legacySummaryLimit} {t('字 · 下次压缩成功后自动分栏', 'chars · Split into sections after the next successful summary')}
                     <StudioTextarea rows={4} value={draft} onChange={e => store.setSummaryDraft(e.currentTarget.value)} />
                   </label>
                 )}
-                {!draftValid && <span className="text-xs text-amber-400">请检查各栏字数，正文不能包含分栏标题。</span>}
+                {!draftValid && <span className="text-xs text-amber-400">{t('请检查各栏字数，正文不能包含分栏标题。', 'Check each length limit and remove section headings from the text.')}</span>}
                 <div className="flex items-center gap-2">
                   <StudioButton variant="primary" size="sm" disabled={disabled || !draftValid} onClick={store.saveSummaryDraft}>
                     <Save className="w-3 h-3" />
-                    <span>保存摘要</span>
+                    <span>{t('保存摘要', 'Save summary')}</span>
                   </StudioButton>
                   <StudioButton size="sm" onClick={store.cancelEditSummary}>
-                    取消
+                    {t('取消', 'Cancel')}
                   </StudioButton>
                 </div>
               </div>
@@ -322,25 +324,25 @@ export function MemoryPanel({ store, active = true }: { store: MemoryStore; acti
                 <div className="rounded-lg bg-studio-well border border-white/[0.07] p-2.5 text-[12px] leading-relaxed text-slate-200 min-h-[56px] whitespace-pre-wrap break-words">
                   {parts ? summarySections.map(({ key, label, limit }) => (
                     <div key={key} className="mb-2 last:mb-0">
-                      <div className="text-[11px] text-slate-400">{label} · {Array.from(parts[key]).length} / {limit} 字</div>
-                      {parts[key] || '暂无'}
+                      <div className="text-[11px] text-slate-400">{operatorLabel(label)} · {Array.from(parts[key]).length} / {limit} {t('字', 'chars')}</div>
+                      {parts[key] || t('暂无', 'None')}
                     </div>
-                  )) : state.summary || <span className="text-slate-500">当前暂无长期摘要，对话超出短期窗口后会自动分栏压缩。</span>}
+                  )) : state.summary || <span className="text-slate-500">{t('当前暂无长期摘要，对话超出短期窗口后会自动分栏压缩。', 'No long-term summary yet. Older turns are summarized by section as they leave the recent window.')}</span>}
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
                   <StudioButton size="xs" disabled={!state.connected} onClick={store.startEditSummary}>
                     <Edit3 className="w-3 h-3" />
-                    <span>编辑摘要</span>
+                    <span>{t('编辑摘要', 'Edit summary')}</span>
                   </StudioButton>
                   <StudioButton
                     size="xs"
                     variant="primary"
                     disabled={disabled || queuedSummary === 0 || Boolean(counts?.summarizing)}
                     onClick={() => store.runOp({ op: 'flush_summary' })}
-                    title="立刻压缩待摘要队列中的对话"
+                    title={t('立刻压缩待摘要队列中的对话', 'Summarize pending turns now')}
                   >
                     <Archive className="w-3 h-3" />
-                    <span>立即压缩 ({queuedSummary})</span>
+                    <span>{t('立即压缩 (', 'Summarize (')}{queuedSummary})</span>
                   </StudioButton>
                   <StudioButton
                     size="xs"
@@ -349,7 +351,7 @@ export function MemoryPanel({ store, active = true }: { store: MemoryStore; acti
                     onClick={() => trigger('clear_summary', () => store.runOp({ op: 'clear_summary' }))}
                   >
                     <Trash2 className="w-3 h-3" />
-                    <span>{armed === 'clear_summary' ? '确认清空摘要？' : '清空摘要'}</span>
+                    <span>{armed === 'clear_summary' ? t('确认清空摘要？', 'Clear summary?') : t('清空摘要', 'Clear summary')}</span>
                   </StudioButton>
                 </div>
               </div>
@@ -357,14 +359,14 @@ export function MemoryPanel({ store, active = true }: { store: MemoryStore; acti
           </StudioCard>
 
           <StudioCard
-            title="对话记忆时间轴"
+            title={t('对话记忆时间轴', 'Dialogue history')}
             icon={<MessageSquareText className="w-3.5 h-3.5" />}
-            badge={<span className="font-mono text-[10.5px] text-slate-400">{filteredPairs.length} 轮</span>}
+            badge={<span className="font-mono text-[10.5px] text-slate-400">{filteredPairs.length} {t('轮', 'turns')}</span>}
           >
             <div className="flex items-center justify-between gap-2">
               <div className="flex-1">
                 <SegmentedControl
-                  options={PAIR_FILTERS}
+                  options={PAIR_FILTERS.map(tab => ({ ...tab, label: operatorLabel(tab.label) }))}
                   value={state.pairFilter}
                   onChange={store.setPairFilter}
                 />
@@ -375,13 +377,13 @@ export function MemoryPanel({ store, active = true }: { store: MemoryStore; acti
                 disabled={disabled || state.pairs.length === 0}
                 onClick={() => trigger('clear_history', () => store.runOp({ op: 'clear_history' }))}
               >
-                {armed === 'clear_history' ? '确认清空？' : '清空'}
+                {armed === 'clear_history' ? t('确认清空？', 'Confirm clear?') : t('清空', 'Clear')}
               </StudioButton>
             </div>
 
             {filteredPairs.length === 0 ? (
               <div className="rounded-lg bg-studio-well border border-dashed border-white/[0.08] py-6 text-center text-[11.5px] text-slate-500">
-                {state.hasSnapshot ? '当前筛选下没有对话记忆' : '等待从内核加载记忆快照…'}
+                {state.hasSnapshot ? t('当前筛选下没有对话记忆', 'No matching turns') : t('等待从内核加载记忆快照…', 'Loading memory from the core…')}
               </div>
             ) : (
               <div className="flex flex-col gap-2 max-h-[340px] overflow-y-auto studio-scroll pr-0.5">
@@ -389,10 +391,10 @@ export function MemoryPanel({ store, active = true }: { store: MemoryStore; acti
                   const ending = ENDING_LABELS[pair.ending]
                   const bucketLabel =
                     pair.bucket === 'history'
-                      ? { text: 'L1 热记忆', cls: 'text-sky-300 bg-sky-500/12 border-sky-400/25' }
+                      ? { text: t('L1 热记忆', 'L1 Recent'), cls: 'text-sky-300 bg-sky-500/12 border-sky-400/25' }
                       : pair.bucket === 'active_batch'
-                        ? { text: '压缩中', cls: 'text-violet-300 bg-violet-500/12 border-violet-400/25' }
-                        : { text: 'L2 待压缩', cls: 'text-amber-300 bg-amber-500/12 border-amber-400/25' }
+                        ? { text: t('压缩中', 'Summarizing'), cls: 'text-violet-300 bg-violet-500/12 border-violet-400/25' }
+                        : { text: t('L2 待压缩', 'L2 Pending'), cls: 'text-amber-300 bg-amber-500/12 border-amber-400/25' }
                   return (
                     <article
                       key={pair.id}
@@ -401,35 +403,35 @@ export function MemoryPanel({ store, active = true }: { store: MemoryStore; acti
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5 min-w-0">
                           <span className="text-[11.5px] font-medium text-slate-200 truncate">
-                            {pair.nickname || '暖场/系统'}
+                            {pair.nickname || t('暖场/系统', 'Idle / system')}
                           </span>
                           <span className={cn('px-1.5 py-0.5 rounded border text-[10px] leading-none', bucketLabel.cls)}>
                             {bucketLabel.text}
                           </span>
                           <span className={cn('px-1.5 py-0.5 rounded border text-[10px] leading-none', ending.cls)}>
-                            {ending.label}
+                            {operatorLabel(ending.label)}
                           </span>
                         </div>
                         <StudioButton
                           size="xs"
                           variant="ghost"
                           disabled={disabled}
-                          title="删除该轮对话记忆"
+                          title={t('删除该轮对话记忆', 'Forget this turn')}
                           onClick={() => store.runOp({ op: 'delete_pair', id: pair.id })}
                         >
                           <Trash2 className="w-3 h-3 text-slate-400 hover:text-rose-400" />
                         </StudioButton>
                       </div>
                       <div className="text-[11.5px] text-slate-400 break-words">
-                        <span className="text-slate-500 mr-1">问:</span>
+                        <span className="text-slate-500 mr-1">{t('问:', 'Q')}</span>
                         {pair.ask}
                       </div>
                       <div className="text-[11.5px] text-slate-200 break-words leading-relaxed">
                         <span className="text-sky-400/90 mr-1">
-                          {pair.delivery === 'caption_only' ? '仅字幕，未播出' :
-                            pair.delivery === 'unconfirmed' ? '无确认播完的片段' :
-                            pair.delivery === 'partial' ? '已播部分' : pair.delivery === 'spoken' ? '已播' : '历史回复'}
-                          {pair.captionChars !== undefined && ` · 已发字幕 ${pair.captionChars} 字`}
+                          {pair.delivery === 'caption_only' ? t('仅字幕，未播出', 'Captions only, no playback') :
+                            pair.delivery === 'unconfirmed' ? t('无确认播完的片段', 'No segments confirmed complete') :
+                            pair.delivery === 'partial' ? t('已播部分', 'Partially played') : pair.delivery === 'spoken' ? t('已播', 'Played') : t('历史回复', 'Past reply')}
+                          {pair.captionChars !== undefined && t(` · 已发字幕 ${pair.captionChars} 字`, ` · ${pair.captionChars} caption chars sent`)}
                           {pair.said && ' · '}
                         </span>
                         {pair.said}
@@ -446,17 +448,17 @@ export function MemoryPanel({ store, active = true }: { store: MemoryStore; acti
       {state.subTab === 'profiles' && (
         <>
           <StudioCard
-            title="观众画像策略"
+            title={t('观众画像策略', 'Viewer profile policy')}
             icon={<Users className="w-3.5 h-3.5" />}
             badge={
               <span className="font-mono text-[10.5px] text-slate-400">
-                TTL {state.viewerProfileTtlDays} 天
+                TTL {state.viewerProfileTtlDays} {t('天', 'days')}
               </span>
             }
           >
             <StudioSwitch
-              label="启用观众自述画像记录"
-              hint="热切换后持久保存至 settings.json；关闭后停止提取与注入，存量未过期画像仍可管理。"
+              label={t('启用观众自述画像记录', 'Record details shared by viewers')}
+              hint={t('热切换后持久保存至 settings.json；关闭后停止提取与注入，存量未过期画像仍可管理。', 'Saved to settings.json immediately. Turning this off stops extracting and using profiles. You can still manage unexpired entries.')}
               checked={state.viewerProfilesEnabled}
               disabled={!state.connected || state.toggleProfilesPending}
               onChange={store.toggleViewerProfiles}
@@ -464,35 +466,35 @@ export function MemoryPanel({ store, active = true }: { store: MemoryStore; acti
           </StudioCard>
 
           <StudioCard
-            title="观众画像列表"
+            title={t('观众画像列表', 'Viewer profiles')}
             icon={<Search className="w-3.5 h-3.5" />}
-            badge={<span className="font-mono text-[10.5px] text-slate-400">{filteredProfiles.length} 人</span>}
+            badge={<span className="font-mono text-[10.5px] text-slate-400">{filteredProfiles.length} {t('人', 'viewers')}</span>}
           >
             <div className="flex items-center gap-2">
               <div className="flex-1">
                 <StudioInput
                   type="text"
-                  placeholder="搜索 UID 或特征关键词…"
+                  placeholder={t('搜索 UID 或特征关键词…', 'Find a UID or trait…')}
                   value={state.profileQuery}
                   onChange={e => store.setProfileQuery(e.currentTarget.value)}
                 />
               </div>
-              <div className="w-[108px] shrink-0">
+              <div className="w-[140px] shrink-0">
                 <StudioSelect
-                  aria-label="排序方式"
+                  aria-label={t('排序方式', 'Sort by')}
                   value={state.profileSort}
                   onChange={e => store.setProfileSort(e.currentTarget.value as MemoryProfileSort)}
                 >
-                  <option value="recent">最近互动</option>
-                  <option value="hits">互动最多</option>
-                  <option value="expiring">即将过期</option>
+                  <option value="recent">{t('最近互动', 'Most recent')}</option>
+                  <option value="hits">{t('互动最多', 'Most active')}</option>
+                  <option value="expiring">{t('即将过期', 'Expiring soon')}</option>
                 </StudioSelect>
               </div>
             </div>
 
             {filteredProfiles.length === 0 ? (
               <div className="rounded-lg bg-studio-well border border-dashed border-white/[0.08] py-6 text-center text-[11.5px] text-slate-500">
-                {state.profiles.length === 0 ? '暂无活跃观众画像' : '没有匹配的观众记录'}
+                {state.profiles.length === 0 ? t('暂无活跃观众画像', 'No active profiles') : t('没有匹配的观众记录', 'No matching profiles')}
               </div>
             ) : (
               <div className="flex flex-col gap-2 max-h-[340px] overflow-y-auto studio-scroll pr-0.5">
@@ -509,7 +511,7 @@ export function MemoryPanel({ store, active = true }: { store: MemoryStore; acti
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5 min-w-0">
                           <span className={cn('px-1.5 py-0.5 rounded border text-[10px] leading-none shrink-0', src.cls)}>
-                            {src.label}
+                            {operatorLabel(src.label)}
                           </span>
                           <span className="font-mono text-[11.5px] text-slate-200 truncate" title={profile.uid}>
                             {profile.uid}
@@ -517,13 +519,13 @@ export function MemoryPanel({ store, active = true }: { store: MemoryStore; acti
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
                           <span className="font-mono text-[10.5px] text-slate-400">
-                            {profile.hitCount} 次
+                            {profile.hitCount} {t('次', '')}
                           </span>
                           <StudioButton
                             size="xs"
                             variant="ghost"
                             disabled={disabled}
-                            title="遗忘该观众画像"
+                            title={t('遗忘该观众画像', 'Forget this viewer profile')}
                             onClick={() => store.runOp({ op: 'delete_profile', uid: profile.uid })}
                           >
                             <Trash2 className="w-3 h-3 text-slate-400 hover:text-rose-400" />
@@ -546,7 +548,7 @@ export function MemoryPanel({ store, active = true }: { store: MemoryStore; acti
 
                       <div className="flex flex-wrap items-center gap-1.5">
                         {profile.traits.length === 0 && !isAdding && (
-                          <span className="text-[11px] text-slate-500">暂无提取特征</span>
+                          <span className="text-[11px] text-slate-500">{t('暂无提取特征', 'No traits yet')}</span>
                         )}
                         {profile.traits.map((trait, idx) => (
                           <span
@@ -561,7 +563,7 @@ export function MemoryPanel({ store, active = true }: { store: MemoryStore; acti
                                 op: 'delete_trait', uid: profile.uid, text: trait.text, eventId: trait.eventId,
                               })}
                               className="text-slate-400 hover:text-rose-400 cursor-pointer disabled:opacity-40"
-                              title="移除该特征"
+                              title={t('移除该特征', 'Remove this trait')}
                             >
                               <X className="w-3 h-3" />
                             </button>
@@ -578,7 +580,7 @@ export function MemoryPanel({ store, active = true }: { store: MemoryStore; acti
                             className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md border border-dashed border-white/[0.16] text-[10.5px] text-slate-400 hover:text-sky-300 hover:border-sky-400/40 cursor-pointer disabled:opacity-40"
                           >
                             <Plus className="w-3 h-3" />
-                            <span>备注</span>
+                            <span>{t('备注', 'Notes')}</span>
                           </button>
                         )}
                       </div>
@@ -593,7 +595,7 @@ export function MemoryPanel({ store, active = true }: { store: MemoryStore; acti
                         >
                           <StudioInput
                             type="text"
-                            placeholder="新增特征（≤24字）"
+                            placeholder={t('新增特征（≤24字）', 'New trait (up to 24 chars)')}
                             value={traitInput}
                             readOnly={inlineSaving}
                             onChange={e => setTraitInput(clipTrait(e.currentTarget.value))}
@@ -604,10 +606,10 @@ export function MemoryPanel({ store, active = true }: { store: MemoryStore; acti
                             variant="primary"
                             disabled={disabled || !traitInput.trim()}
                           >
-                            保存
+                            {t('保存', 'Save')}
                           </StudioButton>
                           <StudioButton size="xs" variant="ghost" disabled={inlineSaving} onClick={() => setAddingTraitUid(null)}>
-                            取消
+                            {t('取消', 'Cancel')}
                           </StudioButton>
                         </form>
                       )}
@@ -624,18 +626,18 @@ export function MemoryPanel({ store, active = true }: { store: MemoryStore; acti
                 submitTrait('manual', newViewerUid.trim(), newViewerTrait.trim())
               }}
             >
-              <span className="text-[11px] font-medium text-slate-400">手动登记观众特征</span>
+              <span className="text-[11px] font-medium text-slate-400">{t('手动登记观众特征', 'Add a viewer trait')}</span>
               <div className="grid grid-cols-2 gap-1.5">
                 <StudioInput
                   type="text"
-                  placeholder="观众 UID / open_id"
+                  placeholder={t('观众 UID / open_id', 'Viewer UID / open_id')}
                   value={newViewerUid}
                   readOnly={manualSaving}
                   onChange={e => setNewViewerUid(e.currentTarget.value)}
                 />
                 <StudioInput
                   type="text"
-                  placeholder="特征（≤24字）"
+                  placeholder={t('特征（≤24字）', 'Trait (up to 24 chars)')}
                   value={newViewerTrait}
                   readOnly={manualSaving}
                   onChange={e => setNewViewerTrait(clipTrait(e.currentTarget.value))}
@@ -649,7 +651,7 @@ export function MemoryPanel({ store, active = true }: { store: MemoryStore; acti
                   disabled={disabled || !newViewerUid.trim() || !newViewerTrait.trim()}
                 >
                   <Plus className="w-3 h-3" />
-                  <span>写入画像</span>
+                  <span>{t('写入画像', 'Add to profile')}</span>
                 </StudioButton>
               </div>
             </form>
@@ -660,66 +662,66 @@ export function MemoryPanel({ store, active = true }: { store: MemoryStore; acti
       {state.subTab === 'governance' && (
         <>
           <StudioCard
-            title="撤回隔离与快照备份"
+            title={t('撤回隔离与快照备份', 'Revocations and backups')}
             icon={<Download className="w-3.5 h-3.5" />}
-            hint="已撤回事件 ID 会持久化隔离，避免被删弹幕重新进入摘要或画像。"
+            hint={t('已撤回事件 ID 会持久化隔离，避免被删弹幕重新进入摘要或画像。', 'Revoked event IDs stay blocked so deleted messages cannot reappear in summaries or profiles.')}
           >
             <div className="flex items-center justify-between rounded-lg bg-studio-well border border-white/[0.07] px-3 py-2">
-              <span className="text-[11.5px] text-slate-300">撤回事件隔离名单</span>
+              <span className="text-[11.5px] text-slate-300">{t('撤回事件隔离名单', 'Blocked event IDs')}</span>
               <span className="font-mono text-[11.5px] tabular-nums text-slate-200">
                 {counts?.revokedCount ?? 0} / {counts?.revokedLimit ?? 2048}
               </span>
             </div>
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[11.5px] text-slate-400">导出当前记忆快照 JSON</span>
+              <span className="text-[11.5px] text-slate-400">{t('导出当前记忆快照 JSON', 'Export the current memory snapshot as JSON')}</span>
               <StudioButton size="sm" disabled={!state.canExport} onClick={store.exportSnapshot}>
                 <Download className="w-3.5 h-3.5" />
-                <span>导出快照</span>
+                <span>{t('导出快照', 'Export snapshot')}</span>
               </StudioButton>
             </div>
           </StudioCard>
 
           <StudioCard
-            title="分层精准遗忘"
+            title={t('分层精准遗忘', 'Clear memory by layer')}
             icon={<ShieldAlert className="w-3.5 h-3.5" />}
-            hint="所有清空操作需在 4 秒内二次点击确认；全量重置仍保留撤回隔离黑名单。"
+            hint={t('所有清空操作需在 4 秒内二次点击确认；全量重置仍保留撤回隔离黑名单。', 'Click again within 4 seconds to confirm. A full reset keeps the blocked event IDs.')}
           >
             <div className="flex flex-col gap-2">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[11.5px] text-slate-300">仅清空 L1/L2 对话与待摘要队列</span>
+                <span className="text-[11.5px] text-slate-300">{t('仅清空 L1/L2 对话与待摘要队列', 'Clear only L1/L2 dialogue and pending summaries')}</span>
                 <StudioButton
                   size="xs"
                   variant="danger"
                   disabled={disabled}
                   onClick={() => trigger('gov_history', () => store.runOp({ op: 'clear_history' }))}
                 >
-                  {armed === 'gov_history' ? '再次点击确认' : '清空对话'}
+                  {armed === 'gov_history' ? t('再次点击确认', 'Click to confirm') : t('清空对话', 'Clear dialogue')}
                 </StudioButton>
               </div>
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[11.5px] text-slate-300">仅清空 L3 长期摘要</span>
+                <span className="text-[11.5px] text-slate-300">{t('仅清空 L3 长期摘要', 'Clear only the L3 summary')}</span>
                 <StudioButton
                   size="xs"
                   variant="danger"
                   disabled={disabled}
                   onClick={() => trigger('gov_summary', () => store.runOp({ op: 'clear_summary' }))}
                 >
-                  {armed === 'gov_summary' ? '再次点击确认' : '清空摘要'}
+                  {armed === 'gov_summary' ? t('再次点击确认', 'Click to confirm') : t('清空摘要', 'Clear summary')}
                 </StudioButton>
               </div>
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[11.5px] text-slate-300">仅清空全部观众画像</span>
+                <span className="text-[11.5px] text-slate-300">{t('仅清空全部观众画像', 'Clear only viewer profiles')}</span>
                 <StudioButton
                   size="xs"
                   variant="danger"
                   disabled={disabled}
                   onClick={() => trigger('gov_profiles', () => store.runOp({ op: 'clear_profiles' }))}
                 >
-                  {armed === 'gov_profiles' ? '再次点击确认' : '清空画像'}
+                  {armed === 'gov_profiles' ? t('再次点击确认', 'Click to confirm') : t('清空画像', 'Clear profiles')}
                 </StudioButton>
               </div>
               <div className="pt-2 border-t border-white/[0.06] flex items-center justify-between gap-2">
-                <span className="text-[11.5px] font-medium text-rose-300">全量重置所有记忆层</span>
+                <span className="text-[11.5px] font-medium text-rose-300">{t('全量重置所有记忆层', 'Reset all memory layers')}</span>
                 <StudioButton
                   size="sm"
                   variant="danger"
@@ -727,7 +729,7 @@ export function MemoryPanel({ store, active = true }: { store: MemoryStore; acti
                   onClick={() => trigger('gov_reset_all', () => store.runOp({ op: 'reset_all' }))}
                 >
                   <Trash2 className="w-3.5 h-3.5" />
-                  <span>{armed === 'gov_reset_all' ? '确认全量重置？' : '全量重置'}</span>
+                  <span>{armed === 'gov_reset_all' ? t('确认全量重置？', 'Confirm full reset?') : t('全量重置', 'Reset all')}</span>
                 </StudioButton>
               </div>
             </div>

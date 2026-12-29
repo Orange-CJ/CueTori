@@ -1,3 +1,5 @@
+import { getLocale, t } from '../locale'
+import { operatorLabel } from '../operatorText'
 import { useEffect, useState } from 'react'
 import { Activity, ChevronRight, Download } from 'lucide-react'
 import { traceFilters, type EventTrace, type TraceCode, type TraceStep, type TraceSummary } from '../../../contracts/trace'
@@ -44,7 +46,7 @@ const messages = {
 }
 const refreshLabels = { loading: '刷新中', failed: '刷新失败，重试中', invalid: '数据异常，重试中' }
 type Snapshot = { page: TracePage; notice?: string }
-const time = (trace: TraceSummary) => new Date(trace.startedAt).toLocaleTimeString('zh-CN', { hour12: false })
+const time = (trace: TraceSummary) => new Date(trace.startedAt).toLocaleTimeString(getLocale(), { hour12: false })
 type Change = (id: string) => void
 
 function download(trace: EventTrace) {
@@ -61,18 +63,17 @@ function Step({ step, change }: { step: TraceStep; change: Change }) {
   return <li data-alert={!!state}>
     <span>+{step.ms} ms</span>
     <div>
-      <strong>{labels[step.code]}</strong>
-      {step.memory && <span> · {memoryLabels[step.memory]}</span>}
-      {step.code === 'started' && <span title={step.turnId}> · 第 {step.attempt} 次 · {step.turnId?.slice(0, 8)}</span>}
-      {step.code === 'request' && <span> · 第 {step.round} 轮 · 请求 {step.requestAttempt}</span>}
-      {segmentIndex !== undefined && <span> · 第 {segmentIndex + 1} 段</span>}
+      <strong>{operatorLabel(labels[step.code])}</strong>
+      {step.memory && <span> · {operatorLabel(memoryLabels[step.memory])}</span>}
+      {step.code === 'started' && <span title={step.turnId}> {t('· 第', '· Attempt')} {step.attempt} {t('次 ·', '·')} {step.turnId?.slice(0, 8)}</span>}
+      {step.code === 'request' && <span> {t('· 第', '· Round')} {step.round} {t('轮 · 请求', '· Request')} {step.requestAttempt}</span>}
+      {segmentIndex !== undefined && <span> {t('· 第', '· Segment')} {segmentIndex + 1} {t('段', '')}</span>}
       {status !== undefined && <span> · HTTP {status}</span>}
-      {delayMs !== undefined && <span> · {delayMs} ms{step.code === 'playout' ? ' 后' : ''}</span>}
-      {relatedTraceId && <button type="button" onClick={() => change(relatedTraceId)}>关联 {relatedTraceId.slice(0, 8)} ›</button>}
+      {delayMs !== undefined && <span> · {delayMs} ms{step.code === 'playout' ? t(' 后', ' later') : ''}</span>}
+      {relatedTraceId && <button type="button" onClick={() => change(relatedTraceId)}>{t('关联', 'Related')} {relatedTraceId.slice(0, 8)} ›</button>}
       {state && <details>
-        <summary>当时状态</summary>
-        {state.route && <>{labels[state.route]} · </>}排队 {state.pending} · 模型{llmLabels[state.llm]} · 合成{state.ttsReady ? '就绪' : '未就绪'} ·
-        设备{state.deviceReady ? '就绪' : '未就绪'} · 缓冲 {state.bufferedMs ?? '—'} ms · 欠载 {state.underruns} 次
+        <summary>{t('当时状态', 'Status then')}</summary>
+        {state.route && <>{operatorLabel(labels[state.route])} · </>}{t('排队', 'Queued')} {state.pending} {t('· 模型', '· Model ')}{operatorLabel(llmLabels[state.llm])} {t('· 合成', '· TTS ')}{state.ttsReady ? t('就绪', 'Ready') : t('未就绪', 'Not ready')} {t('· 设备', '· Audio ')}{state.deviceReady ? t('就绪', 'Ready') : t('未就绪', 'Not ready')} {t('· 缓冲', '· Buffer')} {state.bufferedMs ?? '—'} {t('ms · 欠载', 'ms · Underruns')} {state.underruns} {t('次', '')}
       </details>}
     </div>
   </li>
@@ -81,12 +82,12 @@ function Step({ step, change }: { step: TraceStep; change: Change }) {
 export function TraceTimeline({ trace, change }: { trace: EventTrace; change: Change }) {
   return <>
     <div className="queue-actions">
-      <span title={trace.traceId}>{time(trace)} · {kinds[trace.kind]} · {trace.traceId.slice(0, 8)}</span>
-      <StatusPill label={trace.outcome ? labels[trace.outcome] : '处理中'} tone={trace.issue ? 'warn' : 'info'} />
-      <StudioButton size="sm" onClick={() => download(trace)}><Download size={14} />导出 JSONL</StudioButton>
+      <span title={trace.traceId}>{time(trace)} · {operatorLabel(kinds[trace.kind])} · {trace.traceId.slice(0, 8)}</span>
+      <StatusPill label={trace.outcome ? operatorLabel(labels[trace.outcome]) : t('处理中', 'Working')} tone={trace.issue ? 'warn' : 'info'} />
+      <StudioButton size="sm" onClick={() => download(trace)}><Download size={14} />{t('导出 JSONL', 'Export JSONL')}</StudioButton>
     </div>
-    <p className="m-0 text-slate-400">回复尝试 {trace.attempts} 次 · 时间从内核收到消息算起。预计起播未经回环测量。</p>
-    {!!trace.omitted && <p role="status">已省略收到消息后的 {trace.omitted} 条较早记录。</p>}
+    <p className="m-0 text-slate-400">{t('回复尝试', 'Reply attempts')} {trace.attempts} {t('次 · 时间从内核收到消息算起。预计起播未经回环测量。', '· Time starts when the core receives the message. Playback start is estimated without loopback measurement.')}</p>
+    {!!trace.omitted && <p role="status">{t('已省略收到消息后的', 'Omitted')} {trace.omitted} {t('条较早记录。', 'earlier records after arrival.')}</p>}
     <ol className="trace-timeline">{trace.steps.map(step => <Step key={step.seq} step={step} change={change} />)}</ol>
   </>
 }
@@ -105,24 +106,24 @@ export function TracePanel({ ctx, view, change }: { ctx: PanelContext; view: str
   }, [ctx, url])
   const page = typeof state === 'string' ? null : state.page
   const notice = typeof state === 'string' ? undefined : state.notice
-  return <StudioCard title="事件追踪" icon={<Activity />} className="trace-card"
-    badge={<StudioButton size="sm" variant="ghost" onClick={() => change('')}>返回诊断</StudioButton>}>
+  return <StudioCard title={t('事件追踪', 'Event traces')} icon={<Activity />} className="trace-card"
+    badge={<StudioButton size="sm" variant="ghost" onClick={() => change('')}>{t('返回诊断', 'Back to diagnostics')}</StudioButton>}>
     <div className="queue-actions">
       {traceFilters.map(f => <StudioButton key={f} size="sm" aria-pressed={filter === f}
-        variant={filter === f ? 'primary' : 'default'} onClick={() => change(f)}>{filters[f]}</StudioButton>)}
-      {notice && <StatusPill label={notice} tone="warn" />}
+        variant={filter === f ? 'primary' : 'default'} onClick={() => change(f)}>{operatorLabel(filters[f])}</StudioButton>)}
+      {notice && <StatusPill label={operatorLabel(notice)} tone="warn" />}
     </div>
-    {page === null ? <p role="status">{messages[state as ReadStatus]}</p>
+    {page === null ? <p role="status">{operatorLabel(messages[state as ReadStatus])}</p>
       : 'traces' in page ? <>
-        <p className="m-0 text-slate-400">按最后活动排序，最多显示 50 条。仅保留本次运行近 15 分钟，容量满时提前淘汰。</p>
-        {!page.traces.length && <p role="status">暂无匹配的消息。</p>}
+        <p className="m-0 text-slate-400">{t('按最后活动排序，最多显示 50 条。仅保留本次运行近 15 分钟，容量满时提前淘汰。', 'Up to 50 events by latest activity. This run keeps the last 15 minutes. Older entries may expire sooner when full.')}</p>
+        {!page.traces.length && <p role="status">{t('暂无匹配的消息。', 'No matching messages.')}</p>}
         <div className="trace-list">{page.traces.map(t =>
           <button type="button" key={t.traceId} onClick={() => change(t.traceId)}>
-            <span>{time(t)} · {kinds[t.kind]} · {t.traceId.slice(0, 8)}</span>
-            <StatusPill tone={t.issue ? 'warn' : 'info'} label={labels[t.outcome ?? t.last]} />
+            <span>{time(t)} · {operatorLabel(kinds[t.kind])} · {t.traceId.slice(0, 8)}</span>
+            <StatusPill tone={t.issue ? 'warn' : 'info'} label={operatorLabel(labels[t.outcome ?? t.last])} />
             <ChevronRight size={15} />
           </button>)}</div>
       </> : page.trace ? <TraceTimeline trace={page.trace} change={change} />
-        : <p role="status">追踪已过期或未记录，请查看最近事件。</p>}
+        : <p role="status">{t('追踪已过期或未记录，请查看最近事件。', 'Trace expired or unavailable. Check recent events.')}</p>}
   </StudioCard>
 }

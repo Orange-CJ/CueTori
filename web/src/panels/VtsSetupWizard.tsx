@@ -1,3 +1,5 @@
+import { t } from '../locale'
+import { operatorLabel } from '../operatorText'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Check, Plug, ScanFace } from 'lucide-react'
 import { VtsProfiles, type ProfileChoice, type ProfileEdit, type ProfileList } from './VtsProfiles'
@@ -94,40 +96,40 @@ export default function VtsSetupWizard({ bridge, usingVts, canApplyProfiles, con
 
   const openProfiles = (
     <StudioButton size="sm" disabled={confirming || waiting}
-      onClick={() => { clearAck(); setAck(null); setManaging(true) }}>管理皮套档案</StudioButton>
+      onClick={() => { clearAck(); setAck(null); setManaging(true) }}>{t('管理皮套档案', 'Manage profiles')}</StudioButton>
   )
   if (managing || (state?.ok && state.mode === 'recover')) {
     const entry = preview?.archive
     const choice = preview?.choice
     return entry && preview ? (
-      <section aria-label="核对皮套档案" className="flex min-w-0 flex-col gap-2 text-xs leading-5">
+      <section aria-label={t('核对皮套档案', 'Check avatar profile')} className="flex min-w-0 flex-col gap-2 text-xs leading-5">
         <div className="flex min-w-0 flex-col gap-1 rounded-lg border border-white/10 bg-studio-well p-2.5">
           <div className="flex items-start gap-2">
             <ScanFace className="mt-0.5 size-4 shrink-0 text-sky-300" />
-            <strong className="min-w-0 break-all text-slate-100">{sourceLabel[entry.source]} · {entry.name}</strong>
-            <StudioButton size="xs" className="ml-auto shrink-0" disabled={confirming} onClick={back}>返回档案</StudioButton>
+            <strong className="min-w-0 break-all text-slate-100">{operatorLabel(sourceLabel[entry.source])} · {entry.name}</strong>
+            <StudioButton size="xs" className="ml-auto shrink-0" disabled={confirming} onClick={back}>{t('返回档案', 'Back to profiles')}</StudioButton>
           </div>
-          <span className="break-all text-slate-300">VTS 当前皮套 · {preview.name} · 端口 {preview.port}</span>
-          <span className="text-slate-400">缓冲 {entry.bufferMs} ms · 已绑定 {entry.bindings} 个表情 · MouthOpen 可用</span>
-          {entry.source === 'new' && <span>将使用默认动作参数，保留其他皮套的设置。</span>}
-          {entry.source === 'backup' && <span>恢复后，原档案的参数将保留为备份。</span>}
+          <span className="break-all text-slate-300">{t('VTS 当前皮套 ·', 'Current VTS avatar ·')} {preview.name} {t('· 端口', '· Port')} {preview.port}</span>
+          <span className="text-slate-400">{t('缓冲', 'Buffer')} {entry.bufferMs} {t('ms · 已绑定', 'ms · Bound')} {entry.bindings} {t('个表情 · MouthOpen 可用', 'expressions · MouthOpen available')}</span>
+          {entry.source === 'new' && <span>{t('将使用默认动作参数，保留其他皮套的设置。', 'Uses default motion settings and preserves other avatars’ settings.')}</span>}
+          {entry.source === 'backup' && <span>{t('恢复后，原档案的参数将保留为备份。', 'The original profile settings will be saved as a backup.')}</span>}
           {entry.byName && (
             <>
-              <span className="text-amber-200">按原名称匹配，请确认这是原皮套。保存后将按模型 ID 识别。</span>
+              <span className="text-amber-200">{t('按原名称匹配，请确认这是原皮套。保存后将按模型 ID 识别。', 'Matched by name. Confirm this is the original avatar. Saving links the model ID.')}</span>
               {canApplyProfiles && choice && entry.source !== 'backup' && (
                 <StudioButton className="self-start" size="xs" disabled={confirming} onClick={() => {
                   back()
                   void connect(preview.port, 'profiles', { ...choice, index: null, separate: true })
-                }}>这是同名新皮套，单独建档</StudioButton>
+                }}>{t('这是同名新皮套，单独建档', 'Different avatar with the same name. Create a profile')}</StudioButton>
               )}
             </>
           )}
-          {entry.recovery && <span className="text-amber-200">将重建当前配置。无法解析的原文件会另存为本地备份。</span>}
+          {entry.recovery && <span className="text-amber-200">{t('将重建当前配置。无法解析的原文件会另存为本地备份。', 'Rebuilds the current settings and backs up the unreadable file locally.')}</span>}
         </div>
         {canApplyProfiles ? confirmation(preview.id) : (
           <div role="alert" className="flex flex-wrap items-center gap-2 text-amber-200">
-            换模准备已失效，请检查桥接状态后重新准备。
-            <StudioButton size="sm" disabled={confirming} onClick={cancel}>取消</StudioButton>
+            {t('换模准备已失效，请检查桥接状态后重新准备。', 'Preparation expired. Check the bridge and prepare again.')}
+            <StudioButton size="sm" disabled={confirming} onClick={cancel}>{t('取消', 'Cancel')}</StudioButton>
           </div>
         )}
       </section>
@@ -141,22 +143,22 @@ export default function VtsSetupWizard({ bridge, usingVts, canApplyProfiles, con
       {state ? (
         <>
           <div role="alert"><AckBanner ack={{ tone: 'err', text: state.message }} /></div>
-          <StudioButton size="sm" onClick={() => { setState(undefined); setAttempt(n => n + 1) }}>重新检查</StudioButton>
+          <StudioButton size="sm" onClick={() => { setState(undefined); setAttempt(n => n + 1) }}>{t('重新检查', 'Check again')}</StudioButton>
         </>
-      ) : <span role="status" className="text-xs text-slate-400">正在检查本地配置…</span>}
-      <StudioButton size="sm" onClick={cancel}>取消</StudioButton>
+      ) : <span role="status" className="text-xs text-slate-400">{t('正在检查本地配置…', 'Checking local settings…')}</span>}
+      <StudioButton size="sm" onClick={cancel}>{t('取消', 'Cancel')}</StudioButton>
     </div>
   )
   if (state.mode === 'configured') return <>{openProfiles}{confirmation()}</>
 
   return (
-    <section aria-label="VTS 首次配置" className="flex min-w-0 flex-col gap-2.5 text-xs leading-5">
+    <section aria-label={t('VTS 首次配置', 'First-time VTS setup')} className="flex min-w-0 flex-col gap-2.5 text-xs leading-5">
       <div className="flex items-center gap-2 text-slate-400">
         <span className={preview ? 'text-emerald-300' : 'text-sky-300'} aria-current={!preview ? 'step' : undefined}>
-          {preview ? <Check className="inline size-3.5" /> : '1'} 连接 VTS
+          {preview ? <Check className="inline size-3.5" /> : '1'} {t('连接 VTS', 'Connect VTS')}
         </span>
         <span className="h-px flex-1 bg-white/10" />
-        <span className={preview ? 'text-sky-300' : undefined} aria-current={preview ? 'step' : undefined}>2 核对皮套</span>
+        <span className={preview ? 'text-sky-300' : undefined} aria-current={preview ? 'step' : undefined}>{t('2 核对皮套', '2 Check avatar')}</span>
       </div>
       {preview ? (
         <>
@@ -164,36 +166,36 @@ export default function VtsSetupWizard({ bridge, usingVts, canApplyProfiles, con
             <div className="flex items-start gap-2">
               <ScanFace className="mt-0.5 size-4 shrink-0 text-sky-300" />
               <strong className="min-w-0 break-all text-slate-100">{preview.name}</strong>
-              <StudioButton size="xs" className="ml-auto shrink-0" disabled={confirming} onClick={back}>上一步</StudioButton>
+              <StudioButton size="xs" className="ml-auto shrink-0" disabled={confirming} onClick={back}>{t('上一步', 'Previous')}</StudioButton>
             </div>
-            <p className="mb-0 mt-1 text-slate-300">端口 {preview.port} · MouthOpen 可用 · {preview.expressions} 个表情</p>
+            <p className="mb-0 mt-1 text-slate-300">{t('端口', 'Port')} {preview.port} {t('· MouthOpen 可用 ·', '· MouthOpen available ·')} {preview.expressions} {t('个表情', 'expressions')}</p>
             <p className="m-0 text-slate-400">
-              {state.mode === 'pair' ? '保留已有的参数和表情映射。' : '使用默认动作参数，暂不绑定表情。'}
-              请在 VTS 中确认 MouthOpen 已映射到开口参数。
+              {state.mode === 'pair' ? t('保留已有的参数和表情映射。', 'Keep existing parameters and expression mappings.') : t('使用默认动作参数，暂不绑定表情。', 'Use default motion settings and leave expressions unbound.')}
+              {t('请在 VTS 中确认 MouthOpen 已映射到开口参数。', 'In VTS, verify that MouthOpen maps to the mouth opening parameter.')}
             </p>
           </div>
           {confirmation(preview.id)}
         </>
       ) : (
         <>
-          <p className="m-0 text-slate-300">在 VTube Studio 加载皮套，开启插件 API，核对端口。</p>
+          <p className="m-0 text-slate-300">{t('在 VTube Studio 加载皮套，开启插件 API，核对端口。', 'Load your avatar in VTube Studio, enable the plugin API and check the port.')}</p>
           <label className="flex items-center justify-between gap-3">
-            <span className="text-slate-200">插件 API 端口</span>
+            <span className="text-slate-200">{t('插件 API 端口', 'Plugin API port')}</span>
             <StudioInput className="max-w-28 tabular-nums" inputMode="numeric" maxLength={5} value={port}
               readOnly={state.mode === 'pair'} disabled={waiting} aria-invalid={!valid}
               onChange={event => { setPort(event.target.value); setAck(null) }} />
           </label>
-          {!valid && <span className="text-rose-300">端口应为 1–65535 之间的整数。</span>}
+          {!valid && <span className="text-rose-300">{t('端口应为 1–65535 之间的整数。', 'Enter a whole number from 1 to 65535.')}</span>}
           <p className="m-0 text-slate-400">
-            {state.mode === 'pair' ? '已找到配置，只补充授权。' : state.mode === 'inspect' ? '已找到授权，只补充模型配置。' : '首次连接需要在 VTS 中允许授权。'}
-            只连接本机，预览期间不会驱动角色或切换舞台。
+            {state.mode === 'pair' ? t('已找到配置，只补充授权。', 'Settings found. Only authorization is needed.') : state.mode === 'inspect' ? t('已找到授权，只补充模型配置。', 'Authorization found. Only model setup is needed.') : t('首次连接需要在 VTS 中允许授权。', 'Allow access in VTS on first connection.')}
+            {t('只连接本机，预览期间不会驱动角色或切换舞台。', 'Connects locally. Preview keeps the avatar and stage unchanged.')}
           </p>
           {ack && <div role="status"><AckBanner ack={ack} /></div>}
           <div className="flex flex-wrap gap-2">
             <StudioButton variant="primary" size="sm" onClick={() => void connect(Number(port), state.mode)} disabled={!valid || waiting}>
-              <Plug className="size-3.5" />{waiting ? '正在连接…' : pairing ? '配对并读取皮套' : '使用已有授权读取皮套'}
+              <Plug className="size-3.5" />{waiting ? t('正在连接…', 'Connecting…') : pairing ? t('配对并读取皮套', 'Pair and read avatar') : t('使用已有授权读取皮套', 'Read avatar with existing permission')}
             </StudioButton>
-            <StudioButton size="sm" onClick={cancel}>取消</StudioButton>
+            <StudioButton size="sm" onClick={cancel}>{t('取消', 'Cancel')}</StudioButton>
           </div>
         </>
       )}

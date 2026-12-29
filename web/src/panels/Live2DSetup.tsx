@@ -1,3 +1,5 @@
+import { t } from '../locale'
+import { operatorError, operatorLabel } from '../operatorText'
 import { useEffect, useRef, useState } from 'react'
 import { Boxes, FileArchive, RefreshCw } from 'lucide-react'
 import { StatusPill, StudioButton, StudioCard } from '../ui/primitives'
@@ -53,7 +55,7 @@ export function Live2DSetup({ client, onReady, fromVts }: {
         setInstalled(true)
       }
     } catch {
-      setError((timeout.aborted ? '请求超时。' : '未收到有效响应。') + '请检查内核连接并刷新安装状态。')
+      setError(timeout.aborted ? '请求超时。请检查内核连接并刷新安装状态。' : '未收到有效响应。请检查内核连接并刷新安装状态。')
     } finally {
       setBusy(null)
     }
@@ -67,38 +69,38 @@ export function Live2DSetup({ client, onReady, fromVts }: {
       return setError('请选择一个 Cubism SDK for Web ZIP 文件。')
     if (!files[0].size || files[0].size > 128 * 1024 * 1024)
       return setError('ZIP 不能为空或超过 128 MiB。')
-    if (window.confirm('Core 会作为脚本执行，浏览器版还与控制台同页运行。程序无法验证发布者，请确认 ZIP 是自己从 Live2D 官网下载的原件。\n确定' +
-        (components?.core ? '替换现有 Core' : '提取并安装 Core') + '？'))
+    if (window.confirm(t('Core 会作为脚本执行，浏览器版还与控制台同页运行。程序无法验证发布者，请确认 ZIP 是自己从 Live2D 官网下载的原件。\n确定', 'CueTori runs Core as a script. In the browser it shares the console page. CueTori cannot verify the publisher. Only use an original ZIP you downloaded from Live2D.\nDo you want to ') +
+        (components?.core ? t('替换现有 Core', 'replace the current Core') : t('提取并安装 Core', 'extract and install Core')) + t('？', '?')))
       void request('core', files[0])
   }
 
-  return <StudioCard title="Live2D 组件" icon={<Boxes />}
+  return <StudioCard title={t('Live2D 组件', 'Live2D components')} icon={<Boxes />}
     badge={<div className="flex items-center gap-1">
-      <StatusPill label={ready ? '已安装' : '可选'} tone={ready ? 'ok' : 'muted'} />
+      <StatusPill label={ready ? t('已安装', 'Installed') : t('可选', 'Optional')} tone={ready ? 'ok' : 'muted'} />
       <StudioButton variant="ghost" size="xs" disabled={!!busy}
-        aria-label="刷新安装状态" onClick={() => void request('status')}><RefreshCw size={14} /></StudioButton>
+        aria-label={t('刷新安装状态', 'Refresh installation status')} onClick={() => void request('status')}><RefreshCw size={14} /></StudioButton>
     </div>}
-    hint={ready ? undefined : '仅加载 Live2D 模型时需要。应声雀和 PNG 角色可直接使用。'}>
+    hint={ready ? undefined : t('仅加载 Live2D 模型时需要。应声雀和 PNG 角色可直接使用。', 'Only needed for Live2D models. CueTori and PNG avatars work without these components.')}>
     {components && !components.adapter && <div className="flex flex-col items-start gap-2">
-      <p className="plugin-help">通过 jsDelivr 下载 pixi-live2d-display 0.5.0-beta，内含 Cubism Web Framework。</p>
+      <p className="plugin-help">{t('通过 jsDelivr 下载 pixi-live2d-display 0.5.0-beta，内含 Cubism Web Framework。', 'Download pixi-live2d-display 0.5.0-beta with Cubism Web Framework via jsDelivr.')}</p>
       <div className="flex flex-wrap items-center text-[12px]">
         <label className="flex items-center gap-2 cursor-pointer">
-          <input type="checkbox" aria-label="我已阅读并同意 Live2D Open Software 使用授权协议"
+          <input type="checkbox" aria-label={t('我已阅读并同意 Live2D Open Software 使用授权协议', 'I have read and agree to the Live2D Open Software License Agreement')}
             disabled={!!busy} checked={confirmed} onChange={e => setConfirmed(e.target.checked)} />
-          我已阅读并同意
+          {t('我已阅读并同意', 'I have read and agree to the ')}
         </label>
         <a className="text-sky-400 underline" href="https://www.live2d.com/eula/live2d-open-software-license-agreement_cn.html"
-          target="_blank" rel="noopener noreferrer">《Live2D Open Software 使用授权协议》</a>
+          target="_blank" rel="noopener noreferrer">{t('《Live2D Open Software 使用授权协议》', 'Live2D Open Software License Agreement')}</a>
       </div>
       <StudioButton variant="primary" disabled={!confirmed || !!busy} onClick={() => void request('adapter')}>
-        安装 Framework 和适配器
+        {t('安装 Framework 和适配器', 'Install Framework and adapter')}
       </StudioButton>
     </div>}
-    {components?.adapter && !ready && <StatusPill tone="ok" label="Framework 和适配器已安装" />}
+    {components?.adapter && !ready && <StatusPill tone="ok" label={t('Framework 和适配器已安装', 'Framework and adapter installed')} />}
     {components && <details open={!components.core}>
-      <summary className="text-sky-400 cursor-pointer">{components.core ? 'Core 已安装 · 更换 Core' : '从官方 SDK 导入 Core'}</summary>
-      <p className="plugin-help my-2">请在 <a className="text-sky-400 underline" href="https://www.live2d.com/zh-CHS/sdk/download/web/"
-        target="_blank" rel="noopener noreferrer">Live2D 官网下载 Cubism SDK for Web</a>。舞台会执行其中的 Core 脚本，请勿使用第三方 ZIP。</p>
+      <summary className="text-sky-400 cursor-pointer">{components.core ? t('Core 已安装 · 更换 Core', 'Core installed · Replace Core') : t('从官方 SDK 导入 Core', 'Import Core from the official SDK')}</summary>
+      <p className="plugin-help my-2">{t('请在', 'Please')} <a className="text-sky-400 underline" href="https://www.live2d.com/zh-CHS/sdk/download/web/"
+        target="_blank" rel="noopener noreferrer">{t('Live2D 官网下载 Cubism SDK for Web', 'download Cubism SDK for Web from Live2D')}</a>{t('。舞台会执行其中的 Core 脚本，请勿使用第三方 ZIP。', '. The stage runs its Core script. Avoid third-party ZIP files.')}</p>
       <input type="file" accept=".zip" hidden ref={picker} disabled={!!busy}
         onChange={e => { importCore(e.currentTarget.files); e.currentTarget.value = '' }} />
       <button type="button" disabled={!!busy} onClick={() => picker.current?.click()}
@@ -108,14 +110,14 @@ export function Live2DSetup({ client, onReady, fromVts }: {
         onDragLeave={() => setDragging(false)}
         onDrop={e => { e.preventDefault(); setDragging(false); importCore(e.dataTransfer.files) }}>
         <FileArchive className="pointer-events-none" size={20} />
-        拖入 SDK ZIP 或点击选择
-        <span className="pointer-events-none text-xs text-slate-400">自动提取 Core · 上限 128 MiB</span>
+        {t('拖入 SDK ZIP 或点击选择', 'Drop the SDK ZIP here or click to select')}
+        <span className="pointer-events-none text-xs text-slate-400">{t('自动提取 Core · 上限 128 MiB', 'Extracts Core automatically · Max 128 MiB')}</span>
       </button>
     </details>}
-    {error ? <p role="alert" className="studio-error">{error}</p> :
-      busy ? <p role="status">{progress[busy]}</p> :
+    {error ? <p role="alert" className="studio-error">{operatorError(error)}</p> :
+      busy ? <p role="status">{operatorLabel(progress[busy])}</p> :
       installed && ready && <p role="status" className="plugin-help">
-        {fromVts ? '安装完成。使用托管内核时，直接在「渲染端」确认切回原生舞台即可自动重启。' : '安装完成。请重启 CueTori 并刷新 OBS 浏览器源。'}
+        {fromVts ? t('安装完成。使用托管内核时，直接在「渲染端」确认切回原生舞台即可自动重启。', 'Installed. With a managed core, switch back to the native stage under Renderer to restart automatically.') : t('安装完成。请重启 CueTori 并刷新 OBS 浏览器源。', 'Installed. Restart CueTori and refresh the OBS browser source.')}
       </p>}
   </StudioCard>
 }

@@ -1,3 +1,5 @@
+import { t } from '../locale'
+import { operatorLabel } from '../operatorText'
 import { useEffect, useRef, useState } from 'react'
 import { ChevronDown, Mic2, Play, RefreshCw, Square } from 'lucide-react'
 import type { DemoReply, DemoRequest, EmotionTag, RendererSample } from '../../../contracts/index'
@@ -147,7 +149,7 @@ export function DemoPanel({ bus, client, desktopControl = false }: DemoPanelProp
       if (samplesRef.current.length === MAX_DEMO_SAMPLES) samplesRef.current.shift()
       samplesRef.current.push(sample)
       setTelemetry(
-        `RMS ${sample.rms.toFixed(4)} · 嘴 ${sample.mouthOpen.toFixed(3)} · ${sample.fps.toFixed(1)} FPS · ${sample.canvasWidth}×${sample.canvasHeight}`
+        `RMS ${sample.rms.toFixed(4)} · ${t('嘴', 'Mouth')} ${sample.mouthOpen.toFixed(3)} · ${sample.fps.toFixed(1)} FPS · ${sample.canvasWidth}×${sample.canvasHeight}`
       )
     })
 
@@ -184,12 +186,12 @@ export function DemoPanel({ bus, client, desktopControl = false }: DemoPanelProp
           className="flex items-center gap-2 text-[12px] font-semibold text-slate-100 cursor-pointer"
         >
           <Mic2 className="w-3.5 h-3.5 text-sky-400" />
-          <span>演示台词播报</span>
+          <span>{t('演示台词播报', 'Voice demo')}</span>
           <ChevronDown
             className={cn('w-3.5 h-3.5 text-slate-400 transition-transform', collapsed && '-rotate-90')}
           />
         </button>
-        <StatusPill label={status.label} tone={status.tone} />
+        <StatusPill label={operatorLabel(status.label)} tone={status.tone} />
       </div>
 
       {!collapsed && (
@@ -197,20 +199,20 @@ export function DemoPanel({ bus, client, desktopControl = false }: DemoPanelProp
           <StudioTextarea
             rows={2}
             maxLength={256}
-            aria-label="演示台词"
+            aria-label={t('演示台词', 'Demo script')}
             value={text}
             onChange={e => setText(e.currentTarget.value)}
           />
           <div className="flex items-center gap-2">
             <div className="flex-1">
               <StudioSelect
-                aria-label="演示情绪"
+                aria-label={t('演示情绪', 'Demo expression')}
                 value={emotion}
                 onChange={e => setEmotion(e.currentTarget.value as EmotionTag)}
               >
                 {emotionTags.map(tag => (
                   <option key={tag} value={tag}>
-                    {EMOTION_LABELS[tag]} ({tag})
+                    {operatorLabel(EMOTION_LABELS[tag])} ({tag})
                   </option>
                 ))}
               </StudioSelect>
@@ -222,16 +224,16 @@ export function DemoPanel({ bus, client, desktopControl = false }: DemoPanelProp
               onClick={() => run({ type: 'speak', text, emotion })}
             >
               <Play className="w-3 h-3 fill-current" />
-              <span>播放</span>
+              <span>{t('播放', 'Play')}</span>
             </StudioButton>
-            <StudioButton variant="danger" size="sm" disabled={!connected || phase !== 'playing'} title="打断演示"
+            <StudioButton variant="danger" size="sm" disabled={!connected || phase !== 'playing'} title={t('打断演示', 'Stop demo')}
               onClick={() => {
                 const id = activeDemoIdRef.current
                 if (id) run({ type: 'stop_demo', id })
               }}>
               <Square className="w-3 h-3 fill-current" />
             </StudioButton>
-            <StudioButton variant="default" size="sm" onClick={() => client.reconnect()} title="重连">
+            <StudioButton variant="default" size="sm" onClick={() => client.reconnect()} title={t('重连', 'Reconnect')}>
               <RefreshCw className="w-3 h-3" />
             </StudioButton>
           </div>

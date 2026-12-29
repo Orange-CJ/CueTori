@@ -1,3 +1,4 @@
+import { t, useLocale } from '../locale'
 import { useEffect, useState } from 'react'
 import { SlidersHorizontal } from 'lucide-react'
 import type { Bus } from '../bus'
@@ -30,6 +31,12 @@ export function OperatorApp({
   desktopControl,
   demo,
 }: OperatorAppProps) {
+  // One subscription repaints all panels without replacing stores or reconnecting.
+  const locale = useLocale()
+  useEffect(() => {
+    document.title = 'CueTori · ' + (sandbox ? t('沙盒', 'Sandbox') : operator ? t('控制台', 'Console') : t('角色舞台', 'Stage'))
+  }, [locale, operator, sandbox])
+
   const [drawerCollapsed, setDrawerCollapsed] = useState(false)
   const [dark, setDark] = useState(() => {
     try { return localStorage.getItem('studio-theme') === 'dark' } catch { return false }
@@ -104,7 +111,7 @@ export function OperatorApp({
           className="studio-launch"
         >
           <SlidersHorizontal className="w-3.5 h-3.5 text-sky-400" />
-          <span>控制台</span>
+          <span>{t('控制台', 'Console')}</span>
         </a>
       )}
     </>

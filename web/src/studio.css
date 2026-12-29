@@ -104,6 +104,7 @@ body.operator:not(.desktop-control) .stage {
   gap: 6px;
 }
 .studio-bar button:not(.stop-speech) svg { width: 18px; height: 18px; }
+.studio-bar .studio-language { flex: none; padding-inline: 8px; color: var(--primary); font-size: 12px; }
 .studio-bar .stop-speech { background: var(--soft-rose); color: var(--rose); font-weight: 500; padding: 0 15px; margin-left: 4px; }
 .studio-bar .stop-speech:hover { box-shadow: inset 0 0 0 40px #d9302515; }
 .studio-health { flex-wrap: wrap; justify-content: space-between; gap: 6px; margin-top: 10px; }
@@ -136,6 +137,32 @@ body.operator:not(.desktop-control) .stage {
 .studio-nav { display: flex; align-items: center; padding: 10px 12px 12px; flex-shrink: 0; }
 .studio-nav [role=tablist] { display: flex; flex: 1; min-width: 0; gap: 2px; }
 .studio-nav [role=tab] { flex: 1; min-width: 0; display: grid; grid-template-columns: minmax(0,1fr); justify-items: center; gap: 3px; color: var(--muted); font-size: 12px; }
+/* Keep longer labels visible in both the narrow browser drawer and a docked console. */
+html:lang(en) .studio-drawer [role=tablist] { display: grid; grid-template-columns: repeat(5, minmax(0,1fr)); row-gap: 6px; }
+html:lang(en) .studio-nav [role=tab] { font-size: 11.5px; }
+html:lang(en) .studio-card { overflow-wrap: anywhere; }
+html:lang(en) .studio-card .studio-pill { white-space: normal; }
+html:lang(en) .studio-card .status-dot { flex-shrink: 0; }
+html:lang(en) .studio-card .studio-button {
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 100%;
+  height: auto;
+  min-height: 36px;
+  padding: 6px 12px;
+  line-height: 1.25;
+  white-space: normal;
+}
+html:lang(en) .studio-card .size-xs { min-height: 32px; padding-inline: 9px; }
+html:lang(en) .studio-card .studio-button svg { flex-shrink: 0; }
+html:lang(en) .studio-card .segment { padding: 4px; font-size: 12px; }
+html:lang(en) .studio-card > button[aria-expanded] span.truncate { white-space: normal; }
+@media (max-width: 735px) {
+  html:lang(en) .studio-docked [role=tablist] { display: grid; grid-template-columns: repeat(5, minmax(0,1fr)); row-gap: 6px; }
+}
+@media (max-width: 365px) {
+  html:lang(en) .studio-nav [role=tab] { font-size: 10.5px; }
+}
 .studio-nav [role=tab] span:first-child { display: grid; place-items: center; border-radius: 20px; width: min(56px,100%); height: 32px; }
 .studio-nav [role=tab][aria-selected=true] { color: var(--on-tint); font-weight: 600; }
 .studio-nav [role=tab][aria-selected=true] span:first-child, .pad-actions [aria-pressed=true] { background: var(--tint); color: var(--on-tint); }

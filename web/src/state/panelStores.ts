@@ -360,17 +360,15 @@ export interface RoutingSnapshot {
   readonly astraBusy?: boolean
   readonly astraAck?: AckState
   readonly activeSource: DanmakuSource
-  readonly sourceStatus: string
+  readonly routingInfo: Pick<NonNullable<PanelContext['confirmed']>, 'models' | 'ttsLabel' | 'blivechatAvailable' | 'blivechatHost'> | null
   readonly webDisabled: boolean
   readonly bliveDisabled: boolean
   readonly sourceAck: AckState | null
   readonly hostState: 'stopped' | 'starting' | 'running' | 'stopping' | 'external' | 'error'
-  readonly hostStatus: string
   readonly startBliveDisabled: boolean
   readonly stopBliveDisabled: boolean
   readonly openBliveDisabled: boolean
   readonly hostAck: AckState | null
-  readonly engineInfo: string
   readonly voices: readonly string[]
   readonly voice: string
   readonly temperature: number
@@ -406,17 +404,15 @@ export class RoutingStore {
   constructor(private readonly ctx: PanelContext) {
     this.snapshot = {
       activeSource: 'web',
-      sourceStatus: '正在等待内核推送输入源状态…',
+      routingInfo: null,
       webDisabled: true,
       bliveDisabled: true,
       sourceAck: null,
       hostState: 'stopped',
-      hostStatus: 'BliveChat 服务：等待内核推送状态…',
       startBliveDisabled: true,
       stopBliveDisabled: true,
       openBliveDisabled: true,
       hostAck: null,
-      engineInfo: '正在等待内核推送配置…',
       voices: [],
       voice: '',
       temperature: 0.7,
@@ -680,15 +676,13 @@ export class RoutingStore {
     if (confirmed === null) {
       next = {
         ...next,
-        sourceStatus: '正在等待内核推送输入源状态…',
+        routingInfo: null,
         webDisabled: true,
         bliveDisabled: true,
-        hostStatus: 'BliveChat 服务：等待内核推送状态…',
         startBliveDisabled: true,
         stopBliveDisabled: true,
         openBliveDisabled: true,
         previewDisabled: true,
-        engineInfo: '正在等待内核推送配置…',
       }
     } else {
       const active: DanmakuSource =
@@ -696,56 +690,24 @@ export class RoutingStore {
       const available = Boolean(confirmed.blivechatAvailable)
       const busySource = !this.ctx.connected || this.pendingSwitchId !== null
       const replay = active === 'replay'
-      const sourceStatus = replay
-        ? '当前：离线回放（回放模式下不可热切换实时弹幕源）'
-        : available
-          ? `当前：${SOURCE_NAMES[active]}`
-          : `当前：${SOURCE_NAMES[active]} · 未在配置中设置 blivechatConfig，身份码热切不可用`
-
       const host = confirmed.blivechatHost
       const state = host?.state ?? 'stopped'
       const busyHost =
         !this.ctx.connected || this.pendingHostReqId !== null || state === 'starting' || state === 'stopping'
-      const errSuffix = host?.error ? `（${host.error}）` : ''
-      let hostStatus: string
-      if (replay) {
-        hostStatus = 'BliveChat 服务：回放模式下不可启停'
-      } else if (!host) {
-        hostStatus = 'BliveChat 服务不可用'
-      } else if (!host.available && state === 'stopped') {
-        hostStatus = '未找到本地 blivechat.exe，可手动检测已启动的外部实例' + errSuffix
-      } else if (state === 'starting') {
-        hostStatus = 'BliveChat 服务：启动中…'
-      } else if (state === 'stopping') {
-        hostStatus = 'BliveChat 服务：停止中…'
-      } else if (state === 'error') {
-        hostStatus = `BliveChat 服务：无法确认受管进程已退出，请重试停止${errSuffix}`
-      } else if (state === 'running') {
-        const pidSuffix = host.pid ? ` · PID ${host.pid}` : ''
-        hostStatus = `BliveChat 服务：运行中（受管，内核退出时自动关闭${pidSuffix}）`
-      } else if (state === 'external') {
-        hostStatus = `BliveChat 服务：检测到外部手动启动的实例（${host.url ?? ''}，退出不会强关）`
-      } else {
-        hostStatus = `BliveChat 服务：未运行${errSuffix}`
-      }
-
       const selectedVoice = this.snapshot.voice
       if (!confirmed.voices.includes(selectedVoice)) this.samplingDraft.discard('voice')
       const resolvedVoice = this.samplingDraft.dirty('voice') ? selectedVoice : confirmed.settings.voice
-      const tts = confirmed.ttsLabel ?? '本地 TTS'
 
       next = {
         ...next,
         activeSource: active,
-        sourceStatus,
+        routingInfo: { models: confirmed.models, ttsLabel: confirmed.ttsLabel, blivechatAvailable: available, blivechatHost: host },
         webDisabled: busySource || replay || active === 'web',
         bliveDisabled: busySource || replay || !available || active === 'blivechat',
         hostState: state,
-        hostStatus,
         startBliveDisabled: replay || busyHost || !host || state !== 'stopped',
         stopBliveDisabled: replay || busyHost || !host?.managed || (state !== 'running' && state !== 'error'),
         openBliveDisabled: !isSafeLocalBliveUrl(host?.url) || (state !== 'running' && state !== 'external'),
-        engineInfo: `LLM：${confirmed.models.join('、')}（只读） · TTS：${tts}`,
         voices: confirmed.voices,
         voice: resolvedVoice,
         previewDisabled: !!this.snapshot.previewWait || !this.ctx.connected || !confirmed.voices.includes(resolvedVoice),

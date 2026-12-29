@@ -1,3 +1,5 @@
+import { t } from '../locale'
+import { operatorLabel } from '../operatorText'
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { Check, Copy, ExternalLink, Scan, Layers, SlidersHorizontal, RotateCcw, Grid3X3 } from 'lucide-react'
 import {
@@ -155,14 +157,14 @@ export function ViewportPanel({ store, ctx, visible }: { store: ViewportStore; c
   return (
     <>
       <StudioCard
-        title="舞台构图"
+        title={t('舞台构图', 'Stage framing')}
         icon={<Scan />}
         badge={
           <div className="pad-actions">
-            <button type="button" title="构图辅助线" aria-pressed={guides} onClick={() => setGuides(!guides)}>
+            <button type="button" title={t('构图辅助线', 'Framing guides')} aria-pressed={guides} onClick={() => setGuides(!guides)}>
               <Grid3X3 size={16} />
             </button>
-            <button type="button" title="重置位置和缩放" onClick={reset}><RotateCcw size={15} />回中</button>
+            <button type="button" title={t('重置位置和缩放', 'Reset position and zoom')} onClick={reset}><RotateCcw size={15} />{t('回中', 'Center')}</button>
           </div>
         }
       >
@@ -223,15 +225,15 @@ export function ViewportPanel({ store, ctx, visible }: { store: ViewportStore; c
           className={cn('framing-pad', dragging && 'dragging')}
         >
           <div className="frame-image" style={{ transform: `translate(${dx}px, ${dy}px) scale(${ratio})` }}>
-            {frame && <img draggable={false} alt="舞台构图参考" src={frame.image} />}
+            {frame && <img draggable={false} alt={t('舞台构图参考', 'Stage framing preview')} src={frame.image} />}
           </div>
           {guides && <div className="thirds" />}
-          <span className="pad-ratio">{frame ? frameLabel(frame.width, frame.height) : '等待舞台画面'}</span>
+          <span className="pad-ratio">{frame ? frameLabel(frame.width, frame.height) : t('等待舞台画面', 'Waiting for stage preview')}</span>
           <span className="viewport-readout">{readout}</span>
         </div>
-        <div className="pad-hint">拖动平移 · 滚轮缩放 · 双击回中</div>
+        <div className="pad-hint">{t('拖动平移 · 滚轮缩放 · 双击回中', 'Drag to pan · Scroll to zoom · Double-click to center')}</div>
         <SegmentedControl
-          options={VIEWPORT_PRESETS.slice(0, 3).map(p => ({ value: p.id, label: p.label }))}
+          options={VIEWPORT_PRESETS.slice(0, 3).map(p => ({ value: p.id, label: operatorLabel(p.label) }))}
           value={matchedPreset}
           onChange={id => {
             const preset = VIEWPORT_PRESETS.find(p => p.id === id)
@@ -240,10 +242,10 @@ export function ViewportPanel({ store, ctx, visible }: { store: ViewportStore; c
         />
       </StudioCard>
 
-      <StudioCard title="位置与缩放" icon={<SlidersHorizontal />}>
+      <StudioCard title={t('位置与缩放', 'Position and zoom')} icon={<SlidersHorizontal />}>
         <div className="flex flex-col gap-3">
           <StudioSlider
-            label="水平偏移 X"
+            label={t('水平偏移 X', 'Horizontal offset X')}
             value={viewport.panX}
             min={-PAN_LIMIT}
             max={PAN_LIMIT}
@@ -253,7 +255,7 @@ export function ViewportPanel({ store, ctx, visible }: { store: ViewportStore; c
             onChange={v => store.commit({ ...viewport, panX: v })}
           />
           <StudioSlider
-            label="垂直偏移 Y"
+            label={t('垂直偏移 Y', 'Vertical offset Y')}
             value={viewport.panY}
             min={-PAN_LIMIT}
             max={PAN_LIMIT}
@@ -263,7 +265,7 @@ export function ViewportPanel({ store, ctx, visible }: { store: ViewportStore; c
             onChange={v => store.commit({ ...viewport, panY: v })}
           />
           <StudioSlider
-            label="缩放倍率"
+            label={t('缩放倍率', 'Zoom')}
             value={viewport.zoom}
             min={MIN_ZOOM}
             max={MAX_ZOOM}
@@ -276,26 +278,26 @@ export function ViewportPanel({ store, ctx, visible }: { store: ViewportStore; c
       </StudioCard>
 
       <StudioCard
-        title="OBS 浏览器源"
+        title={t('OBS 浏览器源', 'OBS browser sources')}
         icon={<Layers className="w-3.5 h-3.5" />}
-        hint="在 OBS 中分别添加舞台和字幕，独立调整位置与层级。"
+        hint={t('在 OBS 中分别添加舞台和字幕，独立调整位置与层级。', 'Add the stage and subtitles to OBS separately to position and layer them independently.')}
       >
-        {copyError && <p role="alert" className="text-rose-300 text-xs">复制失败，请手动复制 <code className="select-all break-all">{copyError}</code></p>}
+        {copyError && <p role="alert" className="text-rose-300 text-xs">{t('复制失败，请手动复制', 'Copy failed. Copy manually.')} <code className="select-all break-all">{copyError}</code></p>}
         <div className="flex flex-col gap-2">
           <div className="flex items-center justify-between gap-2 rounded-lg bg-studio-well border border-white/[0.07] px-2.5 py-2">
             <div className="min-w-0">
-              <div className="text-[11px] font-medium text-slate-300">Live2D 舞台</div>
+              <div className="text-[11px] font-medium text-slate-300">{t('Live2D 舞台', 'Live2D stage')}</div>
               <div className="font-mono text-[10.5px] text-slate-500 truncate">{stageObsUrl}</div>
             </div>
             <StudioButton size="xs" onClick={() => copyUrl('stage', stageObsUrl)}>
               {copiedKey === 'stage' ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-              <span>{copiedKey === 'stage' ? '已复制' : '复制'}</span>
+              <span>{copiedKey === 'stage' ? t('已复制', 'Copied') : t('复制', 'Copy')}</span>
             </StudioButton>
           </div>
 
           <div className="flex items-center justify-between gap-2 rounded-lg bg-studio-well border border-white/[0.07] px-2.5 py-2">
             <div className="min-w-0">
-              <div className="text-[11px] font-medium text-slate-300">透明字幕</div>
+              <div className="text-[11px] font-medium text-slate-300">{t('透明字幕', 'Transparent subtitles')}</div>
               <div className="font-mono text-[10.5px] text-slate-500 truncate">{subtitleObsUrl}</div>
             </div>
             <div className="flex items-center gap-1 shrink-0">
@@ -305,12 +307,12 @@ export function ViewportPanel({ store, ctx, visible }: { store: ViewportStore; c
                 ) : (
                   <Copy className="w-3 h-3" />
                 )}
-                <span>{copiedKey === 'subtitle' ? '已复制' : '复制'}</span>
+                <span>{copiedKey === 'subtitle' ? t('已复制', 'Copied') : t('复制', 'Copy')}</span>
               </StudioButton>
               <StudioButton
                 size="xs"
                 variant="ghost"
-                title="新标签页预览独立字幕"
+                title={t('新标签页预览独立字幕', 'Preview subtitles in a new tab')}
                 onClick={() => window.open(`${subtitleObsUrl}?preview=1`, '_blank', 'noopener,noreferrer')}
               >
                 <ExternalLink className="w-3 h-3" />
