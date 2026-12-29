@@ -14,7 +14,7 @@ import type { PluginCapability, PluginHostFrame } from '../contracts/plugin'
 import { buildManagedKernelArgs, buildRelaunchArgs, parseDesktopArgs } from '../desktop/cli.mjs'
 import { parseLaunchArgs } from '../server/config-source.mjs'
 import { normalizePluginChat } from '../server/input/published'
-import { ExternalEvents } from '../server/ExternalEvents'
+import { ExternalEvents, externalTokens } from '../server/ExternalEvents'
 import { Metrics } from '../server/Metrics'
 import { loadPluginConfig, PluginHost } from '../server/PluginHost'
 import { StandaloneWSServer } from '../server/StandaloneWSServer'
@@ -1334,6 +1334,38 @@ test('event observers and filters get projected input, never raw UID or mutable 
   assert.deepEqual(host.modelTools(), [])
 })
 
+test('V2 filters skip only over-limit rewrites in manifest order and preserve the input identity', { timeout: 10_000 }, async t => {
+  const { root, configPath, load } = await hostFixture(t, ['event.filter'], [
+    "if (frame.type === 'hello') input.first = frame.id === 'fixture'",
+    sendReady,
+    "if (frame.type === 'event.filter') send({type:'event.result', requestId:frame.requestId, action:'replace', text:input.first?'＠主\\u200b播 请问':'请问'})",
+  ])
+  await writeFile(join(root, 'second.json'), JSON.stringify({
+    id: 'second', apiVersion: 1, entry: 'plugin.mjs', permissions: ['event.filter'],
+  }))
+  await writeFile(configPath, JSON.stringify({
+    plugins: ['plugin.json', 'second.json'].map(manifest => ({ manifest, grant: ['event.filter'] })),
+  }))
+  const host = await load()
+  try {
+    host.start()
+    await until(() => host.status().plugins.filter(p => p.state === 'ready').length === 2)
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const rules = makeDummyConfig()
+    const input = makeEvent({ source: 'external:test', text: 'original', tags: ['chat'] })
+    for (const [maxPriority, text] of ['original', '请问', '@主播 请问'].entries()) {
+      const tokens = externalTokens('', JSON.stringify({ test: 'x'.repeat(32) }),
+        JSON.stringify([{ source: 'test', room: 'r', grants: ['chat.publish'], maxPriority }]))
+      const ingress = new ExternalEvents(tokens, rules, () => assert.fail('no second delivery'))
+      const result = await completeFilter(host.beforeEvent(input, rules, false, undefined, ingress.allowRewrite(input)))
+      assert.deepEqual(result, { ...input, text, tags: [['chat'], ['chat', 'keyword'], ['chat', 'mention', 'keyword']][maxPriority] })
+    }
+  } finally {
+    t.mock.timers.reset()
+    await host.close()
+  }
+})
+
 test('a V1 burst preserves gift filter decisions on both sides of the burst', { timeout: 10_000 }, async t => {
   const { host, metrics } = await hostFixture(t, ['event.filter'], [
     sendReady,
@@ -1348,7 +1380,8 @@ test('a V1 burst preserves gift filter decisions on both sides of the burst', { 
   window.onActivity(() => false, undefined, (event, reason) => {
     if (event.tags.includes('gift')) gifts.push(event.id + ':' + reason)
   })
-  const ingress = new ExternalEvents(new Map(), config, event => window.accept(event))
+  const tokens = externalTokens(JSON.stringify({ a: 'a'.repeat(32), b: 'b'.repeat(32) }))
+  const ingress = new ExternalEvents(tokens, config, event => window.accept(event))
   // One synchronous burst before the worker can reply. Leave 16 RPCs for local inputs.
   window.accept(makeEvent({ id: 'before', tags: ['gift'] }))
   for (let i = 0; i < 14; i++) window.accept(makeEvent({ id: 'local' + i }))

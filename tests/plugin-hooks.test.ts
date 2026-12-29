@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { WorldEvent } from '../contracts/index'
+import type { ExternalSourceStatus } from '../contracts/externalSources'
 import { buildLookup } from '../plugins/meme-wiki/lookup.mjs'
 import { ExternalEvents, externalTokens } from '../server/ExternalEvents'
 import { Metrics } from '../server/Metrics'
@@ -426,6 +427,134 @@ test('tool manifest allowlist and argument contract prevent ungranted or invalid
   assert.throws(() => malformed.selection([]), /invalid tool/)
 })
 
+async function externalServer(t: TestContext, ingress: ExternalEvents, metrics: Metrics) {
+  const server = new StandaloneWSServer({
+    settings: baseSettings, token: 'boot', metrics, onCommand: async () => {},
+    voices: [], modelUrl: '', externalEvents: ingress,
+    getDiagnostics: () => ({
+      llm: 'idle', tts: { ready: false, pid: 0, restarts: 0 },
+      device: { ready: false, pid: 0, bufferedMs: null, underruns: 0 },
+      input: { source: 'web', state: 'disabled', pending: 0, drops: {} },
+      memory: { lastSavedAt: null, pending: false, failures: 0 },
+    }),
+  })
+  await server.listen(0)
+  t.after(() => server.close())
+  const origin = 'http://127.0.0.1:' + server.boundPort
+  const { sessionToken } = await (await fetch(origin + '/session', { method: 'POST', body: 'boot' })).json()
+  const diagnostics = origin + '/metrics?diagnostics=1'
+  const sources = async (): Promise<ExternalSourceStatus[]> => (await (await fetch(diagnostics, {
+    headers: { authorization: 'Bearer ' + sessionToken },
+  })).json()).externalSources
+  return { server, origin, sessionToken, diagnostics, sources }
+}
+
+const binding = { source: 'studio-a', room: '123456', grants: ['chat.publish'], maxPriority: 1 }
+const v2Chat = { schemaVersion: 2, source: binding.source, type: 'chat', roomId: binding.room, ts: 1, eventId: 'm-7',
+  payload: { viewerId: '42', nickname: ' Alex ', text: '  请问  ' } }
+
+test('external V2 binds credentials and rooms once across both versions', () => {
+  const key = 'a'.repeat(40)
+  const keys = JSON.stringify({ [binding.source]: key })
+  const rules = JSON.stringify([binding])
+  assert.deepEqual(sanitizeChildEnv({ Vtuber_Event_Tokens_V2: keys, VTUBER_EVENT_SOURCES_v2: rules, OK: '1' }), { OK: '1' })
+  for (const patch of [{ room: '' }, { room: '*' }, { room: ['123'] }, { room: 123 }, { rooms: [] },
+    { grants: ['gift.publish'] }, { grants: ['chat.publish', 'chat.publish'] }, { maxPriority: 6 },
+    { maxPriority: 0.5 }, { maxPriority: undefined }, { platform: 'test' }, { trustLevel: 1 }])
+    assert.throws(() => externalTokens('', keys, JSON.stringify([{ ...binding, ...patch }])))
+  for (const [old, tokens, policy] of [
+    ['', '', rules], ['', keys, ''], ['', keys, '{}'], ['', keys, '['], ['', keys, JSON.stringify([binding, binding])],
+    [keys, keys.replaceAll(key, 'b'.repeat(40)), rules], [JSON.stringify({ legacy: key }), keys, rules],
+    ['', JSON.stringify({ other: key }), rules],
+  ]) assert.throws(() => externalTokens(old, tokens, policy), error => !String(error).includes(key))
+  const v1 = (n: number) => JSON.stringify(Object.fromEntries(Array.from({ length: n },
+    (_, i) => ['src' + i, String(i).padStart(32, '0')])))
+  assert.equal(externalTokens(v1(31), keys, rules).size, 32)
+  assert.throws(() => externalTokens(v1(32), keys, rules))
+})
+
+test('external V2 checks version, source, capability and normalized rank before admission', async t => {
+  const a = 'a'.repeat(40), b = 'b'.repeat(40), c = 'c'.repeat(40)
+  const tokens = externalTokens(JSON.stringify({ old: a }), JSON.stringify({ 'studio-a': b, other: c }),
+    JSON.stringify([binding, { ...binding, source: 'other', grants: [], maxPriority: 5 }]))
+  const received: WorldEvent[] = []
+  const ingress = new ExternalEvents(tokens, makeDummyConfig(), e => received.push(e))
+  const { origin, sources, server } = await externalServer(t, ingress, new Metrics())
+  const post = async (body: unknown, key = b, version = 2, mime = 'application/json') =>
+    (await fetch(origin + '/v' + version + '/events', { method: 'POST', body: JSON.stringify(body),
+      headers: { authorization: 'Bearer ' + key, 'content-type': mime } })).status
+  const initial = await sources()
+  assert.deepEqual(initial.map(r => r.source), ['old', 'studio-a', 'other'])
+  assert.equal((await fetch(origin + '/v2/events')).status, 405)
+  assert.equal(await post(v2Chat, a, 2, 'text/plain'), 403)
+  assert.equal(await post(v2Chat, b, 1), 403)
+  assert.deepEqual(await sources(), initial)
+  assert.equal(await post(v2Chat, b, 2, 'text/plain'), 415)
+  assert.equal(await post('x'.repeat(65536)), 413)
+  const denied = { ...v2Chat, source: 'other', payload: {} }
+  assert.equal(await post(denied, c), 403)
+  assert.equal(await post({ ...denied, type: 'gift' }, c), 422)
+  assert.equal(await post({ ...v2Chat, type: 'message_delete' }), 422)
+  for (const patch of [{ schemaVersion: 1 }, { source: undefined }, { roomId: 123456 }, { roomId: '*' },
+    { eventId: 'x'.repeat(97) }, { eventId: 9 }, { ts: 0 }, { priority: 1 }, { verified: true }, { payload: [] }])
+    assert.equal(await post({ ...v2Chat, ...patch }), 400)
+  for (const patch of [{ text: ' ' }, { nickname: ' ' }, { viewerId: 42 }, { messageId: 'alias' }, { tags: [] }])
+    assert.equal(await post({ ...v2Chat, payload: { ...v2Chat.payload, ...patch } }), 400)
+  assert.equal(await post({ ...v2Chat, type: 'gift', roomId: '0123456' }), 403)
+  assert.equal(await post(denied), 403)
+  assert.equal(await post({ ...v2Chat, payload: { ...v2Chat.payload, text: '请问 ＠主\u200b播' } }), 403)
+  assert.deepEqual((await sources()).map(r => r.lastRejected?.status), [undefined, 403, 422])
+  assert.equal(received.length, 0)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    assert.equal(await post(v2Chat), 202)
+    assert.equal(await post(v2Chat), 202)
+    assert.equal(await post(v2Chat), 429)
+    assert.equal(await post({ ...v2Chat, type: 'gift' }), 422)
+  } finally { t.mock.timers.reset() }
+  const digest = '7fcb899ed4582faf04a279c340d145b95b4000bcc14be05a12d996079e4aa0bf'
+  assert.deepEqual(received[0], { source: 'external:studio-a', id: 'external:studio-a:v2:' + digest,
+    ts: 1, nickname: 'Alex', text: '请问', tags: ['chat', 'keyword'], uid: 'external:studio-a:42', intensity: 0.2 })
+  assert.deepEqual(received[1], received[0])
+  server.beginShutdown()
+  assert.equal(await post({}), 503)
+  assert.equal(received.length, 2)
+  const legacy = new ExternalEvents(externalTokens(JSON.stringify({ 'studio-a': a })), makeDummyConfig(), e => received.push(e))
+  assert.equal(legacy.submit('studio-a', JSON.stringify({ schemaVersion: 1, source: 'studio-a', ts: 2,
+    type: 'chat', payload: { ...v2Chat.payload, messageId: digest } })), 202)
+  assert.equal(received[2].uid, received[0].uid)
+  assert.equal(received[2].id, 'external:studio-a::' + digest)
+})
+
+test('external V2 rejects malformed UTF-8 before admission and leaves V1 decoding unchanged', async t => {
+  const a = 'a'.repeat(40), b = 'b'.repeat(40)
+  const tokens = externalTokens(JSON.stringify({ old: a }), JSON.stringify({ 'studio-a': b }), JSON.stringify([binding]))
+  const received: string[] = []
+  const ingress = new ExternalEvents(tokens, makeDummyConfig(), e => received.push(e.text))
+  const { origin, sources, server } = await externalServer(t, ingress, new Metrics())
+  const post = async (body: BodyInit, version = 2) =>
+    (await fetch(origin + '/v' + version + '/events', { method: 'POST', body,
+      headers: { authorization: 'Bearer ' + (version === 2 ? b : a), 'content-type': 'application/json; charset=utf-8' } })).status
+  const payload = { viewerId: '42', nickname: 'Alex', text: 'café' }
+  const json = JSON.stringify({ ...v2Chat, payload })
+  const malformed = Buffer.from(json, 'latin1')
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    assert.equal(await post(malformed), 400)
+    assert.deepEqual((await sources()).map(r => r.lastRejected?.status), [undefined, 400])
+    assert.deepEqual(received, [])
+    assert.equal(await post(json), 202)
+    assert.equal(await post(json.replace('é', '\ufffd')), 202)
+    assert.equal(await post(malformed), 400)
+  } finally { t.mock.timers.reset() }
+  const legacy = { schemaVersion: 1, source: 'old', type: 'chat', ts: 1, payload: { ...payload, messageId: 'm' } }
+  assert.equal(await post(Buffer.from(JSON.stringify(legacy), 'latin1'), 1), 202)
+  assert.deepEqual(received, ['café', 'caf\ufffd', 'caf\ufffd'])
+  server.beginShutdown()
+  assert.equal(await post(malformed), 503)
+  assert.equal(await post(Buffer.alloc(65537, 0xff)), 413)
+})
+
 test('external event input binds tokens to sources, only accepts normalized chat, and cannot access operator APIs', async t => {
   const received: WorldEvent[] = []
   const token = 'a'.repeat(40)
@@ -440,21 +569,9 @@ test('external event input binds tokens to sources, only accepts normalized chat
   t.after(() => window.close())
   const ingress = new ExternalEvents(externalTokens(JSON.stringify({ one: token, two: other })),
     config, e => { received.push(e); window.accept(e) })
-  const server = new StandaloneWSServer({
-    settings: baseSettings, token: 'boot', metrics, onCommand: async () => {},
-    voices: [], modelUrl: '', externalEvents: ingress,
-    getDiagnostics: () => ({
-      llm: 'idle', tts: { ready: false, pid: 0, restarts: 0 },
-      device: { ready: false, pid: 0, bufferedMs: null, underruns: 0 },
-      input: { source: 'web', state: 'disabled', pending: 0, drops: {} },
-      memory: { lastSavedAt: null, pending: false, failures: 0 },
-    }),
-  })
-  await server.listen(0)
-  t.after(() => server.close())
-  const origin = 'http://127.0.0.1:' + server.boundPort
+  const { server, origin, sessionToken, diagnostics, sources } = await externalServer(t, ingress, metrics)
+  assert.equal((await fetch(origin + '/v2/events')).status, 404)
   const endpoint = origin + '/v1/events'
-  const { sessionToken } = await (await fetch(origin + '/session', { method: 'POST', body: 'boot' })).json()
   const payload = { messageId: 'm1', viewerId: 'v1', nickname: ' Name ', text: '  Ａ  ＠主播  ' }
   const started = Date.now()
   const data = { schemaVersion: 1, source: 'one', type: 'chat', ts: 1, payload }
@@ -462,10 +579,6 @@ test('external event input binds tokens to sources, only accepts normalized chat
     method: 'POST', headers: { authorization: 'Bearer ' + key, 'content-type': mime },
     body: JSON.stringify(body),
   })).status
-  const diagnostics = origin + '/metrics?diagnostics=1'
-  const sources = async () => (await (await fetch(diagnostics, {
-    headers: { authorization: 'Bearer ' + sessionToken },
-  })).json()).externalSources
   assert.equal((await fetch(diagnostics, { headers: { authorization: 'Bearer ' + token } })).status, 403)
   assert.equal((await fetch(endpoint)).status, 405)
   assert.equal(await post(data, sessionToken), 403)
@@ -474,8 +587,8 @@ test('external event input binds tokens to sources, only accepts normalized chat
   assert.equal(await post(data, token, 'text/plain'), 415)
   assert.equal(await post(data, other), 403)
   const [one, two] = await sources()
-  assert.equal(one.lastRejected.status, 415)
-  assert.equal(two.lastRejected.status, 403)
+  assert.equal(one.lastRejected?.status, 415)
+  assert.equal(two.lastRejected?.status, 403)
   assert.equal(await post({ ...data, schemaVersion: 2 }), 400)
   assert.equal(await post({ ...data, source: undefined, other: 'one' }), 400)
   assert.equal(await post({ ...data, type: undefined, other: 'chat' }), 400)
@@ -504,9 +617,9 @@ test('external event input binds tokens to sources, only accepts normalized chat
   const beforeLimit = await sources()
   assert.equal(await post(next), 429)
   const limited = await sources()
-  assert.ok(beforeLimit[0].lastAcceptedAt >= started && beforeLimit[0].lastAcceptedAt <= Date.now())
+  assert.ok(beforeLimit[0].lastAcceptedAt! >= started && beforeLimit[0].lastAcceptedAt! <= Date.now())
   assert.equal(limited[0].lastAcceptedAt, beforeLimit[0].lastAcceptedAt)
-  assert.equal(limited[0].lastRejected.status, 429)
+  assert.equal(limited[0].lastRejected?.status, 429)
   assert.deepEqual(limited[1], beforeLimit[1])
   assert.equal(await post({ ...data, payload: { ...payload, text: ' ' } }), 400)
   assert.equal(await post({ ...data, type: 'sc' }), 422)
@@ -520,12 +633,12 @@ test('external event input binds tokens to sources, only accepts normalized chat
   t.mock.timers.tick(100)
   assert.equal(await post(next), 202)
   assert.equal(received[4].id, 'external:one::m2')
-  assert.equal((await sources())[0].lastRejected.status, 422)
+  assert.equal((await sources())[0].lastRejected?.status, 422)
   assert.equal(metrics.counters.get('drop.duplicate_id'), 2)
   t.mock.timers.reset()
   server.beginShutdown()
   assert.equal(await post(data), 503)
-  assert.equal((await sources())[0].lastRejected.status, 503)
+  assert.equal((await sources())[0].lastRejected?.status, 503)
   assert.equal(received.length, 5)
 })
 
@@ -755,10 +868,41 @@ function externalChat(source: string, id: number, viewer = id) {
     payload: { messageId: String(id), viewerId: String(viewer), nickname: 'viewer', text: 'chat' } })
 }
 
+test('external V2 shares one admission budget with V1 and does not enable V1 alone', async t => {
+  const policies = JSON.stringify(['c', 'd'].map(source => ({ ...binding, source })))
+  const keys = JSON.stringify({ c: 'c'.repeat(32), d: 'd'.repeat(32) })
+  const received: WorldEvent[] = []
+  const open = (v1: string) => externalServer(t, new ExternalEvents(externalTokens(v1, keys, policies),
+    makeDummyConfig(), e => received.push(e)), new Metrics())
+  const only = await open('')
+  assert.equal((await fetch(only.origin + '/v1/events')).status, 404)
+  const { origin } = await open(JSON.stringify({ a: 'a'.repeat(32), b: 'b'.repeat(32) }))
+  const send = async (source: string, i: number, credential = source) => {
+    const v1 = source === 'a' || source === 'b'
+    return (await fetch(origin + (v1 ? '/v1/events' : '/v2/events'), { method: 'POST',
+      headers: { authorization: 'Bearer ' + credential.repeat(32), 'content-type': 'application/json' },
+      body: v1 ? externalChat(source, i) : JSON.stringify({ ...v2Chat, source, eventId: String(i),
+        payload: { ...v2Chat.payload, viewerId: String(i) } }),
+    })).status
+  }
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    assert.equal(await send('c', 0, 'd'), 403) // Same room and grants, different authenticated source.
+    for (let i = 0; i < 8; i++) for (const source of 'acbd')
+      assert.equal(await send(source, i), i < 4 ? 202 : 429)
+    assert.equal(received.length, 16)
+    t.mock.timers.tick(99)
+    assert.equal(await send('d', 7), 429)
+    t.mock.timers.tick(1)
+    assert.equal(await send('d', 7), 202)
+  } finally { t.mock.timers.reset() }
+})
+
 test('external bursts share a ceiling and release individual slots without renewing on rejection', t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const received: string[] = []
-  const ingress = new ExternalEvents(new Map(), makeDummyConfig(), event => received.push(event.id))
+  const ingress = new ExternalEvents(externalTokens(JSON.stringify({ a: 'a'.repeat(32), b: 'b'.repeat(32), c: 'c'.repeat(32) })),
+    makeDummyConfig(), event => received.push(event.id))
   const send = (source: string, id: number) => ingress.submit(source, externalChat(source, id))
   assert.equal(send('a', 0), 202)
   t.mock.timers.tick(50)
@@ -780,7 +924,7 @@ test('external bursts share a ceiling and release individual slots without renew
 test('external admission covers synchronous reentry and releases on a failed handoff', t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   let calls = 0
-  const ingress = new ExternalEvents(new Map(), makeDummyConfig(), () => {
+  const ingress = new ExternalEvents(externalTokens(JSON.stringify({ a: 'a'.repeat(32) })), makeDummyConfig(), () => {
     if (++calls !== 1) return
     assert.equal(ingress.submit('a', externalChat('a', 2, 1)), 202)
     assert.equal(ingress.submit('a', externalChat('a', 3, 1)), 429)

@@ -1,3 +1,4 @@
+import { isUtf8 } from 'node:buffer'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { posix } from 'node:path'
@@ -139,7 +140,8 @@ export class HttpRoutes {
       return
     }
 
-    if (url.pathname === '/v1/events') return this.submitEvent(req, res)
+    if (url.pathname === '/v1/events') return this.submitEvent(req, res, 1)
+    if (url.pathname === '/v2/events') return this.submitEvent(req, res, 2)
     if (url.pathname.startsWith('/live2d/')) {
       await this.live2d.route(req, res, url.pathname, this.authorized(req), limit => this.readBytes(req, limit))
       return
@@ -176,11 +178,11 @@ export class HttpRoutes {
     await serveStatic(req, res, pathname, this.options.dev)
   }
 
-  private async submitEvent(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  private async submitEvent(req: IncomingMessage, res: ServerResponse, version: 1 | 2): Promise<void> {
     const ingress = this.options.externalEvents
-    if (!ingress) { res.writeHead(404).end(); return }
+    if (!ingress?.enabled(version)) { res.writeHead(404).end(); return }
     if (req.method !== 'POST') { res.writeHead(405, { Allow: 'POST' }).end(); return }
-    const source = ingress.authenticate(req.headers.authorization)
+    const source = ingress.authenticate(req.headers.authorization, version)
     if (source === null) { res.writeHead(403).end(); return }
     // Only authenticated HTTP outcomes belong to a source. Downstream filtering never revises them.
     const reply = (status: 202 | ExternalRejection) => {
@@ -193,9 +195,11 @@ export class HttpRoutes {
         notifyCount(this.options.metrics, `external.${source}.${status === 202 ? 'accepted' : 'limited'}`)
     }
     if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') return reply(415)
-    const body = await this.readBody(req, 64 * 1024)
+    const body = await this.readBytes(req, 64 * 1024)
     if (body === null) return reply(413)
-    reply(this.server.isShuttingDown() ? 503 : ingress.submit(source, body))
+    if (this.server.isShuttingDown()) return reply(503)
+    if (version === 2 && !isUtf8(body)) return reply(400)
+    reply(ingress.submit(source, body.toString('utf8')))
   }
 
   private async plugins(req: IncomingMessage, res: ServerResponse, admin: boolean): Promise<void> {

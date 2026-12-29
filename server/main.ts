@@ -79,7 +79,9 @@ const metrics = new Metrics()
 
 const modelRoots = modelAssetRoots(dev)
 await loadDotEnv()
-const eventTokens = replay === null ? externalTokens(process.env.VTUBER_EVENT_TOKENS) : new Map<string, Buffer>()
+const eventTokens = replay === null ? externalTokens(
+  process.env.VTUBER_EVENT_TOKENS, process.env.VTUBER_EVENT_TOKENS_V2, process.env.VTUBER_EVENT_SOURCES_V2,
+) : null
 const config = await loadConfig(options.get('--config'), explicitPort, danmakuSource)
 if (manifest) {
   const { verifyRuntime } = await import('./acceptanceManifest')
@@ -178,6 +180,7 @@ if (danmakuSource !== undefined) {
 let recorder: Recorder | null = null
 let hub: StandaloneWSServer | null = null
 const acceptEvent = (event: WorldEvent): void => turns.accept(event)
+const externalEvents = eventTokens?.size ? new ExternalEvents(eventTokens, config, acceptEvent) : null
 // Keep explicit manual access to an external host on a separate port.
 const blivechatHost = replay !== null || config.blivechatPort === config.port ? null : new BliveChatHostManager({
   executablePath: resolveBliveChatExecutable(config.blivechatExecutable, blivechatConfigPath),
@@ -262,7 +265,8 @@ const turns = createTurnSession({
   onMemoryChange: dirty => hub?.publish({ type: 'memory_dirty', ...dirty }, 'operator'),
   // Built-ins never subscribe to raw viewer events.
   beforeEvent: pluginsConfig !== undefined && pluginHost
-    ? (event, signal) => pluginHost.beforeEvent(event, config, replay !== null, signal) : undefined,
+    ? (event, signal) => pluginHost.beforeEvent(event, config, replay !== null, signal, externalEvents?.allowRewrite(event))
+    : undefined,
   plugins: replay === null ? pluginHost : null,
   tts,
   device,
@@ -311,7 +315,7 @@ hub = new StandaloneWSServer({
   getMemoryDirty: () => context.getDirtyPayload(),
   getOperatorStatus: () => coordinator.operatorStatus,
   pluginHost,
-  externalEvents: eventTokens.size ? new ExternalEvents(eventTokens, config, acceptEvent) : null,
+  externalEvents,
   getDiagnostics: () => {
     const source = inputManager.source
     const drops = Object.fromEntries([...metrics.counters].filter(([name]) =>
