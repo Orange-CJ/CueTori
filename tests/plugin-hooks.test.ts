@@ -505,6 +505,40 @@ test('external event input binds tokens to sources, only accepts normalized chat
   assert.equal(received.length, 5)
 })
 
+const twitchEnv = {
+  TWITCH_CLIENT_ID: 'client', TWITCH_READER_ID: '21', TWITCH_BROADCASTER_ID: '42',
+  TWITCH_ACCESS_TOKEN: 'fixture', CUETORI_EVENT_TOKEN: 'L'.repeat(40),
+}
+
+test('Twitch keeps refusal and rate limit decisions when the error body fails', async () => {
+  const { validate, readSettings, Refused, RateLimited } = await import('../tools/twitch/api')
+  for (const status of [400, 401, 403, 429]) {
+    const reset = Math.ceil(Date.now() / 1000) + 60
+    const body = new ReadableStream({ start(controller) { controller.error(Error('lost body')) } })
+    const response = new Response(body, { status, headers: { 'Ratelimit-Reset': String(reset) } })
+    await assert.rejects(validate(readSettings(twitchEnv), async () => response, new AbortController().signal),
+      error => status === 429 ? error instanceof RateLimited && error.waitMs > 50_000 :
+        error instanceof Refused && error.message === 'Twitch HTTP ' + status)
+  }
+})
+
+test('Twitch measures 429 from the response Date and falls back to the local clock', async t => {
+  const { validate, readSettings, RateLimited } = await import('../tools/twitch/api')
+  const local = Date.UTC(2026, 0, 1)
+  t.mock.method(Date, 'now', () => local)
+  for (const [base, date] of [
+    [local - 55_000, new Date(local - 55_000).toUTCString()],
+    [local + 1_800_000, new Date(local + 1_800_000).toUTCString()],
+    [local, undefined], [local, 'invalid'],
+  ] as const) {
+    const headers = new Headers({ 'Ratelimit-Reset': String(base / 1000 + 60) })
+    if (date) headers.set('Date', date)
+    const limited = async () => new Response(null, { status: 429, headers })
+    await assert.rejects(validate(readSettings(twitchEnv), limited, t.signal),
+      error => error instanceof RateLimited && error.waitMs === 60_000)
+  }
+})
+
 function externalChat(source: string, id: number, viewer = id) {
   return JSON.stringify({ schemaVersion: 1, source, type: 'chat', ts: id + 1,
     payload: { messageId: String(id), viewerId: String(viewer), nickname: 'viewer', text: 'chat' } })
