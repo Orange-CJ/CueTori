@@ -6,7 +6,7 @@ import {
   ViewerHistory, expiryAt, priority,
   strongerMessage, type PaidReply, type ChatCandidates,
 } from './ReplyCandidates'
-import { errorMessage, normalizeEventId, notify, notifyCount, notifyTrace, type BeforeEvent, type FilterResult } from './types'
+import { errorMessage, normalizeEventId, notify, notifyCount, notifyTrace, type BeforeEvent, type FilterDecision, type FilterResult } from './types'
 
 export interface WindowBatch {
   id: string
@@ -31,6 +31,7 @@ interface PendingInput {
   original: WorldEvent
   arrived: number
   result?: FilterResult | 'admitting'
+  onOverflow?: FilterDecision
 }
 
 // A viewer with several texts can contribute at most one. A single-text
@@ -159,6 +160,11 @@ export class Window {
       slot.result = event
       return this.drainFilters()
     }
+    if ('ready' in check) {
+      const { ready, decide } = check
+      slot.onOverflow = decide
+      check = ready.then(() => decide)
+    }
     if (!abort.signal.aborted) notifyTrace(this.metrics.traces, event, 'filter_start')
     const finish = (result: FilterResult) => {
       if (abort.signal.aborted) return
@@ -187,7 +193,7 @@ export class Window {
       const slot = this.filtering[0]
       if (slot.result === 'admitting') return // Only the outer call may close this batch.
       const overflow = slot.result === undefined && this.filtering.length > filterLimit
-      const decision = overflow ? slot.original : slot.result
+      const decision = overflow ? slot.onOverflow ?? slot.original : slot.result
       if (decision === undefined) break // A pending filter must not delay a due window.
       slot.result = 'admitting'
       try {
@@ -204,16 +210,17 @@ export class Window {
 
   private consumeFilter(slot: PendingInput, decision: FilterResult, overflow: boolean, prepare: PrepareWindow): void {
     const { original, arrived } = slot
-    if (overflow) {
-      notifyCount(this.metrics, 'plugin.filter.overflow')
-      notifyTrace(this.metrics.traces, original, 'filter_overflow')
-      slot.abort?.abort()
-    }
     let result: WorldEvent | null
     try {
-      result = typeof decision === 'function' ? decision() : decision
+      // Take the decision before cancelling outstanding work. A withdrawal cancels without taking it.
+      result = typeof decision === 'function' ? decision(overflow ? 'overflow' : 'complete') : decision
     } catch (error) {
       result = this.filterFailed(original, error)
+    }
+    if (overflow) {
+      slot.abort?.abort()
+      notifyCount(this.metrics, 'plugin.filter.overflow')
+      notifyTrace(this.metrics.traces, original, 'filter_overflow')
     }
     if (this.filtering[0] !== slot) return
     if (!result) {

@@ -3,9 +3,14 @@ import type { TurnDiagnostics, TurnTrace } from './turn/diagnostics'
 
 export type Submit = (event: Payload<ServerPayloads>, audience?: 'stage' | 'operator' | 'all') => void
 export type Prompt = readonly Message[]
-// An asynchronous filter can defer its decision until the input reaches the head of the FIFO.
-export type FilterResult = WorldEvent | null | (() => WorldEvent | null)
-export type BeforeEvent = (event: WorldEvent, signal: AbortSignal) => Promise<FilterResult> | undefined
+// A filter with partial results can be consumed synchronously at the head of a full FIFO.
+export type FilterDecision = (reason: 'complete' | 'overflow') => WorldEvent | null
+export interface FilterCheck {
+  ready: Promise<void>
+  decide: FilterDecision
+}
+export type FilterResult = WorldEvent | null | FilterDecision
+export type BeforeEvent = (event: WorldEvent, signal: AbortSignal) => Promise<FilterResult> | FilterCheck | undefined
 
 // Call before dispatch with a stable, opaque conversation key. False requires a fresh thread.
 export type AttachProviderSession = (session: object, reused: boolean) => boolean

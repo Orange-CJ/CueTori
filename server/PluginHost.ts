@@ -3,7 +3,7 @@ import { resolve } from 'node:path'
 import type { Payload, ServerPayloads, WorldEvent } from '../contracts/index'
 import { pluginApiVersion, pluginFeatureActions, pluginIdentifierPattern } from '../contracts/plugin'
 import type {
-  PluginAction, PluginAdminResult, PluginCapability, PluginChat, PluginEvent, PluginHostFrame, PluginSnapshot,
+  PluginAction, PluginAdminResult, PluginCapability, PluginChat, PluginEvent, PluginHostFrame, PluginResult, PluginSnapshot,
   PluginStageEvent, PluginStageFrame, PluginStatus,
 } from '../contracts/plugin'
 import type { ChatRules } from './input/chat'
@@ -16,7 +16,7 @@ import {
 } from './plugins/config'
 import type { ModelTool } from './turn/ModelCompletion'
 import { WorkerProcess } from './WorkerProcess'
-import { isRecord, normalizeEventId, notify } from './types'
+import { isRecord, normalizeEventId, notify, type FilterCheck } from './types'
 
 export { loadPluginConfig } from './plugins/config'
 
@@ -373,13 +373,15 @@ export class PluginHost {
   beforeEvent(
     input: WorldEvent, config: ChatRules, replay = false, signal?: AbortSignal,
     allowRewrite?: (tags: WorldEvent['tags']) => boolean,
-  ): Promise<() => WorldEvent | null> | undefined {
+  ): FilterCheck | undefined {
     if (this.closed || signal?.aborted) return
     const { source, id, ts, nickname, text, tags, intensity } = input
     // A Web SC may use an upstream token as its fallback business ID.
     const publicId = tags.includes('sc') ? createHash('sha256').update(id).digest('hex') : normalizeEventId(id)
     const event: PluginEvent = { source: source.slice(0, 64), id: publicId, ts, nickname, text, tags, intensity }
-    const filters = []
+    type Vote = { plugin: PluginInstance; run: PluginRun; reply?: PluginResult }
+    const votes: Vote[] = []
+    const pending = []
     for (const plugin of this.plugins) {
       const { run, granted } = plugin
       if (!run?.ready) continue
@@ -391,19 +393,21 @@ export class PluginHost {
         }
       }
       if (!replay && this.authorized(plugin, run, 'event.filter')) {
-        filters.push(run.rpc.request({ type: 'event.filter', event }, signal).then(result => ({ plugin, run, result })))
+        const vote: Vote = { plugin, run }
+        votes.push(vote)
+        pending.push(run.rpc.request({ type: 'event.filter', event }, signal, vote))
       }
     }
-    if (!filters.length) return
-    return Promise.all(filters).then(results => () => {
+    if (!votes.length) return
+    const decide: FilterCheck['decide'] = reason => {
       if (signal?.aborted) return null
       let replacement: WorldEvent | null = null
       let dropped = false
-      for (const { plugin, run, result } of results) {
-        if (result?.type !== 'event.result' || !this.authorized(plugin, run, 'event.filter')) continue
-        if (result.action === 'drop') dropped = true
-        if (result.action === 'replace') {
-          const rewritten = rewriteChat(input, result.text, config)
+      for (const { plugin, run, reply } of votes) {
+        if (reply?.type !== 'event.result' || !this.authorized(plugin, run, 'event.filter')) continue
+        if (reply.action === 'drop') dropped = true
+        if (reply.action === 'replace' && reason === 'complete') {
+          const rewritten = rewriteChat(input, reply.text, config)
           if (!rewritten || (allowRewrite && !allowRewrite(rewritten.tags)))
             this.options.count('plugin.' + plugin.id + '.event.filter.ignored')
           else replacement ??= rewritten
@@ -414,7 +418,8 @@ export class PluginHost {
         return null
       }
       return replacement ?? input
-    })
+    }
+    return { ready: Promise.all(pending).then(() => undefined), decide }
   }
 
   async references(input: WorldEvent, signal: AbortSignal): Promise<string[] | undefined> {

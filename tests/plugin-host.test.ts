@@ -494,7 +494,7 @@ test('Windows plugin jobs retire detached helpers on restart, disable, crash, st
     }
     await host.control('fixture', 'enable')
     const crashed = await generation()
-    await host.beforeEvent(makeEvent(), config)
+    await host.beforeEvent(makeEvent(), config)?.ready
     await retired(crashed)
     const restarted = await generation()
     await host.control('fixture', 'stop')
@@ -1068,6 +1068,12 @@ test('desktop CLI validates and forwards --plugins-config to the managed kernel'
   assert.ok(!buildManagedKernelArgs(parseDesktopArgs([]), 8787).includes('--plugins-config'))
 })
 
+async function completeFilter(filter: ReturnType<PluginHost['beforeEvent']>) {
+  assert.ok(filter)
+  await filter.ready
+  return filter.decide('complete')
+}
+
 test('event observers and filters get projected input, never raw UID or mutable paid metadata', { timeout: 10_000 }, async t => {
   const { host, frames, metrics } = await hostFixture(t, ['event.read', 'event.filter'], [
     sendReady,
@@ -1082,14 +1088,14 @@ test('event observers and filters get projected input, never raw UID or mutable 
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const config = makeDummyConfig()
   const chat = makeEvent()
-  assert.deepEqual((await host.beforeEvent(chat, config))?.(), {
+  assert.deepEqual(await completeFilter(host.beforeEvent(chat, config)), {
     ...chat, text: '@主播 请问', tags: ['chat', 'mention', 'keyword'],
   })
   for (const tag of ['gift', 'sc', 'guard'] as const) {
     const paid = makeEvent({ tags: [tag], id: 'bilibili:12345:upstream-' + tag })
-    assert.deepEqual((await host.beforeEvent(paid, config))?.(), paid)
+    assert.deepEqual(await completeFilter(host.beforeEvent(paid, config)), paid)
   }
-  assert.equal((await host.beforeEvent(makeEvent({ text: 'skip' }), config))?.(), null)
+  assert.equal(await completeFilter(host.beforeEvent(makeEvent({ text: 'skip' }), config)), null)
   assert.equal(metrics.counters.get('drop.plugin_filter'), 1)
   assert.equal(metrics.counters.get('plugin.fixture.event.filter.ignored'), 3)
   assert.equal(metrics.counters.has('plugin.fixture.event.filter.timeout'), false)
@@ -1139,6 +1145,97 @@ test('a V1 burst preserves gift filter decisions on both sides of the burst', { 
   assert.equal(queue.count, 0)
 })
 
+test('a filter FIFO overflow keeps an authorized drop and cancels the slower peer', { timeout: 10_000 }, async t => {
+  let replies = 0
+  const { root, configPath, load, metrics } = await hostFixture(t, ['event.filter'], [
+    "if (frame.type === 'hello') input.slow = frame.id === 'slow'",
+    sendReady,
+    "if (frame.type === 'event.filter' && !input.slow) send({type:'event.result', requestId:frame.requestId, action:'drop'})",
+  ], { sample: () => { replies++ } })
+  await writeFile(join(root, 'slow.json'), JSON.stringify({
+    id: 'slow', apiVersion: 1, entry: 'plugin.mjs', permissions: ['event.filter'],
+  }))
+  await writeFile(configPath, JSON.stringify({
+    plugins: ['plugin.json', 'slow.json'].map(manifest => ({ manifest, grant: ['event.filter'] })),
+  }))
+  const host = await load()
+  const { window, queue } = waitingWindow(metrics, (event, signal) =>
+    event.id === 'paid' ? host.beforeEvent(event, config, false, signal) : Promise.resolve(null))
+  const paid: string[] = []
+  window.onActivity(() => false, undefined, (event, reason) => {
+    if (event.id === 'paid') paid.push(reason)
+  })
+  try {
+    host.start()
+    await until(() => host.status().plugins.filter(p => p.state === 'ready').length === 2)
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    window.accept(makeEvent({ id: 'paid', tags: ['gift'] }))
+    await until(() => replies === 1)
+    for (let i = 0; i < 64; i++) window.accept(makeEvent({ id: 'next' + i }))
+    assert.deepEqual(paid, ['filtered'])
+    t.mock.timers.tick(40)
+    await delay(0)
+    window.flush()
+    assert.equal(queue.count, 0)
+    assert.deepEqual(paid, ['filtered'])
+    assert.equal(metrics.counters.get('drop.plugin_filter'), 1)
+    assert.equal(metrics.counters.get('plugin.filter.overflow'), 1)
+    assert.equal(metrics.counters.has('plugin.slow.event.filter.timeout'), false)
+  } finally {
+    t.mock.timers.reset()
+    window.close()
+    await host.close()
+  }
+})
+
+test('a drop in the same JSONL write as chat.publish survives a full filter FIFO', { timeout: 10_000 }, async t => {
+  let replies = 0
+  const { host, metrics } = await hostFixture(t, ['event.filter', 'chat.publish'], [
+    sendReady,
+    `if (frame.type === 'event.filter') {
+      const drop = { type: 'event.result', requestId: frame.requestId, action: 'drop' }
+      if (frame.event.id === 'paid') input.held = drop
+      else if (frame.event.id === 'last') {
+        process.stdout.write([drop, input.held, ${JSON.stringify(chat)}].map(x => JSON.stringify(x) + '\\n').join(''))
+      } else send(drop)
+    }`,
+  ], {
+    sample: () => { replies++ },
+    onChat(id, payload) {
+      window.accept(normalizePluginChat(payload, id, Date.now(), config)!)
+      return null
+    },
+  })
+  const { window, queue } = waitingWindow(metrics, (event, signal) => host.beforeEvent(event, config, false, signal))
+  t.after(() => window.close())
+  const paid: string[] = []
+  window.onActivity(() => false, undefined, (event, reason) => {
+    if (event.id === 'paid') paid.push(reason)
+  })
+  host.start()
+  await until(() => host.status().plugins[0].state === 'ready')
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    window.accept(makeEvent({ id: 'paid', tags: ['gift'] }))
+    // Hold the gift at the head but keep each batch below the RPC limit.
+    for (let i = 1; i <= 62; i++) {
+      window.accept(makeEvent({ id: 'other' + i }))
+      if (i % 16 === 0) await until(() => replies === i)
+    }
+    window.accept(makeEvent({ id: 'last' }))
+    await until(() => replies === 65)
+    window.flush()
+    assert.deepEqual(paid, ['filtered'])
+    assert.equal(queue.count, 0)
+    assert.equal(metrics.counters.get('drop.plugin_filter'), 65)
+    assert.equal(metrics.counters.get('plugin.filter.overflow'), 1)
+    assert.equal(metrics.counters.has('plugin.fixture.event.filter.busy'), false)
+    assert.equal(metrics.counters.has('plugin.fixture.reply.unmatched'), false)
+  } finally {
+    t.mock.timers.reset()
+  }
+})
+
 test('hooks have a bounded wait, reject wrong/late replies and release pending calls on stop', { timeout: 10_000 }, async t => {
   const { host, frames, metrics } = await hostFixture(t, ['event.filter', 'context.provide'], [
     sendReady,
@@ -1165,7 +1262,7 @@ test('hooks have a bounded wait, reject wrong/late replies and release pending c
   const event = makeEvent()
   const filter = host.beforeEvent(event, config)
   expire('event.filter')
-  assert.deepEqual((await filter)?.(), event)
+  assert.deepEqual(await completeFilter(filter), event)
   const lookup = (text: string) => host.references(makeEvent({ text }), new AbortController().signal)
   assert.deepEqual(await lookup('bad'), [])
   assert.equal(metrics.counters.get('plugin.fixture.context.request.invalid'), 1)
@@ -1211,26 +1308,34 @@ test('RPC backpressure does not accumulate stale requests or let one reply satis
   assert.equal(samples, 1)
 })
 
-test('deliver rewrites only while authorized, including a completed filter waiting in the FIFO', async t => {
-  const { host } = await hostFixture(t, ['event.filter'], [sendReady])
+test('deliver rewrites only while authorized, including a completed filter waiting in the FIFO', { timeout: 10_000 }, async t => {
+  let replies = 0
+  const { host } = await hostFixture(t, ['event.filter'], [
+    sendReady,
+    "if (frame.type === 'event.filter') send({type:'event.result', requestId:frame.requestId, action:'replace', text:'＠主播 hello'})",
+  ], { sample: () => { replies++ } })
   host.start()
   await until(() => host.status().plugins[0].state === 'ready')
-  t.mock.method(PluginRPC.prototype, 'request', async () =>
-    ({ type: 'event.result', action: 'replace', text: '＠主播 hello' }))
   const config = makeDummyConfig()
   const original = makeEvent({ id: 'second', text: 'original' })
-  const limited = await host.beforeEvent(original, config, false, undefined, tags => !tags.includes('mention'))
-  assert.equal(limited?.(), original)
-  const rewritten = (await host.beforeEvent(original, config))?.()
-  assert.equal(rewritten?.id, original.id)
-  assert.ok(rewritten?.tags.includes('mention'))
-
   const hold = deferred()
   const { window, queue } = waitingWindow(undefined, (event, signal) => event.id === 'first'
     ? hold.promise.then(() => null) : host.beforeEvent(event, config, false, signal))
-  window.accept(makeEvent({ id: 'first' }))
-  window.accept(original)
-  await delay(0)
+  t.after(() => window.close())
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    const limited = host.beforeEvent(original, config, false, undefined, tags => !tags.includes('mention'))
+    assert.equal(await completeFilter(limited), original)
+    const rewritten = await completeFilter(host.beforeEvent(original, config))
+    assert.equal(rewritten?.id, original.id)
+    assert.ok(rewritten?.tags.includes('mention'))
+
+    window.accept(makeEvent({ id: 'first' }))
+    window.accept(original)
+    await until(() => replies === 3)
+  } finally {
+    t.mock.timers.reset()
+  }
   assert.equal(await host.control('fixture', 'stop'), 'ok')
   hold.resolve()
   await delay(0)
