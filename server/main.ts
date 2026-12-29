@@ -468,7 +468,7 @@ try {
           !('id' in command) || typeof command.id !== 'number' || !Number.isSafeInteger(command.id) ||
           !('action' in command) || (command.action !== 'prepare' && command.action !== 'resume' && command.action !== 'check') || closing) return
       const id = command.id
-      void vts.changeModel(command.action, coordinator).catch(() => {
+      void vts.changeModel(command.action, () => coordinator.holdSpeech()).catch(() => {
         console.error('vts.change_failed')
         return 'lost'
       }).then(result => {

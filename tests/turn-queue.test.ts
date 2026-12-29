@@ -48,11 +48,11 @@ test('a model hold during manual reply wins even with a filler stop outstanding'
   await c.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
   window.flush()
   const id = c.operatorStatus.waiting[0].id
-  let hold: Promise<void> | undefined
+  let hold: Promise<() => void> | undefined
   const note = metrics.traces.note.bind(metrics.traces)
   t.mock.method(metrics.traces, 'note', (...args: Parameters<typeof note>) => {
     note(...args)
-    if (args[1] === 'reply') hold = c.holdForModelChange()
+    if (args[1] === 'reply') hold = c.holdSpeech()
   })
   await c.handleCommand({ type: 'QUEUE_CONTROL', op: 'reply', id, requestId: 'r' })
   stop.resolve()
@@ -136,7 +136,10 @@ test('model change holds the queue through cutoff, keeps paid work and restores 
   t.after(() => gate.resolve())
   assert.ok(c.canTriggerFiller('intro'))
   let settled = false
-  const stopping = c.holdForModelChange().then(() => { settled = true })
+  const stopping = c.holdSpeech().then(release => {
+    settled = true
+    return release
+  })
   turn.window.accept(makeEvent({ tags: ['sc'] }))
   turn.window.flush()
   const [item] = c.operatorStatus.waiting
@@ -149,14 +152,16 @@ test('model change holds the queue through cutoff, keeps paid work and restores 
   assert.equal(turn.events.filter(e => e.type === 'ack' && !e.ok).length, 3)
   assert.equal(settled, false)
   gate.resolve()
-  await stopping
+  const release = await stopping
   assert.equal(c.operatorStatus.waiting[0].id, item.id)
   const done = once(turn.notices, 'speak_done', { signal: AbortSignal.timeout(3000) })
-  c.resumeAfterModelChange()
+  release()
   assert.equal((await done)[0].id, item.id)
   await c.handleCommand({ type: 'QUEUE_CONTROL', requestId: 'pause', op: 'pause' })
-  await c.holdForModelChange()
-  c.resumeAfterModelChange()
+  const second = await c.holdSpeech()
+  release()
+  await assert.rejects(c.holdSpeech(), /unavailable/)
+  second()
   assert.equal(c.operatorStatus.paused, true)
 })
 
@@ -168,13 +173,24 @@ test('model change waits for filler cutoff even when an outstanding run fails fi
   assert.ok(c.canTriggerFiller('intro'))
   Object.assign(c, { activeRun: Promise.reject(Error('run failed')) })
   let settled = false
-  const stopped = assert.rejects(c.holdForModelChange(), /run failed/).then(() => { settled = true })
+  const stopped = assert.rejects(c.holdSpeech(), /run failed/).then(() => { settled = true })
   await new Promise(done => setImmediate(done))
   assert.equal(settled, false)
   gate.resolve()
   await stopped
-  c.resumeAfterModelChange()
   assert.equal(c.operatorStatus.paused, false)
+})
+
+test('model hold cannot be granted after close during filler cutoff', async t => {
+  const gate = deferred()
+  const device = { ready: true, filler: () => true, async submit() {}, async end() {}, cutoff: () => gate.promise }
+  const { coordinator: c } = await setupTurn(t, () => assert.fail(), { device })
+  assert.ok(c.canTriggerFiller('intro'))
+  const hold = c.holdSpeech()
+  c.close()
+  gate.resolve()
+  await assert.rejects(hold, /Speech hold unavailable/)
+  assert.equal(c['speechHeld'], false)
 })
 
 test('model change rejects a replacement device even with a reused PID', async t => {
@@ -182,8 +198,7 @@ test('model change rejects a replacement device even with a reused PID', async t
     async submit() {}, async end() {}, async cutoff() { this.generation++ } }
   const { coordinator: c } = await setupTurn(t, () => assert.fail(), { device })
   assert.ok(c.canTriggerFiller('intro'))
-  await assert.rejects(c.holdForModelChange(), /device changed/)
-  c.resumeAfterModelChange()
+  await assert.rejects(c.holdSpeech(), /device changed/)
   assert.equal(c.operatorStatus.paused, false)
 })
 

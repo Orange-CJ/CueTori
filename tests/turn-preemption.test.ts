@@ -100,13 +100,14 @@ for (const [cause, stop, keep] of [
   window.accept(makeEvent({ id: 'B' }))
   window.flush()
   assert.equal(c.pendingCount, 1)
+  let release: (() => void) | undefined
   const actions = {
     revoke: () => c.revokeEvents(['B']),
     skip: () => c.handleCommand({ type: 'QUEUE_CONTROL', op: 'skip', id: c.operatorStatus.waiting[0].id, requestId: 'skip' }),
     expiry: () => { now += 15_000 },
     clear: () => c.handleCommand({ type: 'BARGE_IN', scope: 'all', requestId: 'all' }),
     shutdown: () => c.close(),
-    'model change': () => c.holdForModelChange(),
+    'model change': async () => { release = await c.holdSpeech() },
     backoff: () => { Object.assign(c, { mutedUntil: now + 1000 }) },
   }
   await actions[cause]()
@@ -116,7 +117,8 @@ for (const [cause, stop, keep] of [
   assert.equal(requests, 1)
   assert.equal(c.pendingCount, keep ? 1 : 0)
   if (cause === 'model change') {
-    c.resumeAfterModelChange()
+    assert.ok(release)
+    release()
     assert.equal(c.operatorStatus.paused, true)
     await resume()
   } else if (cause === 'backoff') {

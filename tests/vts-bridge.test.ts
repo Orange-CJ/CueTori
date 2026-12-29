@@ -148,6 +148,61 @@ test('bridge shutdown keeps the previous exit until a replacement confirms ready
   }
 })
 
+test('model change loses the bridge before or after dispatch of prepare', async t => {
+  const { dir } = await fixture(t)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const send = t.mock.fn()
+  const mock = t.mock.method(childProcess, 'spawn', () =>
+    Object.assign(new EventEmitter(), { connected: true, send }))
+  syncBuiltinESMExports()
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports() })
+  for (const phase of ['waiting', 'timed out', 'sent']) {
+    const renderer = await VtsRenderer.load(dir, 1)
+    renderer.start()
+    send.mock.resetCalls()
+    const child = mock.mock.calls.at(-1)!.result!
+    child.emit('message', { state: 'ready' })
+    const gate = deferred()
+    const release = t.mock.fn(() => {})
+    const result = renderer.changeModel('prepare', async () => { await gate.promise; return release })
+    if (phase === 'timed out') {
+      t.mock.timers.tick(4000)
+      assert.equal(await result, 'audio')
+    }
+    if (phase === 'sent') {
+      gate.resolve()
+      await new Promise(done => setImmediate(done))
+    }
+    child.emit('exit', 1, null)
+    gate.resolve()
+    assert.equal(await result, phase === 'timed out' ? 'audio' : 'lost')
+    await new Promise(done => setImmediate(done))
+    assert.equal(send.mock.callCount(), phase === 'sent' ? 1 : 0)
+    assert.equal(release.mock.callCount(), phase === 'sent' ? 0 : 1)
+    assert.equal(renderer.status.state, phase === 'sent' ? 'unconfirmed' : 'error')
+    await renderer.close()
+  }
+})
+
+test('model change rechecks readiness after cutoff even with IPC connected', async t => {
+  const { dir } = await fixture(t)
+  for (const state of ['offline', 'connecting']) {
+    const renderer = await VtsRenderer.load(dir, 1)
+    const send = t.mock.fn((_action: string, done: (error: Error) => void) => done(Error('unexpected dispatch')))
+    Object.assign(renderer, { child: { connected: true, send }, workerStatus: { state: 'ready' } })
+    const gate = deferred()
+    const release = t.mock.fn(() => {})
+    const result = renderer.changeModel('prepare', async () => { await gate.promise; return release })
+    Object.assign(renderer, { workerStatus: { state } })
+    gate.resolve()
+    assert.equal(await result, 'busy')
+    assert.equal(send.mock.callCount(), 0)
+    assert.equal(release.mock.callCount(), 1)
+    assert.equal(renderer.status.state, state)
+    await renderer.close()
+  }
+})
+
 test('model change timeout keeps admission closed until cutoff settles and never parks late', async t => {
   const { dir } = await fixture(t)
   t.mock.timers.enable({ apis: ['setTimeout'] })
@@ -156,24 +211,23 @@ test('model change timeout keeps admission closed until cutoff settles and never
     const send = t.mock.fn()
     Object.assign(renderer, { child: { connected: true, send }, workerStatus: { state: 'ready' } })
     const gate = deferred()
-    const speech = {
-      holdForModelChange: t.mock.fn(async () => {
-        await gate.promise
-        if (outcome !== 'success') throw Error('late device change')
-      }),
-      resumeAfterModelChange: t.mock.fn(),
-    }
-    const result = renderer.changeModel('prepare', speech)
+    const release = t.mock.fn(() => {})
+    const hold = t.mock.fn(async () => {
+      await gate.promise
+      if (outcome !== 'success') throw Error('late device change')
+      return release
+    })
+    const result = renderer.changeModel('prepare', hold)
     t.mock.timers.tick(4000)
     assert.equal(await result, 'audio')
-    assert.equal(speech.resumeAfterModelChange.mock.callCount(), 0)
-    assert.equal(await renderer.changeModel('prepare', speech), 'busy')
-    assert.equal(speech.holdForModelChange.mock.callCount(), 1)
+    assert.equal(release.mock.callCount(), 0)
+    assert.equal(await renderer.changeModel('prepare', hold), 'busy')
+    assert.equal(hold.mock.callCount(), 1)
     if (outcome === 'shutdown') await renderer.close()
     gate.resolve()
     await new Promise(done => setImmediate(done))
     assert.equal(send.mock.callCount(), 0)
-    assert.equal(speech.resumeAfterModelChange.mock.callCount(), outcome === 'shutdown' ? 0 : 1)
+    assert.equal(release.mock.callCount(), outcome === 'success' ? 1 : 0)
     if (outcome !== 'shutdown') assert.equal(renderer.status.state, 'ready')
     await renderer.close()
   }
@@ -427,7 +481,8 @@ test('preparing a model change releases owned inputs, parks, and only resumes on
     if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ ...req, messageType: type + 'Response', data }))
   }))
   const renderer = await VtsRenderer.load(dir, stage.boundPort)
-  const speech = { holdForModelChange: t.mock.fn(async () => {}), resumeAfterModelChange: t.mock.fn(() => {}) }
+  const release = t.mock.fn(() => {})
+  const hold = t.mock.fn(async () => release)
   renderer.start()
   try {
     const deadline = AbortSignal.timeout(5500)
@@ -435,31 +490,33 @@ test('preparing a model change releases owned inputs, parks, and only resumes on
       deadline.throwIfAborted()
       await new Promise(done => setTimeout(done, 20))
     }
-    assert.equal(await renderer.changeModel('check', speech), 'busy')
-    const pending = renderer.changeModel('prepare', speech)
-    assert.equal(await renderer.changeModel('prepare', speech), 'busy')
+    assert.equal(await renderer.changeModel('check', hold), 'busy')
+    const pending = renderer.changeModel('prepare', hold)
+    assert.equal(await renderer.changeModel('prepare', hold), 'busy')
     assert.equal(await pending, 'prepared')
-    assert.equal(await renderer.changeModel('check', speech), 'prepared')
+    assert.equal(await renderer.changeModel('check', hold), 'prepared')
+    // The bridge sends its IPC reply independently of the peer's WebSocket close event.
+    for (const client of api.clients) await once(client, 'close', { signal: deadline })
     assert.equal(api.clients.size, 0)
     assert.deepEqual(inputs, { MouthOpen: 0, JawOpen: 0, MouthSmile: 0.5, CheekPuff: 0 })
     assert.equal(owned.active, false)
     const previous = writes
     stage.publish({ type: 'BARGE_IN', id: control.id, reason: 'operator' })
     model.modelID = 'same-name-different-id'
-    assert.notEqual(await renderer.changeModel('resume', speech), 'ready')
+    assert.notEqual(await renderer.changeModel('resume', hold), 'ready')
     assert.equal(writes, previous)
-    assert.equal(speech.resumeAfterModelChange.mock.callCount(), 0)
+    assert.equal(release.mock.callCount(), 0)
     model.modelID = 'first'
-    assert.equal(await renderer.changeModel('resume', speech), 'ready')
-    assert.equal(speech.resumeAfterModelChange.mock.callCount(), 1)
+    assert.equal(await renderer.changeModel('resume', async () => assert.fail('resume requested another hold')), 'ready')
+    assert.equal(release.mock.callCount(), 1)
     stale = true
-    assert.equal(await renderer.changeModel('prepare', speech), 'unconfirmed')
-    assert.equal(await renderer.changeModel('check', speech), 'busy')
+    assert.equal(await renderer.changeModel('prepare', hold), 'unconfirmed')
+    assert.equal(await renderer.changeModel('check', hold), 'busy')
     stale = false
     disconnect = true
-    assert.equal(await renderer.changeModel('resume', speech), 'unconfirmed')
-    assert.equal(speech.resumeAfterModelChange.mock.callCount(), 1)
-    assert.equal(speech.holdForModelChange.mock.callCount(), 2)
+    assert.equal(await renderer.changeModel('resume', hold), 'unconfirmed')
+    assert.equal(release.mock.callCount(), 1)
+    assert.equal(hold.mock.callCount(), 2)
     assert.equal(await renderer.close(), 'unconfirmed')
   } finally { await renderer.close() }
 })

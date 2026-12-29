@@ -37,7 +37,7 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
   private mutedUntil = 0
   private completionAuthBlocked = false
   private filler: PlaybackStream | null = null
-  private pausedBeforeModelChange?: boolean
+  private releaseHold?: () => void
   private pendingCutoff: Promise<boolean> | null = null
   private pendingWake?: { timer: ReturnType<typeof setTimeout>; backoff: boolean }
   private idleTimer: ReturnType<typeof setTimeout> | null = null
@@ -350,28 +350,35 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
     return results.every(result => result.status === 'fulfilled' && result.value !== false)
   }
 
-  // Pause admission before cutting the current turn. Keep queued items, expiry and revocation live.
-  async holdForModelChange(): Promise<void> {
-    if (this.shuttingDown || this.pausedBeforeModelChange !== undefined) throw Error('Speech hold unavailable')
+  // Only the caller that stopped the current turn can release this hold.
+  async holdSpeech(): Promise<() => void> {
+    if (this.shuttingDown || this.speechHeld) throw Error('Speech hold unavailable')
     const { device } = this.deps
     const cutting = this.active || this.local.busy || this.filler || this.pendingCutoff
     const generation = device.generation
-    this.pausedBeforeModelChange = this.queue.paused
+    const paused = this.queue.paused
+    const release = () => {
+      if (this.releaseHold !== release) return
+      this.releaseHold = undefined
+      if (this.shuttingDown) return
+      this.queue.setPaused(paused)
+      if (!paused) this.window.changed()
+      this.lastActivityAt = performance.now()
+      this.scheduleNextPending()
+    }
+    this.releaseHold = release
     this.queue.setPaused(true)
     this.clearIdleTimer()
-    const stopped = await this.waitForStop(this.activeRun, this.local.activeRun, this.operatorInterrupt(false))
-    if (!stopped) throw Error('Playback cutoff was not acknowledged')
-    // A successful cutoff must still belong to the original worker.
-    if (cutting && (!device.ready || device.generation !== generation)) throw Error('Audio device changed during cutoff')
-  }
-
-  resumeAfterModelChange(): void {
-    if (this.pausedBeforeModelChange === undefined) return
-    this.queue.setPaused(this.pausedBeforeModelChange)
-    this.pausedBeforeModelChange = undefined
-    if (!this.queue.paused) this.window?.changed?.()
-    this.lastActivityAt = performance.now()
-    this.scheduleNextPending()
+    try {
+      const stopped = await this.waitForStop(this.activeRun, this.local.activeRun, this.operatorInterrupt(false))
+      if (!stopped) throw Error('Playback cutoff was not acknowledged')
+      if (this.shuttingDown) throw Error('Speech hold unavailable')
+      if (cutting && (!device.ready || device.generation !== generation)) throw Error('Audio device changed during cutoff')
+      return release
+    } catch (error) {
+      release()
+      throw error
+    }
   }
 
   // Decide before taking a queued item, detaching a filler or changing the idle topic.
@@ -381,7 +388,7 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
     // Pending work still needs the pause and route checks before it can challenge a live turn.
     if (this.local.busy || (this.active && trigger !== 'pending' &&
         (trigger !== 'filler' || this.active.decision.id !== fillerId))) return 'busy'
-    if (this.pausedBeforeModelChange !== undefined || (this.queue.paused && trigger !== 'manual')) return 'paused'
+    if (this.speechHeld || (this.queue.paused && trigger !== 'manual')) return 'paused'
     if (trigger !== 'pending' && trigger !== 'manual' && this.pending) return 'pending'
     if (trigger === 'idle' && (!this.hub || !this.window || this.window.hasCandidates)) return 'viewer'
     if (trigger !== 'pending' && trigger !== 'window' && !this.hasReplySource) return 'no_key'
@@ -390,8 +397,8 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
   }
 
   protected controlQueue(action: QueueAction): string | null {
-    if (this.pausedBeforeModelChange !== undefined && (action.op === 'reply' || !('id' in action)))
-      return '换模期间已暂停播报，请先在 VTS 页恢复原档案或完成换模。'
+    if (this.speechHeld && (action.op === 'reply' || !('id' in action)))
+      return '播报已暂停，请先完成当前操作。'
     if (!('id' in action)) {
       const paused = action.op === 'pause'
       if (paused === this.queue.paused) return null
@@ -680,7 +687,7 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
   }
 
   protected tryLocal(id: string, text: string, voice: string, emotion: EmotionTag, demo: boolean): Promise<boolean> | null {
-    if (this.shuttingDown || this.pausedBeforeModelChange !== undefined || this.active || this.local.busy ||
+    if (this.shuttingDown || this.speechHeld || this.active || this.local.busy ||
         id === this.filler?.id || !this.deps.tts.ready || !this.deps.device.ready || !this.deps.voices.includes(voice)) return null
     return this.local.play(id, text, voice, emotion, demo)
   }
@@ -723,7 +730,7 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
 
   protected get localId() { return this.local.id }
   protected get busy() { return this.local.busy || this.active !== null }
-  protected get changingModel() { return this.pausedBeforeModelChange !== undefined }
+  protected get speechHeld() { return this.releaseHold !== undefined }
 
   protected stopDemo(id: string): Promise<boolean> | null {
     if (this.local.demoId !== id) return null

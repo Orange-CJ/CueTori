@@ -143,7 +143,7 @@ export class TurnRuntime extends TurnCoordinator<OperatorHub> {
       return reply(stopped, stopped ? '已打断' : '设备未确认停止')
     }
     if (this.shuttingDown) return reply(false, '内核正在关闭')
-    if (this.changingModel) return reply(false, '换模期间已暂停播报')
+    if (this.speechHeld) return reply(false, '播报已暂停，请先完成当前操作。')
     if (request.type === 'status') {
       return reply(
         this.deps.tts.ready && this.deps.device.ready,

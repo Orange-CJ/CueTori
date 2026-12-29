@@ -112,7 +112,7 @@ test(`filler cannot cross a device restart, active=${active}, stop=${stop}`, asy
     assert.ok(window.tryFiller(coordinator.operatorStatus.current!.id))
   }
   device.generation++
-  if (stop) await assert.rejects(coordinator.holdForModelChange(), /not acknowledged/)
+  if (stop) await assert.rejects(coordinator.holdSpeech(), /not acknowledged/)
   else {
     if (!active) window.flush()
     await coordinator.waitForActiveTurn()
@@ -127,15 +127,14 @@ test('model change requested during model abort shares the lost filler stop', as
   const { coordinator, window } = await setupTurn(t, req => req.resume(), { device })
   window.accept(makeEvent({ tags: ['sc'] }))
   window.flush()
-  let hold!: Promise<void>
-  coordinator['active']!.modelAbort.signal.addEventListener('abort', () => { hold = coordinator.holdForModelChange() })
+  let hold!: Promise<() => void>
+  coordinator['active']!.modelAbort.signal.addEventListener('abort', () => { hold = coordinator.holdSpeech() })
   device.generation++
   coordinator.interrupt('operator')
   await assert.rejects(hold, /not acknowledged/)
   assert.equal(cutoff.mock.callCount(), 0)
-  coordinator.resumeAfterModelChange()
-  await coordinator.holdForModelChange()
-  coordinator.resumeAfterModelChange()
+  const release = await coordinator.holdSpeech()
+  release()
 })
 
 test('a synchronous interrupt during filler start stops the claimed ID once', async t => {
