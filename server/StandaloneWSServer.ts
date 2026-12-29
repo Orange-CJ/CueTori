@@ -8,7 +8,7 @@ import { shutdownMs } from '../contracts/shutdown.mjs'
 import { tuning } from './config'
 import { decodeControl } from './transport/control'
 import { HttpRoutes, type HttpOptions } from './transport/HttpRoutes'
-import { isRecord } from './types'
+import { isRecord, notify, readDiagnostic } from './types'
 
 export { decodeControl, decodeStageState } from './transport/control'
 
@@ -98,7 +98,10 @@ export class StandaloneWSServer {
     this.settings = settings
     this.stageState = stageState
     this.blivechatHost = blivechatHost
-    this.options = { ...required, demo, llmModel, onStageReady, getMemoryDirty, getOperatorStatus, getVtsStatus, getDiagnostics, pluginHost, externalEvents, ttsLabel, desktopToken, dev, blivechatAvailable, onStageEvent }
+    this.options = { ...required, demo, llmModel, onStageReady, getMemoryDirty, getOperatorStatus,
+      // A status read failure must not look like a switch to the native renderer.
+      getVtsStatus: getVtsStatus && (() => readDiagnostic('ws.vts_status', getVtsStatus) ?? { state: 'error' }),
+      getDiagnostics, pluginHost, externalEvents, ttsLabel, desktopToken, dev, blivechatAvailable, onStageEvent }
     this.routes = new HttpRoutes(this.options, token, {
       stageSnapshot: () => this.stageSnapshot(),
       obsConnections: () => [...this.clients].filter(([ws, state]) => state.obs && ws.readyState === WebSocket.OPEN).length,
@@ -372,16 +375,18 @@ export class StandaloneWSServer {
     ]
   }
   private send(client: WebSocket, event: Payload<ServerPayloads>): void {
-    const state = this.clients.get(client)
-    if (state === undefined) return
-    if (client.readyState !== WebSocket.OPEN) return
-    if (client.bufferedAmount > initial.slowClientBytes) {
-      this.options.metrics.count('ws.slow_client')
-      client.terminate()
-      return
-    }
-    const now = Date.now()
-    client.send(JSON.stringify({ ...event, seq: ++state.seq, sentAt: now, t_server: now }))
+    notify('ws.send', () => {
+      const state = this.clients.get(client)
+      if (state === undefined) return
+      if (client.readyState !== WebSocket.OPEN) return
+      if (client.bufferedAmount > initial.slowClientBytes) {
+        this.options.metrics.count('ws.slow_client')
+        client.terminate()
+        return
+      }
+      const now = Date.now()
+      return client.send(JSON.stringify({ ...event, seq: ++state.seq, sentAt: now, t_server: now }))
+    })
   }
   publish(event: Payload<ServerPayloads>, audience: 'stage' | 'operator' | 'all' = 'all'): void {
     // Operator commands also publish health between ticks. A missing vts means a switch back to Core.
@@ -391,12 +396,14 @@ export class StandaloneWSServer {
       (event.type === 'control' && event.reasoning_chunk !== undefined) ||
       event.type === 'settings' ||
       event.type === 'operator_status' ||
+      event.type === 'memory_snapshot' ||
+      event.type === 'memory_dirty' ||
       event.type === 'metrics' ||
       event.type === 'ack'
     )
       audience = 'operator'
-    if (audience !== 'operator') {
-      let forwardStageEvent = true
+    let forwardStageEvent = audience !== 'operator'
+    if (forwardStageEvent) {
       if (event.type === 'STATE_THINKING') this.stageThinkingId = event.id
       else if (
         (event.type === 'THINKING_END' || event.type === 'speech_start' || event.type === 'playback_start' ||
@@ -453,16 +460,11 @@ export class StandaloneWSServer {
           this.stageTurn = null
         }
       }
-      if (forwardStageEvent) {
-        try {
-          this.options.onStageEvent(event)
-        } catch (error) {
-          console.error('ws.stage_event', String(error))
-        }
-      }
     }
     for (const [client, state] of this.clients)
       if (audience === 'all' || audience === state.role) this.send(client, event)
+    // A local subscription can publish a cutoff synchronously. Send its cause first.
+    if (forwardStageEvent) notify('ws.stage_event', () => this.options.onStageEvent(event))
   }
   private recordShutdownWriteError(error: unknown): void {
     if (!this.shuttingDown) return

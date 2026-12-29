@@ -11,7 +11,7 @@ import { Metrics } from '../server/Metrics'
 import { TurnRuntime } from '../server/TurnRuntime'
 import { baseSettings, makeDummyConfig, makeEvent } from './fixtures'
 import { writeDelta, finishStream, useTestKey } from './fixtures/sse'
-import { firstSentence, samples, deferred, setupTurn } from './fixtures/turn'
+import { failFirstSpeechSetup, firstSentence, samples, deferred, setupTurn } from './fixtures/turn'
 
 for (const [source, at, empty] of [
   ['live', 'metrics', true], ['demo', 'speak_done', true], ['live', 'speak_done', false],
@@ -207,11 +207,11 @@ for (const demo of [false, true]) for (const setupFails of [false, true]) {
     const errors = t.mock.method(console, 'error', () => {})
     const reported: unknown[] = []
     const { notices, coordinator, metrics, events } = await setupTurn(t, () => assert.fail('unexpected model request'), {
+      tts: setupFails ? failFirstSpeechSetup() : undefined,
       observe(source, event) {
         if (source === 'demo' && event.type === 'error') reported.push(event.message)
       },
     })
-    if (setupFails) notices.once('control', () => { throw Error('setup failure') })
     notices.once('speak_done', () => { throw Error('completion failure') })
     if (demo) {
       await coordinator.handleDemo({ type: 'speak', text: firstSentence, emotion: 'neutral' })
@@ -381,15 +381,14 @@ for (const demo of [false, true]) for (const phase of ['control', 'speak_done'] 
       throw new Error('local notification failed')
     })
     const playback = coordinator.playLocal('local', firstSentence, 'bench', 'neutral', demo)
-    if (phase === 'control') await assert.rejects(playback, /local notification failed/)
-    else assert.equal(await playback, true)
+    assert.equal(await playback, true)
     await new Promise<void>(resolve => setImmediate(resolve))
     assert.ok(released)
     await coordinator.waitForActiveTurn()
     assert.equal(coordinator.operatorStatus.busy, false)
     assert.deepEqual(coordinator.operatorStatus.recentPaid.map(r => r.outcome), ['replied'])
     assert.equal(turn.deviceCalls.includes('cutoff'), false)
-    assert.deepEqual(turn.events.flatMap(e => e.type === 'speak_done' ? [e.ok] : []), [phase === 'speak_done', true])
+    assert.deepEqual(turn.events.flatMap(e => e.type === 'speak_done' ? [e.ok] : []), [true, true])
   })
 }
 
@@ -446,14 +445,14 @@ for (const demo of [false, true]) for (const failure of ['empty', 'setup']) {
   test(`local ${failure} failure waits for the filler to stop, demo=${demo}`, async t => {
     const stop = deferred()
     t.after(stop.resolve)
-    const { coordinator, events, notices } = await setupTurn(t, () => assert.fail('unexpected model request'), {
+    const { coordinator, events } = await setupTurn(t, () => assert.fail('unexpected model request'), {
+      tts: failure === 'setup' ? failFirstSpeechSetup() : undefined,
       device: {
         ready: true, pid: 1, filler: () => true, async cutoff() { await stop.promise },
         async submit() { assert.fail('empty audio') }, async end() { assert.fail('empty audio') },
       },
       async *synthesize() {},
     })
-    if (failure === 'setup') notices.once('control', () => { throw new Error('setup failed') })
     assert.ok(coordinator.canTriggerFiller('intro'))
     const play = demo
       ? coordinator.handleDemo({ type: 'speak', text: firstSentence, emotion: 'neutral' })

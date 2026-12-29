@@ -16,6 +16,20 @@ export const secondSentence = '今天我们聊点新的。'
 export const longSentence = '欢迎你来到直播间，今晚我们先和大家打个招呼，再一起聊聊最近发生的趣事。'
 export const samples = samplePcm
 
+// Fail pipeline construction once, without relying on a stage listener throwing.
+export function failFirstSpeechSetup(): CoordinatorDeps['tts'] {
+  let fail = true
+  return {
+    ready: true, productionRtf: 1,
+    get firstBufferSec() {
+      if (!fail) return 0
+      fail = false
+      throw Error('setup failure')
+    },
+    async *synthesize() { yield { samples, sampleRate: audioFormat.sampleRate } },
+  }
+}
+
 export function deferred() {
   let resolve!: () => void
   const promise = new Promise<void>(done => { resolve = done })

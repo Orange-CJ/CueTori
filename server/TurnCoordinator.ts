@@ -230,14 +230,13 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
 
   private emitSpeakDone(result: ServerPayloads['speak_done']): void {
     if (result.ok) this.deps.metrics.faults.delete('tts_sentence')
-    notify('turn.speak_done', () => this.emit({ type: 'speak_done', ...result }))
+    this.emit({ type: 'speak_done', ...result })
   }
 
   emit = (event: Payload<ServerPayloads>, audience: 'stage' | 'operator' | 'all' = 'all'): void => {
-    const published = this.hub.publish(event, audience)
+    notify('turn.' + event.type, () => this.hub.publish(event, audience))
     this.deps.observe('hub', { ...event })
     if (event.type === 'playback_start') this.local.publishDemoCaption(event.id)
-    return published
   }
 
   canTriggerFiller = (id: string): boolean => {
@@ -297,7 +296,7 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
       if (turn.playback.isReleased) return
       if (reason === 'operator' && !turn.revoked)
         notifyTrace(this.deps.metrics.traces, turn.decision.selected, reason)
-      notify('turn.interrupt', () => this.emit({ type: 'BARGE_IN', id: turn.decision.id, reason }))
+      this.emit({ type: 'BARGE_IN', id: turn.decision.id, reason })
       return
     }
     if (reason === 'operator' && this.filler) this.stopFiller(this.filler.id, reason)
@@ -317,7 +316,7 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
     this.pendingCutoff = cutoff
     return () => {
       send()
-      notify('filler.interrupt', () => this.emit({ type: 'BARGE_IN', id, reason }))
+      this.emit({ type: 'BARGE_IN', id, reason })
     }
   }
 

@@ -21,6 +21,8 @@
 
 接口以 [contracts](contracts/index.ts) 为准。变更事件时同时检查发送方、角色权限、重连快照和前端订阅者。换模型时需要同时验证本机试用、正式提交、失败回退和晚到的 OBS 快照。
 
+- 独立的 Live2D 和 PNG 舞台、OBS 浏览器源与 [VTS 桥接](tools/vts-bridge/README.md)使用只读舞台连接。浏览器控制台内嵌的舞台与面板共用操作员连接。客户端只把思考正文交给思考面板，不转发给舞台或字幕。记忆和操作员回执只发给操作员。订阅者异常按连接隔离，连接、重连快照和页面就绪都不参与播放结算。
+
 [控制台标志](web/src/components/CueTori.tsx)与舞台口型共用设备回报的播放时间戳和包络。两瓣粉羽按 RMS 电平变化，使用独立的 [EnvelopePlayer](web/src/EnvelopePlayer.ts) 读取帧，避免消耗舞台的口型帧。
 
 ## 实例、权限和数据

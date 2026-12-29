@@ -9,7 +9,7 @@ import { WorkerProcess } from '../server/WorkerProcess'
 import { TurnTextStream } from '../server/TurnTextStream'
 import { baseSettings, makeDummyConfig, makeEvent } from './fixtures'
 import { writeDelta, finishStream } from './fixtures/sse'
-import { firstSentence, secondSentence, longSentence, samples, deferred, setupTurn } from './fixtures/turn'
+import { failFirstSpeechSetup, firstSentence, secondSentence, longSentence, samples, deferred, setupTurn } from './fixtures/turn'
 
 for (const fault of ['disabled', 'throw', 'reject']) test('paid settlement survives diagnostics: ' + fault, async t => {
   const logs = t.mock.method(console, 'error', () => {})
@@ -39,7 +39,29 @@ for (const fault of ['disabled', 'throw', 'reject']) test('paid settlement survi
   assert.equal(logs.mock.callCount() > 0, fault !== 'disabled')
 })
 
-for (const preempt of [false, true]) test('failed initial control releases the paid turn, preempt=' + preempt, async t => {
+for (const failure of ['throw', 'reject', 'pending']) test('stage publication cannot change paid settlement: ' + failure, async t => {
+  const errors = t.mock.method(console, 'error', () => {})
+  const turn = await setupTurn(t, (req, res) => {
+    req.resume()
+    writeDelta(res, firstSentence)
+    finishStream(res)
+  })
+  const hub = turn.coordinator['hub']
+  const publish = hub.publish.bind(hub)
+  hub.publish = (event, audience) => {
+    if (!['STATE_THINKING', 'control', 'segment_start'].includes(event.type)) return publish(event, audience)
+    if (failure === 'throw') throw Error('stage')
+    return failure === 'reject' ? Promise.reject(Error('stage')) : new Promise<void>(() => {})
+  }
+  assert.ok((await turn.start(makeEvent({ tags: ['sc'] }))).ok)
+  await turn.coordinator.waitForActiveTurn()
+  assert.deepEqual(turn.deviceCalls, ['submit', 'end', 'speak_done'])
+  assert.equal(turn.coordinator.operatorStatus.recentPaid[0].outcome, 'replied')
+  assert.equal(turn.context.getMemorySnapshot().pairs[0].said, firstSentence)
+  assert.equal(errors.mock.callCount() > 0, failure !== 'pending')
+})
+
+for (const preempt of [false, true]) test('failed pipeline setup releases the paid turn, preempt=' + preempt, async t => {
   const ack = deferred()
   const faults: unknown[] = []
   const turn = await setupTurn(t, (req, res) => {
@@ -48,12 +70,11 @@ for (const preempt of [false, true]) test('failed initial control releases the p
     finishStream(res)
   }, {
     cutoffAcknowledged: ack.promise,
+    tts: failFirstSpeechSetup(),
     observe(source, event) {
       if (source === 'turn' && event.type === 'error') faults.push(event.message)
     },
   })
-  // Fail the actual stage publication. A diagnostic observer is optional.
-  turn.notices.once('control', () => { throw Error('synthetic initial control failure') })
   turn.notices.once('speak_done', () => { throw Error('synthetic completion failure') })
   const { window, coordinator, metrics } = turn
   window.accept(makeEvent({ tags: ['gift'] }))
@@ -73,7 +94,7 @@ for (const preempt of [false, true]) test('failed initial control releases the p
   const { busy, recentPaid } = coordinator.operatorStatus
   assert.equal(busy, false)
   assert.equal(metrics.counters.get('turn.error'), 1)
-  assert.deepEqual(faults, ['Error: synthetic initial control failure'])
+  assert.deepEqual(faults, ['Error: setup failure'])
   assert.deepEqual(recentPaid.map(row => [row.kind, row.outcome, metrics.traces.read(row.id)?.outcome]),
     preempt ? [['gift', 'replied', 'replied'], ['sc', 'replied', 'replied']] : [['gift', 'failed', 'failed']])
   assert.deepEqual(turn.events.flatMap(e => e.type === 'speak_done' ? [e.ok] : []), preempt ? [false, true, true] : [false])
@@ -364,11 +385,10 @@ for (const split of [false, true]) for (const future of [false, true]) {
   })
 }
 
-test('a failed final caption cancels synthesis before late PCM can reach the device', async t => {
+test('a failed text flush cancels synthesis before late PCM can reach the device', async t => {
   const started = deferred()
   const release = deferred()
   let signal!: AbortSignal
-  let captions = 0
   const turn = await setupTurn(t, async (req, res) => {
     req.resume()
     writeDelta(res, firstSentence + secondSentence + '留在安全过滤器里的尾段')
@@ -383,9 +403,7 @@ test('a failed final caption cancels synthesis before late PCM can reach the dev
       yield { samples, sampleRate: audioFormat.sampleRate }
     },
   })
-  turn.notices.on('control', event => {
-    if (event.text_chunk && ++captions === 2) throw Error('synthetic final caption failure')
-  })
+  t.mock.method(TurnTextStream.prototype, 'finish', () => { throw Error('synthetic flush failure') })
   const completion = turn.start()
   await Promise.race([started.promise, completion])
   if (!signal.aborted) await once(signal, 'abort', { signal: AbortSignal.timeout(2000) })

@@ -459,6 +459,9 @@ test('StandaloneWSServer keeps memory commands and events operator-only', { time
   assert.deepEqual(operatorFrames.filter(frame => frame.type === 'memory_dirty').map(frame => frame.version),
     snapshots.map(frame => frame.version))
 
+  // Even an accidental default audience must keep memory out of stage delivery.
+  server.publish(snapshots[0])
+  server.publish({ type: 'memory_dirty', ...context.getDirtyPayload() })
   // This marker arrives after every preceding server frame on the stage connection.
   server.publish({ type: 'tick', at: 0 }, 'stage')
   for await (const [message] of stageMessages) {
@@ -533,6 +536,30 @@ test('StandaloneWSServer reassembles multi-byte Chinese UTF-8 split across HTTP 
   } finally {
     await server.close()
   }
+})
+
+test('stage subscribers are isolated and a nested cutoff follows its control', async t => {
+  const errors = t.mock.method(console, 'error', (..._args: unknown[]) => {})
+  const server = new StandaloneWSServer({
+    settings: baseSettings, token: 'test', metrics: new Metrics(), voices: [], modelUrl: '',
+    onCommand: async () => {},
+    onStageEvent(event) {
+      if (event.type !== 'control') return
+      server.publish({ type: 'BARGE_IN', id: event.id, reason: 'operator' })
+      return Promise.reject(Error('listener'))
+    },
+  })
+  const received: string[] = []
+  for (const send of [() => { throw Error('socket') }, (raw: string) => { received.push(JSON.parse(raw).type) }]) {
+    const client = { readyState: WebSocket.OPEN, bufferedAmount: 0, send } as WebSocket
+    server['clients'].set(client, { role: 'stage', obs: true, seq: 0 })
+  }
+  server.publish({ type: 'control', id: 'nested', emotion_tag: 'happy', text_chunk: 'hello',
+    ...baseSettings.mood_baseline, mood_baseline: baseSettings.mood_baseline, gaze_target: 'camera', half_life_ms: 1000 })
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.deepEqual(received, ['control', 'BARGE_IN'])
+  assert.deepEqual(server.stagePlaybackSnapshot(), [])
+  assert.deepEqual(errors.mock.calls.map(call => call.arguments[0]), ['ws.send', 'ws.send', 'ws.stage_event'])
 })
 
 test('StandaloneWSServer replays active playback to both roles and clears it on turn end', { timeout: 5000 }, async () => {
