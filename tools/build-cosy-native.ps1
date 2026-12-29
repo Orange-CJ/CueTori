@@ -6,7 +6,7 @@ if (-not $BuildRoot) { $BuildRoot = $workspace }
 $source = Join-Path $BuildRoot 'dependencies/cosyvoice-cpp'
 $ggml = Join-Path $workspace 'dependencies/cosy-ggml'
 $cuda = Join-Path $workspace 'dependencies/cuda-12.8'
-$patches = @('cosyvoice-stop-sync.patch', 'cosyvoice-sampler.patch', 'cosyvoice-stream-fill.patch') | ForEach-Object {
+$patches = @('cosyvoice-stop-sync.patch', 'cosyvoice-sampler.patch', 'cosyvoice-stream-fill.patch', 'cosyvoice-speech-text.patch') | ForEach-Object {
     Join-Path $workspace "workers/patches/$_"
 }
 $cmake = Join-Path $workspace '.venv/Lib/site-packages/cmake/data/bin/cmake.exe'

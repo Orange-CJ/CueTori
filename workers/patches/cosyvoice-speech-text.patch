@@ -1,0 +1,11 @@
+diff --git a/src/cosyvoice-tts.cpp b/src/cosyvoice-tts.cpp
+--- a/src/cosyvoice-tts.cpp
++++ b/src/cosyvoice-tts.cpp
+@@ -46,6 +46,7 @@
+ static inline bool strip_emoji(std::string_view text, std::string& result)
+ {
++    result.clear();
+     result.reserve(text.size());
+     bool removed = false;
+     bool prev_emoji = false;
+     std::size_t i = 0;

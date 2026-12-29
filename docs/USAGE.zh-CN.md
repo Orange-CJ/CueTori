@@ -67,12 +67,12 @@ npm run build
 
 首次构建请按[快速入门中的源码准备步骤](QUICKSTART.zh-CN.md#准备编译环境和源码)下载指定版本。下方列出升级和重新构建时需要核对的选项。
 
-从源码编译时需要 Git、MSVC x64 C++ 构建工具和 Windows SDK。将[固定版本](../THIRD_PARTY.md)的 cosyvoice.cpp、GGML、CUDA 12.8 分别放入 `dependencies/cosyvoice-cpp`、`dependencies/cosy-ggml`、`dependencies/cuda-12.8`。使用 Git 检出 cosyvoice.cpp 时还要初始化 PCRE2 子模块。请使用独立的干净目录。原生库构建会先校验再应用[停止同步](../workers/patches/cosyvoice-stop-sync.patch)、[重复采样修正](../workers/patches/cosyvoice-sampler.patch)和[流式静音过滤后补足语音](../workers/patches/cosyvoice-stream-fill.patch)三份补丁，已应用的会跳过。已有旧版防重复改动时，仅在匹配[升级补丁](../workers/patches/cosyvoice-sampler-upgrade.patch)后继续。
+从源码编译时需要 Git、MSVC x64 C++ 构建工具和 Windows SDK。将[固定版本](../THIRD_PARTY.md)的 cosyvoice.cpp、GGML、CUDA 12.8 分别放入 `dependencies/cosyvoice-cpp`、`dependencies/cosy-ggml`、`dependencies/cuda-12.8`。使用 Git 检出 cosyvoice.cpp 时还要初始化 PCRE2 子模块。请使用独立的干净目录。原生库构建会先校验再应用[停止同步](../workers/patches/cosyvoice-stop-sync.patch)、[重复采样修正](../workers/patches/cosyvoice-sampler.patch)、[流式静音过滤后补足语音](../workers/patches/cosyvoice-stream-fill.patch)和[逐句清空文本缓冲区](../workers/patches/cosyvoice-speech-text.patch)四份补丁，已应用的会跳过。已有旧版防重复改动时，仅在匹配[升级补丁](../workers/patches/cosyvoice-sampler-upgrade.patch)后继续。
 
 省略 `-CudaArch` 时，`build-cosy-native.ps1` 和 `build-candidate.ps1` 用 `nvidia-smi` 自动探测本机计算能力。探测失败、检测到不同架构的多张卡，或为另一台机器编译时，请按[目标显卡](https://developer.nvidia.com/cuda/gpus)手动指定，例如在原生库构建命令末尾加 `-CudaArch 89`。
 常见 GeForce RTX 30 系用 `86`，40 系用 `89`，50 系用 `120`。此参数只决定编译目标，运行时选卡用 `cosyBackend`。
 
-采样和静音过滤修正在 `cosyvoice.dll`，CUDA 预热在 Worker EXE，升级时两者都需重新构建。支持相关算子的 CUDA 后端会在 `ready` 前预热多种宽度的 Flash Attention 和 2–16 列的矩阵乘法，减少新长度的首句等待和播放中断音。缓存未填满时启动会更慢。开播前先等语音就绪，首声延迟从收到消息起算。
+采样、静音过滤和逐句清空文本缓冲区的修正在 `cosyvoice.dll`，CUDA 预热在 Worker EXE，升级时两者都需重新构建。支持相关算子的 CUDA 后端会在 `ready` 前预热多种宽度的 Flash Attention 和 2–16 列的矩阵乘法，减少新长度的首句等待和播放中断音。缓存未填满时启动会更慢。开播前先等语音就绪，首声延迟从收到消息起算。
 
 三个构建脚本会在写入补丁或编译前，分别列出当前目标缺少的工具和文件。原生库检查 Git、源码、PCRE2 和 CUDA，Worker 检查头文件和导入库，回环程序无需 Cosy 或 CUDA。脚本不会安装依赖或更改系统设置。
 

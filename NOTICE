@@ -6,8 +6,8 @@ cosyvoice.cpp 补丁
 
 Copyright (c) 2026 Lourdle
 
-workers/patches/ 下的四份 cosyvoice-*.patch 含上游代码的上下文和待替换片段。
-本项目的补丁调整了采样、停止同步和流式静音过滤后的语音补足逻辑。
+workers/patches/ 下的 cosyvoice-*.patch 含上游代码的上下文和待替换片段。
+本项目的补丁调整了采样、停止同步和流式静音过滤后的语音补足逻辑，并在每句处理前清空文本缓冲区。
 https://github.com/Lourdle/cosyvoice.cpp/tree/81a67997e6234adde2c302e29954d0972a26f83a
 MIT 许可见 LICENSES/cosyvoice.cpp-MIT.txt。
 
