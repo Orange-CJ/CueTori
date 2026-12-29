@@ -244,6 +244,45 @@ for (const hook of ['ended', 'speech_end']) test('playback ends before priority 
   assert.deepEqual(turn.coordinator.operatorStatus.recentPaid.map(p => p.outcome), ['replied'])
 })
 
+for (const loss of ['before', 'delayed', 'after']) test('device loss freezes the receipt before settlement: ' + loss, async t => {
+  const confirmed = loss === 'after'
+  const worker = Object.create(WorkerProcess.prototype)
+  worker.close = async () => {}
+  let now = 10_000
+  t.mock.method(performance, 'now', () => now)
+  t.mock.method(Date, 'now', () => 1_700_000_000_000 + now)
+  const sink = new DeviceSink(makeDummyConfig(), new Metrics(), () => {}, event => {
+    if (event.type === 'ended') void sink.close()
+  })
+  sink['worker'] = worker
+  await sink['receive'](worker, { type: 'ready' })
+  await sink['receive'](worker, { type: 'capacity', samples: 960 })
+  worker.send = async ({ type, id, index }: { type: string; id: string; index: number }) => {
+    if (type === 'submit')
+      await sink['receive'](worker, { type: 'played', id, index, ts: Date.now() + 200, latencyMs: 200 })
+    if (type === 'end') {
+      if (confirmed) {
+        now += 300
+        await sink['receive'](worker, { type: 'ended', id, ts: Date.now() })
+      } else if (loss === 'delayed') {
+        now += 500
+        await sink['receive'](worker, { type: 'error', message: 'disconnected', ts: Date.now() - 500 })
+      } else await sink.close()
+      now += 500
+    }
+  }
+  const turn = await setupTurn(t, (_, res) => {
+    writeDelta(res, firstSentence + '[emotion:sad]' + secondSentence)
+    finishStream(res)
+  }, { device: sink })
+  t.after(() => sink.close())
+  assert.equal((await turn.start(makeEvent({ tags: ['sc'] }))).ok, confirmed)
+  assert.equal(turn.sentences.length, 2)
+  assert.deepEqual(turn.context.getMemorySnapshot().pairs.map(p => [p.said, p.delivery]),
+    confirmed ? [[firstSentence + secondSentence, 'spoken']] : [['', 'unconfirmed']])
+  assert.equal(turn.coordinator.operatorStatus.recentPaid[0].outcome, confirmed ? 'replied' : 'failed')
+})
+
 test('an end reply after cutoff cannot confirm the tail sentence', async t => {
   const ending = deferred()
   const release = deferred()
@@ -279,6 +318,7 @@ for (const split of [false, true]) for (const future of [false, true]) {
     }, { times: 1 })
     let requests = 0
     let stops = 0
+    let played!: (id: string, ts: number, index?: number) => void
     const turn = await setupTurn(t, async (req, res) => {
       req.resume()
       if (++requests > 1) {
@@ -293,11 +333,12 @@ for (const split of [false, true]) for (const future of [false, true]) {
       res.end('data: [DONE]\n\n')
     }, {
       device: {
+        bindPlayback(callback) { played = callback },
         ready: true, pid: 0, filler: () => false, async end() {},
         async cutoff() { stops++; cutoff.resolve(); await ack.promise },
         async submit(_, { id, index }) {
           const ts = Date.now() + (index === 1 && future ? 10000 : -10)
-          turn.coordinator.notePlayback(id, ts, index)
+          played(id, ts, index)
           if (index === 1) second.resolve()
         },
       },
@@ -357,7 +398,20 @@ test('a failed final caption cancels synthesis before late PCM can reach the dev
   assert.deepEqual(turn.deviceCalls, ['speak_done'])
 })
 
+test('a synchronous stop at first PCM prevents the first device write', async t => {
+  const turn = await setupTurn(t, (_, res) => {
+    writeDelta(res, firstSentence)
+    finishStream(res)
+  })
+  turn.metrics.traces.note = (_, code) => {
+    if (code === 'submit') turn.coordinator.interrupt('operator')
+  }
+  assert.ok((await turn.start()).cancelled)
+  assert.deepEqual(turn.deviceCalls, ['cutoff', 'speak_done'])
+})
+
 test('operator latency distinguishes reasoning, first PCM, acceptance and the first scheduled playout', async t => {
+  let played!: (id: string, ts: number, index?: number) => void
   const turn = await setupTurn(t, (_, response) => {
     response.write('data: {"choices":[{"delta":{"reasoning_content":"thinking"}}]}\n\n')
     writeDelta(response, '[emotion:happy] ')
@@ -365,11 +419,12 @@ test('operator latency distinguishes reasoning, first PCM, acceptance and the fi
     finishStream(response)
   }, {
     device: {
+      bindPlayback(callback) { played = callback },
       ready: true, pid: 0, filler: () => false,
       async submit(_, sentence, _signal, written) {
         written!()
         for (const latencyMs of [50, 500]) {
-          turn.coordinator.notePlayback(sentence.id, Date.now() + latencyMs)
+          played(sentence.id, Date.now() + latencyMs)
         }
         return true
       },
@@ -467,16 +522,18 @@ test('device end confirms only successful TTS segments when one has no PCM', asy
 for (const traceFault of [false, true]) for (const future of [false, true])
 test(`interrupt only credits a preceding segment after playout, future=${future}, traceFault=${traceFault}`, async t => {
   const second = deferred()
+  let played!: (id: string, ts: number, index?: number) => void
   const turn = await setupTurn(t, (req, res) => {
     req.resume()
     writeDelta(res, '[emotion:happy]' + firstSentence + '[emotion:sad]' + secondSentence)
     finishStream(res)
   }, {
     device: {
+      bindPlayback(callback) { played = callback },
       ready: true, pid: 0, filler: () => false, async end() {}, async cutoff() {},
       async submit(_, { id, index }, signal) {
         const ts = Date.now() + (index === 1 && future ? 10000 : -10)
-        turn.coordinator.notePlayback(id, ts, index)
+        played(id, ts, index)
         if (index === 1) {
           // A stage-only projection must not confirm another sentence.
           turn.coordinator.emit({ type: 'playback_start', id, index: 2, ts: Date.now() - 10, latencyMs: 0 })

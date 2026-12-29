@@ -177,8 +177,9 @@ test('model change waits for filler cutoff even when an outstanding run fails fi
   assert.equal(c.operatorStatus.paused, false)
 })
 
-test('model change does not certify a cutoff completed by device replacement', async t => {
-  const device = { ready: true, pid: 1, filler: () => true, async submit() {}, async end() {}, async cutoff() { this.pid++ } }
+test('model change rejects a replacement device even with a reused PID', async t => {
+  const device = { ready: true, pid: 1, generation: 1, filler: () => true,
+    async submit() {}, async end() {}, async cutoff() { this.generation++ } }
   const { coordinator: c } = await setupTurn(t, () => assert.fail(), { device })
   assert.ok(c.canTriggerFiller('intro'))
   await assert.rejects(c.holdForModelChange(), /device changed/)

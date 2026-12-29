@@ -5,10 +5,15 @@ import { notify, notifyTrace } from './types'
 
 export interface PlaybackDevice {
   ready: boolean
-  pid: number
+  // Fixed devices need no generation. Replaceable devices fence old callbacks at the source.
+  readonly generation?: number
   filler(id: string): boolean
-  bindPlayback?(played: (id: string, ts: number, index?: number) => void): void
+  // Report starts only for submitted speech, never for filler. Report a lost stream
+  // in the local monotonic clock before releasing its playback gate.
+  bindPlayback?(played: (id: string, ts: number, index?: number) => void, lost: (id: string, at: number) => void): void
   cutoff(id: string): Promise<boolean | void>
+  // A successful return confirms a write even if cancellation raced the await.
+  // Signal partial writes immediately. Return false if no write was accepted.
   submit(chunk: AudioChunk, sentence: Sentence, signal: AbortSignal, onFirstWrite?: () => void): Promise<boolean | void>
   // A device that publishes end notifications must confirm the receipt first.
   end(id: string, onEnded: () => void): Promise<boolean | void>
@@ -25,18 +30,23 @@ async function stopDevice(device: PlaybackDevice, id: string): Promise<boolean> 
   return false
 }
 
+// Filler and speech with the same ID share one device generation, whichever starts first.
+export interface PlaybackStream { readonly id: string; generation?: number }
+
 // Reserve the acknowledgement before abort listeners or the device can re-enter a stop.
-export function prepareDeviceStop(device: PlaybackDevice, id: string) {
+export function prepareDeviceStop(device: PlaybackDevice, stream: PlaybackStream) {
+  const { id, generation = device.generation } = stream
   let confirm!: (result: Promise<boolean>) => void
   const result = new Promise<boolean>(resolve => { confirm = resolve })
-  return { result, send: () => confirm(stopDevice(device, id)) }
+  return { result, send: () => confirm(device.generation === generation ? stopDevice(device, id) : Promise.resolve(false)) }
 }
 
 /** One device stream per turn. Captions, reply credits and preview ACKs belong to the caller. */
 export class PlaybackSession {
   private stopping: Promise<boolean> | null = null
   private released = false
-  private cutoffAt = Infinity
+  readonly stream: PlaybackStream
+  private playoutUntil = Infinity
   private readonly starts = new Map<number, number>()
   firstPcm: number | null = null
   firstAccepted: number | null = null
@@ -44,12 +54,23 @@ export class PlaybackSession {
   ended = false
 
   constructor(
-    readonly id: string,
+    stream: string | PlaybackStream,
     private readonly device: PlaybackDevice,
     private readonly previousStop: Promise<boolean> | null = null,
     private readonly onStopped?: () => void,
     private readonly traces?: TurnTrace,
-  ) {}
+  ) {
+    this.stream = typeof stream === 'string' ? { id: stream } : stream
+  }
+
+  get id(): string { return this.stream.id }
+
+  private get sameDevice(): boolean {
+    return this.playoutUntil === Infinity && (this.stream.generation === undefined || this.stream.generation === this.device.generation)
+  }
+
+  // A delayed model tail or a subsequent stop cannot extend a disconnected stream.
+  limitPlayout(at: number): void { this.playoutUntil = Math.min(this.playoutUntil, at) }
 
   get cutoffResult(): Promise<boolean> | null { return this.stopping ?? this.previousStop }
   get stopped(): boolean { return this.stopping !== null }
@@ -66,9 +87,9 @@ export class PlaybackSession {
       cancel?.abort()
       return this.cutoffResult ?? Promise.resolve(true)
     }
-    this.cutoffAt = performance.now()
+    this.limitPlayout(performance.now())
     // A command needs both acknowledgements. Only this ID owns its speech_end.
-    const { result, send } = prepareDeviceStop(this.device, this.id)
+    const { result, send } = prepareDeviceStop(this.device, this.stream)
     this.stopping = this.previousStop
       ? Promise.all([this.previousStop, result]).then(([previous, current]) => previous && current)
       : result
@@ -83,7 +104,7 @@ export class PlaybackSession {
   }
 
   played(ts: number, index?: number): void {
-    if (!this.canCutoff || (index !== undefined && this.starts.has(index))) return
+    if (!this.canCutoff || !this.sameDevice || (index !== undefined && this.starts.has(index))) return
     const now = performance.now()
     // Device timestamps include the DAC delay and the frame's offset in the output buffer.
     const at = now + (ts - Date.now())
@@ -98,7 +119,7 @@ export class PlaybackSession {
     // sentence crossing the device clock confirms its predecessors, ended confirms the tail.
     if (this.ended) return pipeline.synthesizedBefore(Infinity)
     let before = 0
-    const until = Math.min(this.cutoffAt, performance.now())
+    const until = Math.min(this.playoutUntil, performance.now())
     for (const [index, at] of this.starts) if (at <= until) before = Math.max(before, index)
     return pipeline.synthesizedBefore(before)
   }
@@ -114,6 +135,10 @@ export class PlaybackSession {
     input: AsyncIterable<Sentence>,
     onFirstPcm?: (at: number) => void,
   ): Promise<boolean> {
+    const interrupted = () => {
+      pipeline.failure.throwIfAborted()
+      return pipeline.playbackSignal.aborted || this.stopped
+    }
     let previousStop = this.previousStop
     try {
       for await (const chunk of pipeline.run(input)) {
@@ -122,19 +147,20 @@ export class PlaybackSession {
           previousStop = null
           if (!stopped) return false
         }
-        pipeline.failure.throwIfAborted()
-        if (pipeline.playbackSignal.aborted || this.stopped) break
+        if (interrupted()) break
         if (!chunk.samples.length) continue
         if (this.firstPcm === null) {
+          this.stream.generation ??= this.device.generation
           this.firstPcm = performance.now()
           notifyTrace(this.traces, this.id, 'submit', { segmentIndex: chunk.sentence.index })
           onFirstPcm?.(this.firstPcm)
+          if (interrupted()) break // A trace or timing observer can stop this turn synchronously.
         }
+        if (!this.sameDevice) return false
         const accepted = await this.device.submit(chunk, chunk.sentence, pipeline.playbackSignal, this.accepted)
-        pipeline.failure.throwIfAborted()
-        if (pipeline.playbackSignal.aborted || this.stopped) break
-        if (accepted === false || !this.device.ready) return false
-        this.accepted()
+        if (accepted !== false) this.accepted()
+        if (interrupted()) break
+        if (accepted === false || !this.device.ready || !this.sameDevice) return false
       }
       return true
     } finally {
@@ -145,15 +171,21 @@ export class PlaybackSession {
 
   async finish(pipeline: TTSPipeline): Promise<boolean> {
     if (this.stopped || this.firstPcm === null || pipeline.playbackSignal.aborted) return false
-    const confirm = (ok: boolean) => {
-      if (!this.canCutoff || pipeline.playbackSignal.aborted) return
-      this.ended = ok
-      notifyTrace(this.traces, this.id, ok ? 'ended' : 'end_failed')
+    const confirm = () => {
+      if (!this.canCutoff || !this.sameDevice || pipeline.playbackSignal.aborted) return
+      this.ended = true
+      notifyTrace(this.traces, this.id, 'ended')
     }
-    const ended = await this.device.end(this.id, () => confirm(true))
-    // Devices without notifications may only return the receipt.
-    confirm(ended !== false)
+    if (this.sameDevice) {
+      const ended = await this.device.end(this.id, confirm)
+      // A device without notifications can return the receipt instead.
+      if (ended !== false) confirm()
+    }
+    if (!this.ended && !this.stopped) {
+      this.limitPlayout(performance.now())
+      notifyTrace(this.traces, this.id, 'end_failed')
+    }
     // Callers must check for a cutoff again in the same tick that publishes the result.
-    return this.ended && !this.stopped && !pipeline.playbackSignal.aborted && !pipeline.hasSentenceFailure && this.device.ready
+    return this.ended && !this.stopped && !pipeline.playbackSignal.aborted && !pipeline.hasSentenceFailure
   }
 }

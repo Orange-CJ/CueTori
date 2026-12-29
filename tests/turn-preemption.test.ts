@@ -217,6 +217,26 @@ test('a paid turn waiting for first device credit can still be preempted and rep
   assert.equal(sc.steps.find(s => s.code === 'preempt')?.relatedTraceId, gift.traceId)
 })
 
+test('a successful gift write racing priority preemption cannot requeue the gift', async t => {
+  let submissions = 0
+  const turn = await setupTurn(t, (_, res) => { writeDelta(res, firstSentence); finishStream(res) }, {
+    device: { ready: true, filler: () => false, async end() {}, async cutoff() {},
+      async submit() {
+        if (++submissions === 1) queueMicrotask(() => {
+          turn.window.accept(makeEvent({ tags: ['sc'], uid: '102' }))
+          turn.window.flush()
+        })
+        return true
+      } },
+  })
+  const gift = await turn.start(makeEvent({ tags: ['gift'], uid: '101' }))
+  assert.equal(gift.cancelled, true)
+  assert.equal(typeof gift.firstAudioMs, 'number')
+  await turn.coordinator.waitForActiveTurn()
+  assert.equal(submissions, 2)
+  assert.equal(turn.coordinator.operatorStatus.recentPaid.find(row => row.kind === 'gift')?.outcome, 'interrupted')
+})
+
 test('a gift with a partially written PCM chunk finishes before the waiting SC', async t => {
   const writes = new EventEmitter()
   let giftId: string | undefined

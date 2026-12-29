@@ -89,6 +89,55 @@ test('withdrawal during filler start releases the window before its first timer'
   assert.notEqual(started[0], started[1])
 })
 
+for (const active of [false, true]) for (const stop of [false, true])
+test(`filler cannot cross a device restart, active=${active}, stop=${stop}`, async t => {
+  const calls: string[] = []
+  let available = !active
+  const device = {
+    ready: true, generation: 1, filler() {
+      if (!available) return false
+      calls.push('filler')
+      return true
+    },
+    async submit() { calls.push('submit') }, async end() { calls.push('end') }, async cutoff() { calls.push('cut') },
+  }
+  const { coordinator, window } = await setupTurn(t, (_, res) => {
+    writeDelta(res, firstSentence)
+    finishStream(res)
+  }, { device })
+  window.accept(makeEvent({ tags: active ? ['chat'] : ['sc'] }))
+  if (active) {
+    window.flush()
+    available = true
+    assert.ok(window.tryFiller(coordinator.operatorStatus.current!.id))
+  }
+  device.generation++
+  if (stop) await assert.rejects(coordinator.holdForModelChange(), /not acknowledged/)
+  else {
+    if (!active) window.flush()
+    await coordinator.waitForActiveTurn()
+  }
+  assert.deepEqual(calls, ['filler'])
+})
+
+test('model change requested during model abort shares the lost filler stop', async t => {
+  const cutoff = t.mock.fn(async () => true)
+  const device = { ready: true, generation: 1, filler: () => true,
+    async submit() {}, async end() {}, cutoff }
+  const { coordinator, window } = await setupTurn(t, req => req.resume(), { device })
+  window.accept(makeEvent({ tags: ['sc'] }))
+  window.flush()
+  let hold!: Promise<void>
+  coordinator['active']!.modelAbort.signal.addEventListener('abort', () => { hold = coordinator.holdForModelChange() })
+  device.generation++
+  coordinator.interrupt('operator')
+  await assert.rejects(hold, /not acknowledged/)
+  assert.equal(cutoff.mock.callCount(), 0)
+  coordinator.resumeAfterModelChange()
+  await coordinator.holdForModelChange()
+  coordinator.resumeAfterModelChange()
+})
+
 test('a synchronous interrupt during filler start stops the claimed ID once', async t => {
   const cut: string[] = []
   const turn = await setupTurn(t, () => assert.fail('unexpected reply'), {

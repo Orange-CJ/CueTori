@@ -15,7 +15,7 @@ import type {
 import { LiveReply } from './turn/LiveReply'
 import { LocalSpeech } from './turn/LocalSpeech'
 import type { ActiveTurn, TurnDeps, TurnSettings, PlaybackHost } from './turn/types'
-import { PlaybackSession, prepareDeviceStop } from './PlaybackSession'
+import { PlaybackSession, prepareDeviceStop, type PlaybackStream } from './PlaybackSession'
 import { Window, type PrepareWindow, type WindowBatch } from './Window'
 import { priority, type Decision, type PendingReply, type Selection } from './ReplyCandidates'
 import { ReplyQueue, type QueueChange, type QueueHandoff } from './ReplyQueue'
@@ -36,7 +36,7 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
   private readonly local: LocalSpeech
   private mutedUntil = 0
   private completionAuthBlocked = false
-  private lastFillerId: string | null = null
+  private filler: PlaybackStream | null = null
   private pausedBeforeModelChange?: boolean
   private pendingCutoff: Promise<boolean> | null = null
   private pendingWake?: { timer: ReturnType<typeof setTimeout>; backoff: boolean }
@@ -64,7 +64,7 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
     this.local = new LocalSpeech(deps, state, {
       ...playback,
       takeFiller: () => {
-        const stop = this.prepareFillerStop(this.lastFillerId, 'operator')
+        const stop = this.prepareFillerStop(this.filler?.id, 'operator')
         return { previousStop: this.pendingCutoff, stop }
       },
       publishStatus: () => this.publishOperatorStatus(),
@@ -96,7 +96,7 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
       },
       backoff: until => { this.mutedUntil = until },
       canRetryPaid: () => !this.shuttingDown && !this.llmAuthBlocked,
-      hasFiller: id => this.lastFillerId === id,
+      hasFiller: id => this.filler?.id === id,
       settled: (turn, outcome) => this.settle(turn, outcome),
     })
   }
@@ -110,7 +110,14 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
     this.hub = hub
     this.window = window
     this.queue = new ReplyQueue(metrics, window.inputs, window.viewers, context.isEventRevoked)
-    device?.bindPlayback?.((id, ts, index) => this.notePlayback(id, ts, index))
+    const currentPlayback = (id: string) => {
+      const playback = this.active?.playback ?? this.local.playback
+      return playback?.id === id ? playback : undefined
+    }
+    device?.bindPlayback?.(
+      (id, ts, index) => currentPlayback(id)?.played(ts, index),
+      (id, at) => currentPlayback(id)?.limitPlayout(at),
+    )
     this.window.onActivity?.(this.noteViewerActivity, () => this.resetIdleTimer(), (event, reason, reports) => {
       if (priority(event) < 3) return
       this.queue.recordReceipt(event, reason, reports)
@@ -226,11 +233,6 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
     notify('turn.speak_done', () => this.emit({ type: 'speak_done', ...result }))
   }
 
-  notePlayback(id: string, ts: number, index?: number): void {
-    const playback = this.active?.playback ?? this.local.playback
-    if (playback?.id === id) playback.played(ts, index)
-  }
-
   emit = (event: Payload<ServerPayloads>, audience: 'stage' | 'operator' | 'all' = 'all'): void => {
     const published = this.hub.publish(event, audience)
     this.deps.observe('hub', { ...event })
@@ -239,15 +241,24 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
   }
 
   canTriggerFiller = (id: string): boolean => {
-    if (this.lastFillerId !== null || this.pendingCutoff || this.admission('filler', performance.now(), id) !== 'start') return false
-    // DeviceSink publishes FILLER_TRIGGER synchronously. A stop may arrive in that callback.
-    this.lastFillerId = id
+    if (this.filler || this.pendingCutoff || this.admission('filler', performance.now(), id) !== 'start') return false
+    const playback = this.active?.playback
+    // A turn taking over a previous stop must not open another filler ahead of its PCM.
+    if (playback && (!playback.canCutoff || playback.firstPcm !== null || playback.cutoffResult)) return false
+    // The window can start a filler before the turn, or a slow model can start it mid-turn.
+    // Claim it before the device publishes its synchronous notification.
+    const stream: PlaybackStream = playback?.stream ?? { id }
+    stream.generation = this.deps.device.generation
+    this.filler = stream
     let triggered = false
     try {
       triggered = this.deps.device.filler(id)
       return triggered
     } finally {
-      if (!triggered && this.lastFillerId === id) this.lastFillerId = null
+      if (!triggered && this.filler === stream) {
+        this.filler = null
+        stream.generation = undefined
+      }
     }
   }
 
@@ -278,26 +289,28 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
       }
       turn.interruptedBy = reason
       // A safety cutoff can have stopped playback while the provider is still sending its tail.
-      turn.modelAbort.abort()
-      if (turn.abort.signal.aborted) return
-      if (this.lastFillerId === turn.decision.id) this.lastFillerId = null
+      if (turn.abort.signal.aborted) return turn.modelAbort.abort()
+      if (this.filler === turn.playback.stream) this.filler = null
+      // Reserve the stop before a provider's abort handler can request a model change.
       void turn.playback.cutoff(turn.abort)
+      turn.modelAbort.abort()
       if (turn.playback.isReleased) return
       if (reason === 'operator' && !turn.revoked)
         notifyTrace(this.deps.metrics.traces, turn.decision.selected, reason)
       notify('turn.interrupt', () => this.emit({ type: 'BARGE_IN', id: turn.decision.id, reason }))
       return
     }
-    if (reason === 'operator' && this.lastFillerId !== null) this.stopFiller(this.lastFillerId, reason)
+    if (reason === 'operator' && this.filler) this.stopFiller(this.filler.id, reason)
   }
 
   // Publish the stop result before calling the device. A local takeover also
   // claims its slot before dispatch, so a synchronous callback sees both IDs.
-  private prepareFillerStop(id: string | null, reason: 'priority' | 'operator') {
-    if (id === null || this.lastFillerId !== id) return
-    this.lastFillerId = null
+  private prepareFillerStop(id: string | undefined, reason: 'priority' | 'operator') {
+    const stream = this.filler
+    if (!stream || stream.id !== id) return
+    this.filler = null
     this.window.detachFiller(id)
-    const { result, send } = prepareDeviceStop(this.deps.device, id)
+    const { result, send } = prepareDeviceStop(this.deps.device, stream)
     const cutoff = result.finally(() => {
       if (this.pendingCutoff === cutoff) this.pendingCutoff = null
     })
@@ -339,15 +352,15 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
   async holdForModelChange(): Promise<void> {
     if (this.shuttingDown || this.pausedBeforeModelChange !== undefined) throw Error('Speech hold unavailable')
     const { device } = this.deps
-    const cutting = this.active || this.local.busy || this.lastFillerId || this.pendingCutoff
-    const pid = device.pid
+    const cutting = this.active || this.local.busy || this.filler || this.pendingCutoff
+    const generation = device.generation
     this.pausedBeforeModelChange = this.queue.paused
     this.queue.setPaused(true)
     this.clearIdleTimer()
     const stopped = await this.waitForStop(this.activeRun, this.local.activeRun, this.operatorInterrupt(false))
     if (!stopped) throw Error('Playback cutoff was not acknowledged')
     // A successful cutoff must still belong to the original worker.
-    if (cutting && (!pid || !device.ready || device.pid !== pid)) throw Error('Audio device changed during cutoff')
+    if (cutting && (!device.ready || device.generation !== generation)) throw Error('Audio device changed during cutoff')
   }
 
   resumeAfterModelChange(): void {
@@ -666,7 +679,7 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
 
   protected tryLocal(id: string, text: string, voice: string, emotion: EmotionTag, demo: boolean): Promise<boolean> | null {
     if (this.shuttingDown || this.pausedBeforeModelChange !== undefined || this.active || this.local.busy ||
-        id === this.lastFillerId || !this.deps.tts.ready || !this.deps.device.ready || !this.deps.voices.includes(voice)) return null
+        id === this.filler?.id || !this.deps.tts.ready || !this.deps.device.ready || !this.deps.voices.includes(voice)) return null
     return this.local.play(id, text, voice, emotion, demo)
   }
 
@@ -676,7 +689,8 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
 
   private run(decision: Decision, onClaim?: () => void): Promise<void> {
     const abort = new AbortController()
-    const playback = new PlaybackSession(decision.id, this.deps.device, this.pendingCutoff, () => {
+    const stream = this.filler?.id === decision.id ? this.filler : decision.id
+    const playback = new PlaybackSession(stream, this.deps.device, this.pendingCutoff, () => {
       // Cutoff suppresses the device's speech_end. Keep captions alive until speak_done.
       if (!abort.signal.aborted) return this.emit({ type: 'speech_end', id: decision.id, ts: Date.now() })
     }, this.deps.metrics.traces)
@@ -693,7 +707,7 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
 
   private settle(turn: ActiveTurn, outcome: PaidOutcome | 'retry'): void {
     const { decision } = turn
-    if (this.lastFillerId === decision.id) this.lastFillerId = null
+    if (this.filler === turn.playback.stream) this.filler = null
     this.active = null
     this.window?.changed?.()
     this.lastActivityAt = performance.now()

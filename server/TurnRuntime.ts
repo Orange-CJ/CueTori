@@ -30,8 +30,9 @@ type ContextBinding = {
 export type CoordinatorDeps = ContextBinding & RuntimeDeps
 
 interface RuntimeDeps extends Omit<OperatorDeps, 'context' | 'flushMemory'>,
-  Pick<TurnDeps, 'device' | 'tts' | 'replyProvider' | 'idleIntervalOverrideMs' | 'shutdownSignal' | 'beforeEvent'> {
+  Pick<TurnDeps, 'tts' | 'replyProvider' | 'idleIntervalOverrideMs' | 'shutdownSignal' | 'beforeEvent'> {
   plugins?: Required<Pick<TurnDeps, 'references' | 'modelTools'>> | null
+  device: TurnDeps['device'] & { readonly pid?: number }
   config: Config
   metrics: Metrics
   diagnostics?: boolean
@@ -46,6 +47,7 @@ interface RuntimeDeps extends Omit<OperatorDeps, 'context' | 'flushMemory'>,
 /** Application bindings for one coordinator. Only this layer sees operator frames and runtime paths. */
 export class TurnRuntime extends TurnCoordinator<OperatorHub> {
   private readonly commands: OperatorCommands
+  private readonly devicePid: () => number
   private readonly getAstraStatus?: CoordinatorDeps['getAstraStatus']
   private readonly auditDirectory: string | null
 
@@ -88,6 +90,8 @@ export class TurnRuntime extends TurnCoordinator<OperatorHub> {
       get settings() { return commands.settings },
       get discussionStartedAt() { return commands.discussionStartedAt },
     })
+    const { device } = input
+    this.devicePid = () => device.pid ?? 0
     this.commands = commands
     this.auditDirectory = input.auditDirectory
     this.getAstraStatus = input.getAstraStatus
@@ -117,7 +121,7 @@ export class TurnRuntime extends TurnCoordinator<OperatorHub> {
       ok,
       message,
       id,
-      devicePid: this.deps.device.pid,
+      devicePid: this.devicePid(),
       directory: this.auditDirectory,
     })
 
