@@ -2,12 +2,13 @@ import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, openSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { library, libraryRows, localFile, maxLibraryBytes, parseProfile } from '../tools/vts-bridge/profile.mjs'
+import { t } from './locale.mjs'
 
 // Only the desktop writes the library. The bridge still reads all parameters from vts.json.
 const maxProfileBytes = 65536
-const changed = '档案或授权已变化，请刷新档案后重试。'
-const invalid = '无法读取皮套档案，请检查运行目录中的 vts.json 和 vts-profiles.json。原文件已保留。'
-const failed = '保存档案失败，请检查运行目录的写入权限和剩余空间。'
+const changed = () => t('档案或授权已变化，请刷新档案后重试。', 'Profiles or authorization changed. Refresh the profiles and try again.')
+const invalid = () => t('无法读取皮套档案，请检查运行目录中的 vts.json 和 vts-profiles.json。原文件已保留。', 'Cannot read avatar profiles. Check vts.json and vts-profiles.json in your runtime folder. The originals are unchanged.')
+const failed = () => t('保存档案失败，请检查运行目录的写入权限和剩余空间。', 'Cannot save profiles. Check write access and free space in your runtime folder.')
 
 export function snapshot(dir) {
   return { profile: localFile(dir, 'vts.json', maxProfileBytes), token: localFile(dir, 'vts-token', 1024) }
@@ -81,7 +82,7 @@ function summary({ items, active, revision, port }) {
   for (const [index, { name, parsed, backup }] of items.entries()) {
     if (port !== undefined && parsed.port !== port) continue
     profiles.push({
-      index, name: name || '原有配置 ' + (index + 1), port: parsed.port, current: index === active,
+      index, name: name || t('原有配置 ', 'Existing profile ') + (index + 1), port: parsed.port, current: index === active,
       bufferMs: parsed.bufferMs, bindings: parsed.bindings.size, backedUp: backup !== null,
     })
   }
@@ -103,7 +104,7 @@ function commit(book, profile, preserveOriginal = false) {
   const raw = JSON.stringify({ version: 1, items: items.map(({ id, name, profile, backup }) =>
     ({ id, name, profile, backup })) }, null, 2) + '\n'
   if (items.length > 128 || Buffer.byteLength(raw) > maxLibraryBytes)
-    return '档案已满。请先移除不再使用的档案。'
+    return t('档案已满。请先移除不再使用的档案。', 'Profile library full. Remove unused profiles first.')
   const replace = profile !== undefined && profile !== before.profile
   const temp = new Set()
   const stage = (file, body) => {
@@ -116,11 +117,11 @@ function commit(book, profile, preserveOriginal = false) {
   let fd
   try {
     fd = openSync(lock, 'wx', 0o600)
-    if (!sameFiles(book)) return changed
+    if (!sameFiles(book)) return changed()
     const target = replace ? stage(live, profile) : null
     const staged = stage(index, raw)
     const rollback = replace && text !== null ? stage(index, text) : null
-    if (!sameFiles(book)) return changed
+    if (!sameFiles(book)) return changed()
     if (replace && before.profile !== null && (active < 0 || preserveOriginal))
       writeFileSync(live + '.' + randomUUID() + '.bak', before.profile, { flag: 'wx', mode: 0o600 })
     renameSync(staged, index)
@@ -132,14 +133,14 @@ function commit(book, profile, preserveOriginal = false) {
           else unlinkSync(index)
         } catch {
           if (rollback) temp.delete(rollback)
-          return '当前配置未替换，但档案库未能回滚。请保留运行目录中的临时文件并核对档案。'
+          return t('当前配置未替换，但档案库未能回滚。请保留运行目录中的临时文件并核对档案。', 'The active profile is unchanged. The library could not be restored. Keep the temporary files and check your profiles.')
         }
-        return failed
+        return failed()
       }
     }
     return null
   } catch (error) {
-    return error.code === 'EEXIST' ? '档案正在保存。若持续出现，请关闭所有桌面实例后检查 vts-profiles.json.lock。' : failed
+    return error.code === 'EEXIST' ? t('档案正在保存。若持续出现，请关闭所有桌面实例后检查 vts-profiles.json.lock。', 'Saving profiles. If this persists, close all desktop instances and check vts-profiles.json.lock.') : failed()
   } finally {
     for (const file of temp) {
       try { unlinkSync(file) }
@@ -165,20 +166,20 @@ export function vtsProfiles(dir, edit) {
   try {
     const before = snapshot(dir)
     const book = openLibrary(dir, before)
-    if (before.token === null || !book.items.length) return { ok: false, message: '请先完成 VTS 配对和首次配置。' }
+    if (before.token === null || !book.items.length) return { ok: false, message: t('请先完成 VTS 配对和首次配置。', 'Complete VTS pairing and setup first.') }
     if (edit === undefined) return summary(book)
     const row = selected(book, edit)
-    if (!row) return { ok: false, message: changed }
+    if (!row) return { ok: false, message: changed() }
     if (edit.action === 'backup') row.backup = row.profile
     else if (edit.action === 'rename' && displayName(edit.name) && displayName(edit.name) === edit.name)
       row.name = edit.name
     else if (edit.action === 'remove' && edit.index !== book.active && book.active >= 0)
       book.items.splice(edit.index, 1)
-    else return { ok: false, message: '请检查档案名称。正在使用的档案不能移除。' }
+    else return { ok: false, message: t('请检查档案名称。正在使用的档案不能移除。', 'Check the profile name. You cannot remove the active profile.') }
     const failure = commit(book)
     return failure ? { ok: false, message: failure } : summary(openLibrary(dir, before))
   } catch {
-    return { ok: false, message: invalid }
+    return { ok: false, message: invalid() }
   }
 }
 

@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { once } from 'node:events'
+import { EventEmitter, once } from 'node:events'
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, rmdir, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, parse, resolve } from 'node:path'
 import test from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { buildManagedKernelArgs, buildRelaunchArgs, desktopAppArgs, parseDesktopArgs, vtsCheckMessage } from '../desktop/cli.mjs'
+import { bindLocale, initLocale } from '../desktop/locale.mjs'
 import { checkSetup, probe } from '../desktop/setupCheck.mjs'
 import { runVoiceProcess } from '../desktop/voiceProcess.mjs'
 import { isVoiceChoice, voicePreviewText, voiceTranscript } from '../contracts/rehearsal.mjs'
@@ -15,6 +16,78 @@ import { readNativeStage } from '../server/nativeStage'
 import { fixtureDir } from './fixtures/workspace'
 import { runPrepareAssets } from '../tools/prepare-assets.mjs'
 import { localPathParts, parseLaunchArgs, parseSpeakArgs, readConfigSource } from '../server/config-source.mjs'
+
+test('interactive test has its own profile and cannot inherit live arguments', () => {
+  const isolated = parseDesktopArgs(['--playground', '--runtime-dir', 'example'])
+  assert.equal(isolated.playground, true)
+  assert.equal(isolated.runtimeDir, resolve('example', 'playground'))
+  assert.equal(isolated.userDataDir, resolve('example', 'playground', 'desktop-profile'))
+  assert.equal(isolated.localeDir, parseDesktopArgs(['--rehearsal', '--runtime-dir=example']).localeDir)
+  assert.equal(parseDesktopArgs(['--playground']).localeDir, parseDesktopArgs(['--runtime-dir', 'runtime']).localeDir)
+  assert.throws(() => buildManagedKernelArgs(isolated, 8787), /playground/)
+  for (const opt of ['--config=x', '--demo', '--no-kernel', '--port=8787', '--token-file=x', '--rehearsal',
+    '--voice-setup', '--renderer=vts', '--manifest=x', '--plugins-config=x', '--danmaku-source=web', '--playground'])
+    assert.throws(() => parseDesktopArgs([opt, '--playground']), opt)
+  assert.throws(() => parseDesktopArgs(['--playground=1']))
+})
+
+test('interactive commands reject stray fields and preserve queued and unflushed inputs on Stop current', async t => {
+  const { openSession } = await import('../server/playground/session')
+  const stop = new AbortController()
+  const lab = await openSession({}, await fixtureDir(t), stop.signal)
+  t.after(async () => { stop.abort(); await lab.stop() })
+  for (const action of [{ op: 'pause', viewer: 'Sam' }, { op: 'playback_start' }, { op: 'MEMORY_OP' }])
+    await assert.rejects(lab.send(action), /invalid_action/)
+  assert.equal(lab.snapshot().inputs.length, 0)
+  await lab.send({ op: 'pause' })
+  await lab.send({ op: 'sc', viewer: 'Kai', text: 'private example' })
+  await new Promise(resolve => setTimeout(resolve, 550))
+  assert.equal(lab.snapshot().status.waiting.length, 1)
+  await lab.send({ op: 'chat', viewer: 'Sam', text: 'second input' })
+  await lab.send({ op: 'current' })
+  assert.equal(lab.snapshot().status.waiting.length, 1)
+  await new Promise(resolve => setTimeout(resolve, 550))
+  assert.equal(lab.snapshot().status.waiting.length, 2)
+  const { inputs, feedback } = lab.snapshot()
+  assert.doesNotMatch(feedback, /private example|second input/)
+  await lab.send({ op: 'revoke', id: inputs[0].id })
+  assert.equal(lab.snapshot().status.waiting[0].nickname, 'Kai')
+  assert.equal(lab.snapshot().status.waiting.length, 1)
+})
+
+test('desktop language survives relaunch and the bridge only accepts the original main frame', async t => {
+  const dir = await fixtureDir(t)
+  const page = 'file:///rehearsal.html'
+  const view = { ipc: new EventEmitter(), mainFrame: { url: page } }
+  let changes = 0
+  bindLocale(view, page, () => changes++)
+  const send = (lang?: string, senderFrame = view.mainFrame) => {
+    const event = { sender: view, senderFrame, returnValue: undefined }
+    view.ipc.emit('desktop:locale', event, lang)
+    return event.returnValue
+  }
+  initLocale(dir)
+  assert.equal(send(), 'zh-CN')
+  assert.equal(send('en', { url: page }), false)
+  assert.equal(send('unknown'), false)
+  assert.equal(changes, 0)
+  assert.deepEqual(await readdir(dir), [])
+  const target = join(dir, 'ui-language.local.txt')
+  await mkdir(target) // Simulate a rename conflict, then retry in the same process.
+  assert.equal(send('en'), false)
+  await rmdir(target)
+  assert.deepEqual(await readdir(dir), [])
+  assert.equal(send('zh-CN'), true)
+  assert.equal(send('en'), true)
+  assert.equal(changes, 3)
+  initLocale(dir)
+  assert.equal(send(), 'en')
+  assert.match(vtsCheckMessage('timeout'), /timed out/)
+  assert.deepEqual(await readdir(dir), ['ui-language.local.txt'])
+  assert.equal(send('zh-CN'), true)
+  initLocale(dir)
+  assert.equal(send(), 'zh-CN')
+})
 
 test('only an omitted --config tolerates a missing config.local.json in desktop and kernel', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'vtuber-cli-config-'))

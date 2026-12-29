@@ -38,6 +38,32 @@ test('silent rehearsal interrupts the current caption and cancels automatic adva
   assert.equal(player.subtitles.getSnapshot().text, '')
 })
 
+test('missing Mandarin narration keeps rehearsal silent instead of changing voice', async t => {
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  const originalAudio = Object.getOwnPropertyDescriptor(globalThis, 'AudioContext')
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: {
+    setTimeout, clearTimeout, rehearsal: { voice: async () => null },
+  } })
+  Object.defineProperty(globalThis, 'AudioContext', { configurable: true, value: class {
+    state = 'running'
+    close() {}
+  } })
+  const player = new Rehearsal()
+  t.after(() => {
+    player.dispose()
+    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow)
+    else Reflect.deleteProperty(globalThis, 'window')
+    if (originalAudio) Object.defineProperty(globalThis, 'AudioContext', originalAudio)
+    else Reflect.deleteProperty(globalThis, 'AudioContext')
+  })
+  player.setSound('voice')
+  player.play(0)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(player.snapshot().sound, 'silent')
+  assert.equal(player.snapshot().notice, 'noVoice')
+  assert.equal(player.snapshot().phase, 'reading')
+})
+
 test('Live2DHost drives Cubism physics before sampling and detaches both frame hooks on model changes', t => {
   const cfg = defaultCalibration('test')
   cfg.idleEnergy = 0

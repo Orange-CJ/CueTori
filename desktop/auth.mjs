@@ -100,15 +100,15 @@ export function verifyHealthProof(token, nonce, proofs, port) {
  * @param {{
  *   fetchFn: typeof fetch, origin: string, tokenFiles: readonly string[],
  *   readToken: (file: string) => Promise<string>, isKernelExited: () => boolean,
- *   deadlineMs?: number, randomNonce?: () => string
+ *   deadlineMs?: number, randomNonce?: () => string, t?: (zh: string, en: string) => string
  * }} options
  */
 export async function exchangeVerifiedSession({
   fetchFn, origin, tokenFiles, readToken, isKernelExited,
-  deadlineMs = 2000, randomNonce = () => randomBytes(16).toString('hex'),
+  deadlineMs = 2000, randomNonce = () => randomBytes(16).toString('hex'), t = zh => zh,
 }) {
   const port = resolveOriginPort(origin)
-  if (port === null) throw new Error('无效的内核地址。')
+  if (port === null) throw new Error(t('无效的内核地址。', 'Invalid kernel address.'))
   const files = [...new Set(tokenFiles)]
   const deadline = performance.now() + deadlineMs
   const remaining = () => Math.ceil(deadline - performance.now())
@@ -117,7 +117,7 @@ export async function exchangeVerifiedSession({
     const timeoutMs = Math.min(800, remaining())
     if (timeoutMs <= 0) break
     const probe = await probeKernelHealth(fetchFn, origin, { nonce, timeoutMs })
-    if (probe.status === 'foreign') throw new Error(`端口 ${port} 已被其他服务占用，无法连接 CueTori 内核。`)
+    if (probe.status === 'foreign') throw new Error(t(`端口 ${port} 已被其他服务占用，无法连接 CueTori 内核。`, `Another service is using port ${port}. Cannot connect to CueTori.`))
     if (probe.status === 'ready') {
       for (const file of files) {
         if (isKernelExited() || remaining() <= 0) break
@@ -150,8 +150,8 @@ export async function exchangeVerifiedSession({
     const retryMs = remaining()
     if (!isKernelExited() && retryMs > 0) await delay(Math.min(100, retryMs))
   }
-  if (isKernelExited()) throw new Error('内核在建立操作员会话前已退出。')
-  throw new Error('无法验证内核身份或建立操作员会话，请检查运行目录中的口令文件。')
+  if (isKernelExited()) throw new Error(t('内核在建立操作员会话前已退出。', 'The kernel exited before an operator session could be established.'))
+  throw new Error(t('无法验证内核身份或建立操作员会话，请检查运行目录中的口令文件。', 'Could not verify the kernel or establish an operator session. Check the token files in the runtime folder.'))
 }
 
 /**

@@ -208,6 +208,9 @@ test('voice navigation preserves listening until header stop or desktop close, a
       const win = new BrowserWindow({ show: false, webPreferences: {
         sandbox: true, backgroundThrottling: false, preload: ${JSON.stringify(resolve('desktop/control-preload.cjs'))},
       } })
+      const locale = await import(${JSON.stringify(pathToFileURL(resolve('desktop/locale.mjs')).href)})
+      locale.initLocale(__dirname)
+      locale.bindLocale(win.webContents, require('node:url').pathToFileURL(require('node:path').join(__dirname, 'index.html')).href)
       const session = win.webContents.session
       session.setPermissionRequestHandler((_, __, allow) => allow(false))
       session.setPermissionCheckHandler(() => false)
