@@ -441,7 +441,7 @@ test('external event input binds tokens to sources, only accepts normalized chat
   const ingress = new ExternalEvents(externalTokens(JSON.stringify({ one: token, two: other })),
     config, e => { received.push(e); window.accept(e) })
   const server = new StandaloneWSServer({
-    settings: baseSettings, token: 'boot', metrics: new Metrics(), onCommand: async () => {},
+    settings: baseSettings, token: 'boot', metrics, onCommand: async () => {},
     voices: [], modelUrl: '', externalEvents: ingress,
   })
   await server.listen(0)
@@ -468,6 +468,7 @@ test('external event input binds tokens to sources, only accepts normalized chat
   assert.equal(await post({ ...data, type: 'sc' }), 422)
   assert.equal(await post({ ...data, payload: { ...payload, text: ' '.repeat(65536) } }), 413)
   assert.equal(received.length, 0)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
   assert.equal(await post(data), 202)
   assert.deepEqual(received, [{
     source: 'external:one', id: 'external:one::m1', uid: 'external:one:v1', nickname: 'Name',
@@ -483,10 +484,69 @@ test('external event input binds tokens to sources, only accepts normalized chat
   assert.equal(await post(data), 202)
   assert.equal(await post({ ...second, payload: { ...payload, text: '另一条' } }, other), 202)
   assert.deepEqual(received.slice(2).map(e => [e.uid, e.id]), received.slice(0, 2).map(e => [e.uid, e.id]))
+  const next = { ...data, payload: { ...payload, messageId: 'm2', text: 'next chat' } }
+  assert.equal(await post(next), 429)
+  assert.equal(await post({ ...data, payload: { ...payload, text: ' ' } }), 400)
+  assert.equal(await post({ ...data, type: 'sc' }), 422)
+  assert.equal(await post(data, other), 403)
   assert.equal(metrics.counters.get('drop.duplicate_id'), 2)
+  assert.equal(metrics.counters.get('external.one.accepted'), 2)
+  assert.equal(metrics.counters.get('external.one.limited'), 1)
+  assert.equal(metrics.counters.get('external.two.accepted'), 2)
+  assert.equal(metrics.counters.has('external.two.limited'), false)
+  assert.equal(received.length, 4)
+  t.mock.timers.tick(100)
+  assert.equal(await post(next), 202)
+  assert.equal(received[4].id, 'external:one::m2')
+  assert.equal(metrics.counters.get('drop.duplicate_id'), 2)
+  t.mock.timers.reset()
   server.beginShutdown()
   assert.equal(await post(data), 503)
-  assert.equal(received.length, 4)
+  assert.equal(received.length, 5)
+})
+
+function externalChat(source: string, id: number, viewer = id) {
+  return JSON.stringify({ schemaVersion: 1, source, type: 'chat', ts: id + 1,
+    payload: { messageId: String(id), viewerId: String(viewer), nickname: 'viewer', text: 'chat' } })
+}
+
+test('external bursts share a ceiling and release individual slots without renewing on rejection', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const received: string[] = []
+  const ingress = new ExternalEvents(new Map(), makeDummyConfig(), event => received.push(event.id))
+  const send = (source: string, id: number) => ingress.submit(source, externalChat(source, id))
+  assert.equal(send('a', 0), 202)
+  t.mock.timers.tick(50)
+  for (let i = 1; i < 8; i++) assert.equal(send('a', i), 202)
+  assert.equal(send('a', 8), 429)
+  for (let i = 0; i < 8; i++) assert.equal(send('b', i), 202)
+  assert.equal(send('c', 0), 429)
+  t.mock.timers.tick(49)
+  assert.equal(send('a', 8), 429)
+  assert.equal(received.length, 16)
+  t.mock.timers.tick(1)
+  assert.equal(send('a', 8), 202)
+  assert.equal(send('c', 0), 429)
+  assert.equal(received.at(-1), 'external:a::8')
+  t.mock.timers.tick(50)
+  assert.equal(send('c', 0), 202)
+})
+
+test('external admission covers synchronous reentry and releases on a failed handoff', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let calls = 0
+  const ingress = new ExternalEvents(new Map(), makeDummyConfig(), () => {
+    if (++calls !== 1) return
+    assert.equal(ingress.submit('a', externalChat('a', 2, 1)), 202)
+    assert.equal(ingress.submit('a', externalChat('a', 3, 1)), 429)
+    throw Error('handoff failed')
+  })
+  assert.throws(() => ingress.submit('a', externalChat('a', 1)), /handoff failed/)
+  assert.equal(ingress.submit('a', externalChat('a', 3, 1)), 429)
+  t.mock.timers.tick(100)
+  assert.equal(ingress.submit('a', externalChat('a', 3, 1)), 202)
+  assert.equal(ingress.submit('a', externalChat('a', 4, 1)), 202)
+  assert.equal(calls, 4)
 })
 
 test('explicit wiki lookup scans titles inside the original phrase without loosening automatic matching', async () => {

@@ -11,7 +11,7 @@ import { Live2DComponents } from '../live2dComponents'
 import type { Metrics } from '../Metrics'
 import type { PluginHost } from '../PluginHost'
 import { serveStatic } from '../static'
-import { isRecord } from '../types'
+import { isRecord, notifyCount } from '../types'
 
 const WS_SESSION_PROTOCOL_PREFIX = 'vtuber-session.'
 const SERVICE = 'local-live2d-vtuber'
@@ -186,7 +186,10 @@ export class HttpRoutes {
       res.writeHead(413, { Connection: 'close' }).end(() => req.socket.destroy())
       return
     }
-    res.writeHead(this.server.isShuttingDown() ? 503 : ingress.submit(source, body)).end()
+    const status = this.server.isShuttingDown() ? 503 : ingress.submit(source, body)
+    res.writeHead(status).end()
+    if (status === 202 || status === 429)
+      notifyCount(this.options.metrics, `external.${source}.${status === 202 ? 'accepted' : 'limited'}`)
   }
 
   private async plugins(req: IncomingMessage, res: ServerResponse, admin: boolean): Promise<void> {
