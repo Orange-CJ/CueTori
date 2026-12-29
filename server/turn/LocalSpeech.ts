@@ -60,8 +60,6 @@ export class LocalSpeech {
   private prepare(turn: LocalPlayback, text: string, voice: string): TTSPipeline {
     const { id, emotion } = turn
     const demo = turn.demoText !== null
-    this.host.publishStatus()
-
     this.host.emit({
       type: 'control',
       id,
@@ -106,6 +104,8 @@ export class LocalSpeech {
     this.current = turn
     try {
       stop?.()
+      if (turn.abort.signal.aborted) return false
+      this.host.publishStatus()
       if (turn.abort.signal.aborted) return false
       pipeline = this.prepare(turn, text, voice)
       const submitted = await turn.playback.pump(pipeline, input())

@@ -6,7 +6,7 @@ import {
   ViewerHistory, expiryAt, priority,
   strongerMessage, type PaidReply, type ChatCandidates,
 } from './ReplyCandidates'
-import { normalizeEventId, notify, notifyCount, notifyTrace, type BeforeEvent, type FilterResult } from './types'
+import { errorMessage, normalizeEventId, notify, notifyCount, notifyTrace, type BeforeEvent, type FilterResult } from './types'
 
 export interface WindowBatch {
   id: string
@@ -173,7 +173,7 @@ export class Window {
 
   private filterFailed(event: WorldEvent, error: unknown): WorldEvent {
     notifyTrace(this.metrics.traces, event, 'filter_error')
-    console.error('plugin.filter', String(error))
+    console.error('plugin.filter', errorMessage(error))
     return event
   }
 

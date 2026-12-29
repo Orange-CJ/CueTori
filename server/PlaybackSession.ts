@@ -1,7 +1,7 @@
 import type { AudioChunk, Sentence } from '../contracts/index'
 import type { TurnTrace } from './turn/diagnostics'
 import type { TTSPipeline } from './TTSPipeline'
-import { notify, notifyTrace } from './types'
+import { errorMessage, notify, notifyTrace } from './types'
 
 export interface PlaybackDevice {
   ready: boolean
@@ -25,7 +25,7 @@ async function stopDevice(device: PlaybackDevice, id: string): Promise<boolean> 
     if (await device.cutoff(id) !== false) return true
     console.error('device.cutoff', id, 'not acknowledged')
   } catch (error) {
-    console.error('device.cutoff', id, String(error))
+    console.error('device.cutoff', id, errorMessage(error))
   }
   return false
 }

@@ -4,7 +4,7 @@ import { SentenceStream } from '../SentenceStream'
 import { TurnTextStream } from '../TurnTextStream'
 import type { TurnWatchdog } from '../TurnWatchdog'
 import { TTSPipeline } from '../TTSPipeline'
-import { notify, notifyTrace } from '../types'
+import { errorMessage, notify, notifyTrace } from '../types'
 import type { ActiveTurn, ReplyContext, ReplyDeps, ReplyHost } from './types'
 
 /** Captions and synthesis share the safety gate, but audio failure alone must not stop captions. */
@@ -103,7 +103,7 @@ export class ReplyOutput {
     const { traces, recap } = this.deps.metrics
     this.host.getMood(decision.priority)
     this.host.emit({ type: 'STATE_THINKING', id: decision.id })
-    this.host.emit({ type: 'control', ...this.control() })
+    if (!turn.abort.signal.aborted) this.host.emit({ type: 'control', ...this.control() })
 
     // Local previews and demos keep their own playback path without the live word list.
     const pipeline = new TTSPipeline(
@@ -125,7 +125,7 @@ export class ReplyOutput {
       failure = { cause: error }
       if (playback.firstPcm !== null || this.host.hasFiller(decision.id)) void playback.cutoff()
       sentences.cancel()
-      console.error('audio.pipeline', String(error))
+      console.error('audio.pipeline', errorMessage(error))
       notifyTrace(traces, decision.id, 'audio_error')
       notify('turn.audioError', () => recap.alert('audioError', session))
     }
@@ -162,7 +162,7 @@ export class ReplyOutput {
     // Only the first content boundary starts the drain. A provider error or
     // cancellation without a boundary reaches the same operation without a reason.
     const finish = (reason?: string) => finishing ??= drain(reason === 'stop').catch(async error => {
-      if (failure && error !== failure.cause) console.error('audio.drain', String(error))
+      if (failure && error !== failure.cause) console.error('audio.drain', errorMessage(error))
       failAudio(error)
       // Cancellation requests cleanup. Do not release this turn while synthesis or submit still owns it.
       pipeline.fail(error)

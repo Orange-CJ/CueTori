@@ -19,7 +19,7 @@ import { PlaybackSession, prepareDeviceStop, type PlaybackStream } from './Playb
 import { Window, type PrepareWindow, type WindowBatch } from './Window'
 import { priority, type Decision, type PendingReply, type Selection } from './ReplyCandidates'
 import { ReplyQueue, type QueueChange, type QueueHandoff } from './ReplyQueue'
-import { normalizeEventId, notify, notifyTrace, type Submit } from './types'
+import { errorMessage, normalizeEventId, notify, notifyTrace, type Submit } from './types'
 
 const ROOM_PREEMPT_COOLDOWN_MS = 8_000
 const VIEWER_PREEMPT_COOLDOWN_MS = 30_000
@@ -256,6 +256,10 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
     try {
       triggered = this.deps.device.filler(id)
       return triggered
+    } catch (error) {
+      // An optional filler must not strand an admitted input before its window is armed.
+      console.error('device.filler', errorMessage(error))
+      return false
     } finally {
       if (!triggered && this.filler === stream) {
         this.filler = null
@@ -540,8 +544,9 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
     void this.run(decision, onClaim).catch(error => {
       // The queue owns the terminal trace. A failed attempt may already be queued for retry.
       notify('turn.error', () => this.deps.metrics.count('turn.error'))
-      console.error(JSON.stringify({ type: 'turn.error', id: decision.id, message: String(error) }))
-      this.deps.observe('turn', { type: 'error', id: decision.id, message: String(error) })
+      const message = errorMessage(error)
+      console.error(JSON.stringify({ type: 'turn.error', id: decision.id, message }))
+      this.deps.observe('turn', { type: 'error', id: decision.id, message })
     }).finally(() => {
       // run() can start the next turn before this promise settles.
       if (this.activeRun === run) this.activeRun = null

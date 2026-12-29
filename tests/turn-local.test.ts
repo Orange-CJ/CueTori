@@ -582,6 +582,19 @@ test('a local TTS error and BARGE_IN share the in-flight device cutoff', async t
   assert.deepEqual(turn.deviceCalls, ['submit', 'cutoff', 'speak_done'])
 })
 
+for (const demo of [false, true]) test('local status interrupt cannot restore a cancelled control, demo=' + demo, async t => {
+  const stop = deferred()
+  const { coordinator, notices, events, deviceCalls } = await setupTurn(t, () => assert.fail(), {
+    cutoffAcknowledged: stop.promise,
+  })
+  notices.once('operator_status', () => coordinator.interrupt('operator'))
+  const playback = coordinator.playLocal('local', firstSentence, 'bench', 'neutral', demo)
+  stop.resolve()
+  assert.equal(await playback, false)
+  assert.deepEqual(events.filter(e => 'id' in e && e.id === 'local').map(e => e.type), ['BARGE_IN', 'speak_done'])
+  assert.deepEqual(deviceCalls, ['cutoff', 'speak_done'])
+})
+
 test('TurnCoordinator interrupts local playback only once before device acknowledgement', async t => {
   const { promise: cutoffAcknowledged, resolve: releaseCutoff } = deferred()
   const { promise: submitAcknowledged, resolve: releaseDevice } = deferred()

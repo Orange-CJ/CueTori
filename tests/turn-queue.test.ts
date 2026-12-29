@@ -332,6 +332,26 @@ test('only a real gate change wakes a full mixed window with no waiting replies'
   await coordinator.waitForActiveTurn()
 })
 
+test('a non-stringifiable filter failure cannot strand the FIFO', async t => {
+  const logs = t.mock.method(console, 'error', () => {})
+  const selected: string[] = []
+  const window = observedWindow(new Metrics(), item => selected.push(item.selected.id), () => false,
+    undefined, async event => {
+      if (event.id === 'reject') throw Object.create(null)
+      if (event.id === 'defer') return () => { throw Object.create(null) }
+      return event
+    })
+  t.after(() => window.close())
+  for (const id of ['reject', 'defer', 'next']) {
+    window.accept(makeEvent({ id, uid: id, tags: ['sc'] }))
+    await new Promise<void>(resolve => setImmediate(resolve))
+    window.flush()
+  }
+  assert.deepEqual(selected, ['reject', 'defer', 'next'])
+  assert.equal(logs.mock.callCount(), 2)
+  assert.equal(window.hasCandidates, false)
+})
+
 test('a nested input cannot close a due window before its SC is admitted', async t => {
   let now = 100_000
   t.mock.method(performance, 'now', () => now)
