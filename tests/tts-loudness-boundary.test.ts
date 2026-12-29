@@ -1,3 +1,4 @@
+import { cosySegments } from '../server/CosySegments'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import test from 'node:test'
@@ -84,16 +85,16 @@ function runSegments(
   enabled = true,
 ) {
   const engine: SentenceEngine = {
-    segmentText: true,
+    segments: cosySegments,
     productionRtf: 0.8,
     firstBufferSec: 5,
+    initialFirstBufferSec: 0.5,
     async *synthesize(part) { yield* audio[part.index] },
   }
   const pipeline = new TTSPipeline(engine, new AbortController().signal, () => {}, {
     ttsPlaybackMode: 'adaptive',
     ttsBufferMarginMs: 0,
     ttsLoudnessNormalize: enabled,
-    cosyFirstBufferSeconds: 0.5,
   })
   return collect(pipeline.run(stream(emotions.map((emotion, index) => sentence(index, emotion)))))
 }
@@ -268,7 +269,7 @@ test('non-finite previous tails are ignored and very low rates still have a fini
 test('segmented and adaptive playback skip synthesis for an already aborted signal', async () => {
   for (const segmentText of [true, false]) {
     const engine: SentenceEngine = {
-      segmentText,
+      segments: segmentText ? cosySegments : undefined,
       productionRtf: 1,
       async *synthesize() { assert.fail('an aborted segment must not start synthesis') },
     }
@@ -354,9 +355,10 @@ test('sentence rechecks fatal exits after each buffered block, with user cancell
 test('segmented playback releases index 0 at 0.5 s and buffers index 1 through the full chunk window', async () => {
   const received = [0, 0]
   const pipeline = new TTSPipeline({
-    segmentText: true,
+    segments: cosySegments,
     productionRtf: 0.8,
     firstBufferSec: 3,
+    initialFirstBufferSec: 0.5,
     async *synthesize(part) {
       for (let count = 1; count <= 65; count++) {
         yield block(0.04)
@@ -367,7 +369,7 @@ test('segmented playback releases index 0 at 0.5 s and buffers index 1 through t
       }
     },
   }, new AbortController().signal, () => {}, {
-    ttsPlaybackMode: 'adaptive', ttsBufferMarginMs: 0, cosyFirstBufferSeconds: 0.5,
+    ttsPlaybackMode: 'adaptive', ttsBufferMarginMs: 0,
   })
   for await (const chunk of pipeline.run(stream([sentence(0), sentence(1)]))) received[chunk.sentence.index]++
   assert.deepEqual(received, [65, 65])
@@ -380,7 +382,7 @@ for (const [first, next] of [[36, 36], [36, 20], [15, 10]]) test(
   const waiting = new Promise<void>(resolve => { stalled = resolve })
   const gate = new Promise<void>(resolve => { resume = resolve })
   const pipeline = new TTSPipeline({
-    segmentText: true, productionRtf: 0.8, firstBufferSec: 5,
+    segments: cosySegments, productionRtf: 0.8, firstBufferSec: 5,
     async *synthesize(part) {
       yield* blocks(part.index === 0 ? first : next, 0.04)
       if (part.index === 1) {
@@ -413,7 +415,7 @@ for (const first of [15, 30]) test('a partial follow-up window cannot amplify th
   let resume!: () => void
   const gate = new Promise<void>(resolve => { resume = resolve })
   const pipeline = new TTSPipeline({
-    segmentText: true, productionRtf: 0.8, firstBufferSec: 5,
+    segments: cosySegments, productionRtf: 0.8, firstBufferSec: 5,
     async *synthesize(part) {
       if (!part.index) return yield* blocks(first, fromDb(-19))
       yield* blocks(5, fromDb(-39))

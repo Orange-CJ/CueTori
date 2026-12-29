@@ -77,24 +77,53 @@ export type RequestProgress =
   | { type: 'response_headers'; status: number | undefined }
   | { type: 'transport_error'; code: string }
 export type SentenceFailure = 'skipped' | 'failed' | 'partial'
+export type SegmentFilter = (smoothed: Float32Array, original: Float32Array, sampleRate: number) => Float32Array
+export interface SegmentPolicy {
+  readonly maxChars: number
+  readonly minOpeningSec: number
+  readonly inputWaitMs: number
+  readonly holdBudgetMs: number
+  createFilter?(this: void): SegmentFilter
+  split(input: Sentence, opening: boolean, signal: AbortSignal): AsyncIterable<string>
+}
+
+// Freeze only the primitives that cross the execution boundary. A renderer gets
+// the original sentence, never this normalized text or a mutable voice selector.
+export class SpeechJob {
+  private constructor(
+    readonly id: string, readonly index: number, readonly emotion: EmotionTag,
+    readonly text: string, readonly voice: string | undefined,
+  ) { Object.freeze(this) }
+
+  static prepare(engine: SentenceEngine, sentence: Sentence, voice?: string): SpeechJob
+  static prepare(engine: SentenceEngine, sentence: Sentence, voice: string | undefined,
+    approve: (text: string) => boolean): SpeechJob | null
+  static prepare(engine: SentenceEngine, sentence: Sentence, voice = engine.voice, approve?: (text: string) => boolean) {
+    const { id, index, emotion, text } = sentence
+    const spoken = engine.speechText ? engine.speechText(text) : text
+    if (typeof spoken !== 'string') throw Error('Missing speech text')
+    if (approve && !approve(spoken)) return null
+    return new SpeechJob(id, index, emotion, spoken, voice)
+  }
+}
+
 export interface SentenceEngine {
+  readonly voice?: string
+  speechText?(text: string): string
+  demoBufferSec?(chars: number): number
   productionRtf: number
   firstGroupSec?: number
-  firstGroupIntervalMs?: number
-  readonly coldStart?: boolean
-  firstGroupTiming?: { generationMs: number; projectedIntervalMs?: number }
-  segmentText?: boolean
+  firstGroupHoldMs?(estimatedSec: number, waitingForText: boolean): number
+  segments?: SegmentPolicy
   firstBufferSec?: number
   initialFirstBufferSec?: number
-  gainDb?(emotion: EmotionTag): number
+  gainDb?(emotion: EmotionTag, voice?: string): number
   synthesize(
-    sentence: Sentence,
+    sentence: SpeechJob,
     signal: AbortSignal,
     onFailure?: (result: SentenceFailure) => void,
     // Unlike a sentence failure, an engine exit invalidates queued audio even while next() is suspended.
     onFatal?: (error: Error) => void,
-    // Check the exact text after engine-specific normalization, before starting the job.
-    allowSpeech?: (spoken: string) => boolean
   ): AsyncIterable<AudioChunk>
 }
 /** 有界单生产者/单消费者队列。close 后未消费项仍可读；满时生产者等待。 */

@@ -22,7 +22,7 @@ export class ReplyOutput {
   ) {
     const { decision } = turn
     const emotion = decision.priority >= 3 ? 'happy' : 'neutral'
-    const fastFirstClause = Boolean(this.deps.tts.segmentText) && this.deps.config.ttsPlaybackMode !== 'sentence'
+    const fastFirstClause = Boolean(this.deps.tts.segments) && this.deps.config.ttsPlaybackMode !== 'sentence'
     const shortOpening = fastFirstClause ? this.deps.replyProvider?.firstClauseChars : undefined
     this.sentences = new SentenceStream(
       decision.id,
@@ -106,16 +106,17 @@ export class ReplyOutput {
     this.host.emit({ type: 'control', ...this.control() })
 
     // Local previews and demos keep their own playback path without the live word list.
-    this.deps.tts.voice = this.context.settings.voice
     const pipeline = new TTSPipeline(
       this.deps.tts,
       turn.abort.signal,
       this.host.emit,
       this.deps.config,
       event => this.deps.observe('pipeline', event),
-      undefined,
-      this.safety.active ? { filter: this.safety, onBlock: text.block } : undefined,
-      traces,
+      {
+        voice: this.context.settings.voice,
+        safety: this.safety.active ? { filter: this.safety, onBlock: text.block } : undefined,
+        traces,
+      },
     )
 
     let failure: { cause: unknown } | undefined
@@ -134,6 +135,9 @@ export class ReplyOutput {
       if (firstToken !== null) notify('turn.firstTokenToPcm', () => this.deps.metrics.sample('firstTokenToPcm', at - firstToken))
     }).then(submitted => {
       if (!submitted) failAudio(new Error('device lost during audio submission'))
+      // The filter may stop synthesis while the model is still producing captions.
+      // Release a blocked sentence writer without cancelling the caption stream.
+      else if (pipeline.hasSentenceFailure) sentences.cancel()
     }).catch(failAudio)
 
     let finishing: Promise<boolean> | undefined

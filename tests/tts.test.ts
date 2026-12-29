@@ -1,3 +1,4 @@
+import { cosyGroupHoldMs, cosySegments } from '../server/CosySegments'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, readFile, rm, writeFile, stat, utimes } from 'node:fs/promises'
@@ -6,6 +7,7 @@ import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import type { AudioChunk, Sentence } from '../contracts/index'
 import { Metrics } from '../server/Metrics'
+import { ContentSafetyFilter } from '../server/ContentSafety'
 import { TTSPipeline } from '../server/TTSPipeline'
 import { CosyEngine, HalfBandUpsampler2x } from '../server/CosyEngine'
 import {
@@ -19,13 +21,35 @@ import {
   normalizePcmSamples,
 } from '../server/LoudnessNormalizer'
 import { trimAndEncodeWav } from '../tools/generate-fillers'
-import type { SentenceEngine } from '../server/types'
+import { SpeechJob, type SentenceEngine } from '../server/types'
 import { makeDummyConfig } from './fixtures'
+
+test('a rejected job fails the pipeline even if the caller does not abort', async () => {
+  const spoken: number[] = []
+  const engine: SentenceEngine = {
+    productionRtf: 1,
+    async *synthesize(job) {
+      spoken.push(job.index)
+      yield { samples: Float32Array.of(0.1), sampleRate: 48000 }
+    },
+  }
+  const input = async function* () {
+    for (const [index, text] of ['开头。', '禁止。', '结尾。'].entries())
+      yield { id: 'denied', index, text, emotion: 'neutral' as const }
+  }
+  const pipeline = new TTSPipeline(engine, new AbortController().signal, () => {},
+    { ttsPlaybackMode: 'stream', ttsBufferMarginMs: 0 }, undefined,
+    { safety: { filter: new ContentSafetyFilter(['禁止']), onBlock() {} } })
+  for await (const chunk of pipeline.run(input())) assert.equal(chunk.sentence.index, 0)
+  assert.deepEqual(spoken, [0])
+  assert.equal(pipeline.hasSentenceFailure, true)
+  assert.equal(pipeline.synthesizedBefore(Infinity), '开头。')
+})
 
 test('TTSPipeline segmented & adaptive do not deadlock when tiny chunks saturate queue', async () => {
   const makeTinyEngine = (segmentText: boolean, totalChunks: number): SentenceEngine => ({
     productionRtf: 1.5,
-    segmentText,
+    segments: segmentText ? cosySegments : undefined,
     firstBufferSec: 5,
     async *synthesize(_sentence: Sentence, signal: AbortSignal): AsyncGenerator<AudioChunk> {
       for (let i = 0; i < totalChunks; i++) {
@@ -70,7 +94,7 @@ test('short adaptive openers do not inherit a five-second duration from the buff
   const targets: number[] = []
   for (const text of ['橙子，听得到我说话吗？', '这是一个用来验证慢速合成时仍会自动加大安全缓冲的较长句子。']) {
     const pipeline = new TTSPipeline({
-      segmentText: true,
+      segments: cosySegments,
       productionRtf: 1.14,
       firstBufferSec: 5,
       async *synthesize() {
@@ -95,7 +119,7 @@ test('TTSPipeline does not report a completed buffer when aborted before opening
   const abort = new AbortController()
   const observed: Record<string, unknown>[] = []
   const pipeline = new TTSPipeline({
-    segmentText: true,
+    segments: cosySegments,
     productionRtf: 1,
     firstBufferSec: 1,
     async *synthesize() {
@@ -121,8 +145,9 @@ test('adaptive synthesis separates a long Mandarin continuation without dropping
     const calls: Sentence[] = []
     const input = { id: 'speech', index: 0, text: expected.join(''), emotion: 'happy' as const }
     const pipeline = new TTSPipeline({
-      segmentText: true, productionRtf: 0.7,
-      async *synthesize(sentence) {
+      segments: cosySegments, productionRtf: 0.7,
+      async *synthesize({ voice, ...sentence }) {
+        assert.equal(voice, undefined)
         calls.push(sentence)
         yield { samples: new Float32Array(4800), sampleRate: 48000 }
       },
@@ -141,7 +166,7 @@ test('TTSPipeline splits a 70-character direct input at its sentence boundary', 
   assert.equal(Array.from(text).length, 70)
   const calls: string[] = []
   const pipeline = new TTSPipeline({
-    segmentText: true,
+    segments: cosySegments,
     productionRtf: 0.3,
     async *synthesize(sentence) {
       calls.push(sentence.text)
@@ -168,7 +193,8 @@ test('short adaptive opener reserves time only for a missing continuation', asyn
   t.mock.method(performance, 'now', () => 1000)
   const continuation = gate(), pulled = gate()
   const pipeline = new TTSPipeline({
-    segmentText: true, productionRtf: 0.8, firstBufferSec: 5, firstGroupSec: 0.72, firstGroupIntervalMs: 400,
+    segments: cosySegments, productionRtf: 0.8, firstBufferSec: 5, firstGroupSec: 0.72,
+    firstGroupHoldMs: (sec, waiting) => cosyGroupHoldMs(0.72, sec, waiting, 400),
     async *synthesize() {
       yield { samples: new Float32Array(34536), sampleRate: 48000 }
       pulled.open()
@@ -212,8 +238,9 @@ test('adaptive start keeps pulling the first Cosy group while protecting its las
     const pulled = gate()
     const next = gate()
     const pipeline = new TTSPipeline({
-      segmentText: true, productionRtf: 0.8, firstBufferSec: 5, firstGroupSec: 0.72, firstGroupIntervalMs: interval,
-      firstGroupTiming: { generationMs: generationMs ?? 600, projectedIntervalMs: projected },
+      segments: cosySegments, productionRtf: 0.8, firstBufferSec: 5, firstGroupSec: 0.72,
+      firstGroupHoldMs: (sec, waiting) => cosyGroupHoldMs(0.72, sec, waiting, interval,
+        { generationMs: generationMs ?? 600, projectedIntervalMs: projected }),
       async *synthesize() {
         // 17,280 native samples, minus 12 held by the 2x FIR until the next group.
         for (const n of [4776, 4800, 4800, 4800, 4800, 4800, 4800, 960])
@@ -274,10 +301,11 @@ test('TTSPipeline coalesces buffered sentences within the same turn, emotion, an
       const openReasons: unknown[] = []
       const pipeline = new TTSPipeline(
         {
-          segmentText: true,
+          segments: cosySegments,
           productionRtf: 0.3,
           firstBufferSec: 0.5,
-          async *synthesize(sentence) {
+          async *synthesize({ voice, ...sentence }) {
+            assert.equal(voice, undefined)
             calls.push(sentence)
             if (sentence.index === 0) firstStarted.open()
             yield { samples: new Float32Array(24000), sampleRate: 48000 }
@@ -330,7 +358,7 @@ test('TTSPipeline starts the next sentence while a future sentence is still pend
   const texts = ['先说第一句话。', '接着聊这个。', '然后说下一件事。']
   const pipeline = new TTSPipeline(
     {
-      segmentText: true,
+      segments: cosySegments,
       productionRtf: 0.3,
       async *synthesize(sentence) {
         calls.push(sentence.text)
@@ -387,7 +415,7 @@ test('TTSPipeline closes stalled intake on abort or early return', { timeout: 20
     }
     const pipeline = new TTSPipeline(
       {
-        segmentText: true,
+        segments: cosySegments,
         productionRtf: 0.3,
         async *synthesize() {
           assert.equal(stop, 'return')
@@ -419,7 +447,7 @@ test('TTSPipeline propagates an intake failure', async () => {
   }
   const pipeline = new TTSPipeline(
     {
-      segmentText: true,
+      segments: cosySegments,
       productionRtf: 0.3,
       async *synthesize() { assert.fail('synthesis started after intake failed') },
     },
@@ -544,7 +572,7 @@ test('CosyEngine skips single-sentence error (tts_sentence) and continues synthe
     for (const text of ['孤\ud800', '\udfff', '字'.repeat(22000)]) {
       const failures: string[] = []
       const malformed = { id: 'turn-1', index: 2, text, emotion: 'neutral' as const }
-      for await (const _ of engine.synthesize(malformed, ac.signal, kind => failures.push(kind))) {
+      for await (const _ of engine.synthesize(SpeechJob.prepare(engine, malformed), ac.signal, kind => failures.push(kind))) {
         assert.fail('invalid native command reached the worker')
       }
       assert.deepEqual(failures, ['failed'])
@@ -1015,7 +1043,7 @@ test('TTSPipeline normalizes emotion loudness contour, voice gainDb, and playbac
     const ac = new AbortController()
     const engine: SentenceEngine = {
       productionRtf: 0.4,
-      segmentText,
+      segments: segmentText ? cosySegments : undefined,
       firstBufferSec: 2,
       gainDb: () => opts.engineGainDb ?? 0,
       async *synthesize(sentence: Sentence): AsyncGenerator<AudioChunk> {

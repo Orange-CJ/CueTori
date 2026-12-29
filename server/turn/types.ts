@@ -8,7 +8,7 @@ import type { CompletionSource, ModelEvent, ModelTool } from './ModelCompletion'
 import type { AttachProviderSession, BeforeEvent, Prompt, RequestProgress, SentenceEngine, Submit } from '../types'
 import type { Decision } from '../ReplyCandidates'
 
-type TtsWorker = SentenceEngine & { ready: boolean; voice: string }
+type TtsWorker = SentenceEngine & { ready: boolean }
 
 // A session can decline an input. It never receives credentials or a callable fallback.
 interface ReplyProvider {
@@ -28,7 +28,7 @@ export interface TurnSettings {
 }
 
 export interface TurnDeps {
-  config: PlaybackConfig & { cosyBufferSeconds: number; blockedWords: string[]; blockedReply: string; idleTopics: string[] }
+  config: PlaybackConfig & { blockedWords: string[]; blockedReply: string; idleTopics: string[] }
   metrics: TurnDiagnostics
   context: ContextManager
   references?: (input: WorldEvent, signal: AbortSignal) => Promise<string[] | undefined>

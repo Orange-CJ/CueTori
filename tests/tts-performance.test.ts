@@ -1,3 +1,4 @@
+import { cosySegments } from '../server/CosySegments'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter, once } from 'node:events'
@@ -53,7 +54,7 @@ test('P3-1: First-clause weak pause splits long opener early while short interje
     onChunkProduced?: (count: number) => void
   ): SentenceEngine => ({
     productionRtf,
-    segmentText: true,
+    segments: cosySegments,
     firstBufferSec: 3,
     initialFirstBufferSec: 0.5,
     async *synthesize(): AsyncGenerator<AudioChunk> {
@@ -95,7 +96,7 @@ test('P3-1: First-clause weak pause splits long opener early while short interje
     }),
     new AbortController().signal,
     () => {},
-    { ttsPlaybackMode: 'adaptive', ttsBufferMarginMs: 0, cosyFirstBufferSeconds: 0.5 },
+    { ttsPlaybackMode: 'adaptive', ttsBufferMarginMs: 0 },
     e => {
       if (e.type === 'buffer_open') {
         chunksAtOpen = producedFast
@@ -126,7 +127,7 @@ test('P3-1: First-clause weak pause splits long opener early while short interje
     makeStreamEngine(1.6, 16, 0),
     new AbortController().signal,
     () => {},
-    { ttsPlaybackMode: 'adaptive', ttsBufferMarginMs: 0, cosyFirstBufferSeconds: 0.5 },
+    { ttsPlaybackMode: 'adaptive', ttsBufferMarginMs: 0 },
     e => {
       if (e.type === 'buffer_open') slowReasons.push(e)
     }
@@ -163,7 +164,7 @@ test('P3-1: First-clause weak pause splits long opener early while short interje
   }
   const twoSentenceEngine: SentenceEngine = {
     productionRtf: 0.35,
-    segmentText: true,
+    segments: cosySegments,
     firstBufferSec: 3,
     initialFirstBufferSec: 0.5,
     async *synthesize(sentence): AsyncGenerator<AudioChunk> {
@@ -181,7 +182,6 @@ test('P3-1: First-clause weak pause splits long opener early while short interje
   const onsetPipeline = new TTSPipeline(twoSentenceEngine, new AbortController().signal, () => {}, {
     ttsPlaybackMode: 'adaptive',
     ttsBufferMarginMs: 0,
-    cosyFirstBufferSeconds: 0.5,
   })
   for await (const chunk of onsetPipeline.run(
     (async function* (): AsyncGenerator<Sentence> {

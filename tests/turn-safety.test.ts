@@ -5,6 +5,7 @@ import { type ServerResponse } from 'node:http'
 import { initial, timing, type Payload, type Sentence, type ServerPayloads } from '../contracts/index'
 import { Metrics } from '../server/Metrics'
 import { CosyEngine } from '../server/CosyEngine'
+import { cosySegments } from '../server/CosySegments'
 import { WorkerProcess } from '../server/WorkerProcess'
 import { DeviceSink } from '../server/DeviceSink'
 import { makeDummyConfig, makeEvent } from './fixtures'
@@ -437,6 +438,38 @@ test('TurnCoordinator caps visible replies by Unicode character count', async t 
   assert.equal(text, '鲸😀'.repeat(initial.maxReplyChars / 2))
 })
 
+for (const segmented of [false, true]) test('filtered partial speech stops synthesis but drains captions, segmented=' + segmented, async t => {
+  const spoken: number[] = []
+  const rest = '[emotion:happy]后句。[emotion:sad]续句。'.repeat(22)
+  const turn = await setupTurn(t, (_, res) => {
+    writeDelta(res, '本轮1[emotion:sad]空音频[emotion:happy]2号选手。')
+    writeDelta(res, rest)
+    finishStream(res)
+  }, {
+    ttsPlaybackMode: segmented ? 'adaptive' : 'stream',
+    blockedWords: ['一二号选手'],
+    tts: {
+      ready: true, productionRtf: 1, segments: segmented ? cosySegments : undefined,
+      speechText: text => text.replace('1', '一').replace('2', '二'),
+      async *synthesize(job, _signal, fail) {
+        spoken.push(job.index)
+        yield { samples: new Float32Array(960).fill(job.index ? 0 : 0.1), sampleRate: 48000 }
+        if (job.index === 1) fail!('partial')
+      },
+    },
+  })
+  const done = await turn.start(makeEvent({ tags: ['sc'] }))
+  assert.equal(done.ok, false)
+  assert.equal(done.cancelled, false)
+  assert.deepEqual(spoken, [0, 1])
+  assert.deepEqual(turn.deviceCalls, ['submit', 'submit', 'end', 'speak_done'])
+  assert.equal(turn.events.flatMap(e => e.type === 'control' ? e.text_chunk ?? '' : []).join(''),
+    '本轮1空音频2号选手。' + '后句。续句。'.repeat(22))
+  assert.deepEqual(turn.context.getMemorySnapshot().pairs.map(p => [p.said, p.delivery]), [['本轮1', 'partial']])
+  assert.equal(turn.coordinator.operatorStatus.recentPaid[0].outcome, 'failed')
+  assert.equal(turn.metrics.counters.get('safety.blocked') ?? 0, 0)
+})
+
 for (const [name, mode, chunks, word, blockedReply, expected, allowed = false] of [
   ['keycap split in SSE', 'stream', ['这段台词出现了违1', '\uFE0F', '\u20E3禁词哦。' + secondSentence.repeat(36)], '违禁词', '', []],
   ['first job', 'adaptive', ['本轮是3号选手。'], '三号选手', '换个话题。', []],
@@ -545,9 +578,13 @@ test('speech safety takes over from the idle clock while waiting for the provide
     writeDelta(res, '本轮是3号选手。'.repeat(4))
   }, {
     blockedWords: ['三号选手'],
-    async *synthesize(sentence, _signal, _failure, _fatal, allowSpeech) {
-      now += timing.llmAbortMs - 200
-      allowSpeech?.(sentence.text.replaceAll('3', '三'))
+    tts: {
+      ready: true, productionRtf: 1,
+      speechText(text) {
+        now += timing.llmAbortMs - 200
+        return text.replaceAll('3', '三')
+      },
+      async *synthesize() { assert.fail('unapproved job reached the engine') },
     },
   })
   const cutoff = once(turn.notices, 'BARGE_IN', { signal: AbortSignal.timeout(2500) })

@@ -110,9 +110,10 @@ export async function setupTurn(
       ready: true,
       voice: 'bench',
       productionRtf: 1,
-      async *synthesize(sentence, signal, onFailure, onFatal, allowSpeech) {
-        sentences.push(sentence)
-        yield* synthesize(sentence, signal, onFailure, onFatal, allowSpeech)
+      async *synthesize(sentence, signal, onFailure, onFatal) {
+        const { id, index, text, emotion } = sentence
+        sentences.push({ id, index, text, emotion })
+        yield* synthesize(sentence, signal, onFailure, onFatal)
       },
     },
     device,

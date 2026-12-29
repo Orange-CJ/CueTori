@@ -71,10 +71,10 @@ export class TurnRuntime extends TurnCoordinator<OperatorHub> {
       settingsChanged: (filter, refresh) => this.settingsChanged(filter, refresh),
     })
     const { ttsPlaybackMode, ttsBufferMarginMs, ttsLoudnessNormalize, ttsTargetRmsDbfs, ttsEmotionGainDb,
-      cosyFirstBufferSeconds, cosyBufferSeconds, blockedWords, blockedReply, idleTopics } = config
+      blockedWords, blockedReply, idleTopics } = config
     super({
       config: { ttsPlaybackMode, ttsBufferMarginMs, ttsLoudnessNormalize, ttsTargetRmsDbfs, ttsEmotionGainDb,
-        cosyFirstBufferSeconds, cosyBufferSeconds, blockedWords, blockedReply, idleTopics },
+        blockedWords, blockedReply, idleTopics },
       completion: httpCompletion({ ...makeLlmEndpoint(config), onProviderUsage: input.onProviderUsage, budget: input.requestBudget },
         input.getLlmKey ?? (() => llmApiKey(config))),
       metrics: input.diagnostics === false ? silentDiagnostics(metrics.faults) : metrics,

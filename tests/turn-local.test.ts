@@ -192,7 +192,6 @@ test('TurnCoordinator PREVIEW with zero PCM output emits speak_done ok=false and
       ready: true,
       voice: 'bench',
       productionRtf: 1,
-      segmentText: false,
       firstBufferSec: 0,
       async *synthesize(_sentence: Sentence, _signal: AbortSignal): AsyncGenerator<AudioChunk> {
         // Yield 0 PCM chunks to simulate skipped sentence failure

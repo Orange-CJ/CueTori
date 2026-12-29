@@ -276,7 +276,6 @@ test('S1 TurnCoordinator playLocal fails when device loses readiness mid-synthes
       ready: true,
       voice: 'bench',
       productionRtf: 1,
-      segmentText: false,
       firstBufferSec: 0,
       async *synthesize(_s: Sentence, _sig: AbortSignal): AsyncGenerator<AudioChunk> {
         yield { samples: Float32Array.of(0.1, 0.2), sampleRate: audioFormat.sampleRate }

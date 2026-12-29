@@ -8,6 +8,7 @@ import { loadConfig } from '../server/config'
 import { parseOptions } from '../server/config-source.mjs'
 import { Metrics } from '../server/Metrics'
 import { CosyEngine } from '../server/CosyEngine'
+import { SpeechJob } from '../server/types'
 import { normalizePcmSamples } from '../server/LoudnessNormalizer'
 
 export const DEFAULT_FILLER_PHRASES = [
@@ -80,7 +81,7 @@ async function main(): Promise<void> {
       let total = 0
       let failed = false
       for await (const chunk of engine.synthesize(
-        { id: randomUUID(), index: i, text, emotion: 'neutral' },
+        SpeechJob.prepare(engine, { id: randomUUID(), index: i, text, emotion: 'neutral' }),
         abort.signal,
         () => { failed = true }
       )) {

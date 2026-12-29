@@ -1,3 +1,4 @@
+import { cosySegments } from './CosySegments'
 import { randomUUID } from 'node:crypto'
 import { EventEmitter, once } from 'node:events'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
@@ -358,7 +359,7 @@ export async function runLatencyAcceptance(options: LatencyAcceptanceOptions = {
           ready: true,
           voice: 'bench',
           productionRtf: 0.35,
-          segmentText: true,
+          segments: cosySegments,
           firstBufferSec: baseConfig.cosyBufferSeconds,
           initialFirstBufferSec: baseConfig.cosyFirstBufferSeconds,
           async *synthesize(_sentence: Sentence): AsyncGenerator<AudioChunk> {
@@ -735,7 +736,6 @@ export async function runFaultsAcceptance(options: FaultsAcceptanceOptions = {})
         ttsModel: workerScript,
         ttsSha256: sha,
         cosyBufferSeconds: 1,
-        cosyFirstBufferSeconds: 0.2,
       }),
       new Metrics()
     )
@@ -752,7 +752,6 @@ export async function runFaultsAcceptance(options: FaultsAcceptanceOptions = {})
       const p0 = new TTSPipeline(engine, new AbortController().signal, () => {}, {
         ttsPlaybackMode: 'adaptive',
         ttsBufferMarginMs: 0,
-        cosyFirstBufferSeconds: 0.2,
       })
       for await (const _chunk of p0.run(
         (async function* (): AsyncGenerator<Sentence> {
@@ -774,7 +773,6 @@ export async function runFaultsAcceptance(options: FaultsAcceptanceOptions = {})
       const p1 = new TTSPipeline(engine, new AbortController().signal, () => {}, {
         ttsPlaybackMode: 'adaptive',
         ttsBufferMarginMs: 0,
-        cosyFirstBufferSeconds: 0.2,
       })
       let recoveredSamples = 0
       for await (const chunk of p1.run(

@@ -60,7 +60,7 @@ async function speak() {
     for await (const chunk of pipeline.run(input())) {
       samples += chunk.samples.length
       if (outPath === null) {
-        if (!(await device.submit(chunk, sentence, pipeline.playbackSignal))) {
+        if (!(await device.submit(chunk, chunk.sentence, pipeline.playbackSignal))) {
           deviceOk = false
           break
         }

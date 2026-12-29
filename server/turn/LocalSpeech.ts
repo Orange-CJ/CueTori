@@ -62,7 +62,6 @@ export class LocalSpeech {
   private prepare(turn: LocalPlayback, text: string, voice: string): TTSPipeline {
     const { id, emotion } = turn
     const demo = turn.demoText !== null
-    this.deps.tts.voice = voice
     this.host.publishStatus()
 
     this.host.emit({
@@ -76,17 +75,14 @@ export class LocalSpeech {
       ...(demo ? {} : { text_chunk: text }),
     })
 
-    const chars = Array.from(text).length
-    const bufferSec = demo
-      ? Math.min(this.deps.config.cosyBufferSeconds, chars <= 32 ? 3 : chars <= 64 ? 3.5 : 4)
-      : undefined
+    const bufferSec = demo ? this.deps.tts.demoBufferSec?.(Array.from(text).length) : undefined
     const pipeline = new TTSPipeline(
       this.deps.tts,
       turn.abort.signal,
       this.host.emit,
       this.deps.config,
       event => this.deps.observe('pipeline', event),
-      bufferSec
+      { voice, firstBufferSec: bufferSec },
     )
 
     pipeline.failure.addEventListener('abort', () => { void turn.playback.cutoff() }, { once: true })
