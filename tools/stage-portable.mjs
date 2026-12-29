@@ -91,8 +91,14 @@ async function desktop() {
     .replace(/\]\(\.\.\/\.\.\/(docs\/[^)]+)\)/gu, '](https://github.com/Orange-CJ/CueTori/blob/' + revision + '/$1)')
   await writeFile(join(top, 'VTS.zh-CN.md'), vtsText, { flag: 'wx' })
   await writeFile(join(top, 'README.zh-CN.md'), 'CueTori v' + version + ' · Git ' + revision + '\n\n' + instructions, { flag: 'wx' })
+  const english = 'docs/INTERACTIVE.en.md'
+  check(english)
+  await writeFile(join(top, 'README.en.md'), 'CueTori v' + version + ' · Git ' + revision + '\n\n' +
+    await readFile(await checkedFile(root, english), 'utf8'), { flag: 'wx' })
   await copy(root, 'tools/Import-Model.cmd', join(top, 'Import-Model.cmd'))
   await copy(root, 'tools/Make-Voice.cmd', join(top, 'Make-Voice.cmd'))
+  check('tools/Interactive-Test.cmd')
+  await copy(root, 'tools/Interactive-Test.cmd', join(top, 'Interactive-Test.cmd'))
   check('tools/VTS.cmd')
   await copy(root, 'tools/VTS.cmd', join(top, 'VTS.cmd'))
   await mkdir(join(top, 'data'))
@@ -121,6 +127,7 @@ async function desktop() {
     build: { outDir: join(app, 'web/dist'), copyPublicDir: false, emptyOutDir: false } })
   await checkedFile(app, 'web/dist/index.html')
   await checkedFile(app, 'web/dist/rehearsal.html')
+  await checkedFile(app, 'web/dist/playground.html')
 }
 
 if (component === 'desktop') await desktop()

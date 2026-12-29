@@ -1,0 +1,29 @@
+name: Bug report or hardware results (English)
+description: Report a problem or share a hardware test. Synthetic examples only.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report is public. Remove secrets, private paths, viewer messages, memory, audio and raw logs.
+        For an interactive test, review **Preview feedback** before pasting.
+  - type: dropdown
+    id: category
+    attributes:
+      label: Category
+      options:
+        - Bug report
+        - Hardware results
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: What did you try and what happened?
+      description: Include the version, steps, expected and observed results, and any short error code.
+    validations:
+      required: true
+  - type: textarea
+    id: setup
+    attributes:
+      label: Test setup
+      description: List Windows version, simulated or real services, and hardware you actually tested.

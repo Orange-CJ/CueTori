@@ -59,11 +59,11 @@ const lines = entries => Array.from(entries, ([key, hash]) => hash + '  ' + key)
 async function checkDesktop(files) {
   const required = new Set([...supportFiles, 'desktop/main.mjs', 'desktop/rehearsal.mjs',
     'desktop/rehearsal-preload.cjs', 'desktop/rehearsalSpeech.mjs', 'contracts/rehearsal.mjs',
-    'desktop/setupCheck.mjs', 'web/dist/index.html', 'web/dist/rehearsal.html',
+    'desktop/setupCheck.mjs', 'web/dist/index.html', 'web/dist/rehearsal.html', 'web/dist/playground.html',
     'tools/prepare-assets.mjs', 'configs/emotions.extended.example.json', 'LICENSE', 'NOTICE', 'THIRD_PARTY.md',
     'LICENSES/Apache-2.0.txt', 'LICENSES/blivedm-MIT.txt', 'LICENSES/cosyvoice.cpp-MIT.txt', 'LICENSES/Web-Licenses.txt'])
   for await (const { key } of runtimeSources(root)) required.add(key)
-  const guidesAndLaunchers = ['README.zh-CN.md', 'Import-Model.cmd', 'Make-Voice.cmd', 'VTS.cmd', 'VTS.zh-CN.md']
+  const guidesAndLaunchers = ['README.zh-CN.md', 'README.en.md', 'Interactive-Test.cmd', 'Import-Model.cmd', 'Make-Voice.cmd', 'VTS.cmd', 'VTS.zh-CN.md']
   const runtime = [], modules = []
   for (const entry of files) {
     const [key] = entry
@@ -85,13 +85,13 @@ async function checkDesktop(files) {
 }
 
 async function checkPages(top, files) {
-  for (const page of ['index.html', 'rehearsal.html']) {
+  for (const page of ['index.html', 'rehearsal.html', 'playground.html']) {
     const html = await readFile(join(top, app, 'web/dist', page), 'utf8')
     const refs = [...html.matchAll(/\b(?:src|href)=["'](?:\.?\/)?(assets\/[^"'?#]+)["']/gu)]
-    if (page === 'rehearsal.html') {
+    if (page !== 'index.html') {
       const script = /<script>([\s\S]+)<\/script>/u.exec(html)?.[1]
       if (!script || refs.length || !html.includes("script-src 'sha256-" + createHash('sha256').update(script).digest('base64') + "'"))
-        throw Error('Invalid self-contained rehearsal page')
+        throw Error('Invalid self-contained page ' + page)
     } else if (!refs.some(([, path]) => path.endsWith('.js'))) throw Error('No bundled script in ' + page)
     for (const [, path] of refs) if (!files.has(app + 'web/dist/' + path)) throw Error('Missing ' + path)
   }
