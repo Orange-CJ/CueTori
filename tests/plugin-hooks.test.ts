@@ -443,6 +443,12 @@ test('external event input binds tokens to sources, only accepts normalized chat
   const server = new StandaloneWSServer({
     settings: baseSettings, token: 'boot', metrics, onCommand: async () => {},
     voices: [], modelUrl: '', externalEvents: ingress,
+    getDiagnostics: () => ({
+      llm: 'idle', tts: { ready: false, pid: 0, restarts: 0 },
+      device: { ready: false, pid: 0, bufferedMs: null, underruns: 0 },
+      input: { source: 'web', state: 'disabled', pending: 0, drops: {} },
+      memory: { lastSavedAt: null, pending: false, failures: 0 },
+    }),
   })
   await server.listen(0)
   t.after(() => server.close())
@@ -450,16 +456,26 @@ test('external event input binds tokens to sources, only accepts normalized chat
   const endpoint = origin + '/v1/events'
   const { sessionToken } = await (await fetch(origin + '/session', { method: 'POST', body: 'boot' })).json()
   const payload = { messageId: 'm1', viewerId: 'v1', nickname: ' Name ', text: '  Ａ  ＠主播  ' }
-  const data = { schemaVersion: 1, source: 'one', type: 'chat', ts: Date.now(), payload }
+  const started = Date.now()
+  const data = { schemaVersion: 1, source: 'one', type: 'chat', ts: 1, payload }
   const post = async (body: unknown, key = token, mime = 'application/json') => (await fetch(endpoint, {
     method: 'POST', headers: { authorization: 'Bearer ' + key, 'content-type': mime },
     body: JSON.stringify(body),
   })).status
+  const diagnostics = origin + '/metrics?diagnostics=1'
+  const sources = async () => (await (await fetch(diagnostics, {
+    headers: { authorization: 'Bearer ' + sessionToken },
+  })).json()).externalSources
+  assert.equal((await fetch(diagnostics, { headers: { authorization: 'Bearer ' + token } })).status, 403)
   assert.equal((await fetch(endpoint)).status, 405)
   assert.equal(await post(data, sessionToken), 403)
   assert.equal((await fetch(origin + '/plugins', { headers: { authorization: 'Bearer ' + token } })).status, 403)
+  assert.deepEqual(await sources(), ['one', 'two'].map(source => ({ source, lastAcceptedAt: null, lastRejected: null })))
   assert.equal(await post(data, token, 'text/plain'), 415)
   assert.equal(await post(data, other), 403)
+  const [one, two] = await sources()
+  assert.equal(one.lastRejected.status, 415)
+  assert.equal(two.lastRejected.status, 403)
   assert.equal(await post({ ...data, schemaVersion: 2 }), 400)
   assert.equal(await post({ ...data, source: undefined, other: 'one' }), 400)
   assert.equal(await post({ ...data, type: undefined, other: 'chat' }), 400)
@@ -485,7 +501,13 @@ test('external event input binds tokens to sources, only accepts normalized chat
   assert.equal(await post({ ...second, payload: { ...payload, text: '另一条' } }, other), 202)
   assert.deepEqual(received.slice(2).map(e => [e.uid, e.id]), received.slice(0, 2).map(e => [e.uid, e.id]))
   const next = { ...data, payload: { ...payload, messageId: 'm2', text: 'next chat' } }
+  const beforeLimit = await sources()
   assert.equal(await post(next), 429)
+  const limited = await sources()
+  assert.ok(beforeLimit[0].lastAcceptedAt >= started && beforeLimit[0].lastAcceptedAt <= Date.now())
+  assert.equal(limited[0].lastAcceptedAt, beforeLimit[0].lastAcceptedAt)
+  assert.equal(limited[0].lastRejected.status, 429)
+  assert.deepEqual(limited[1], beforeLimit[1])
   assert.equal(await post({ ...data, payload: { ...payload, text: ' ' } }), 400)
   assert.equal(await post({ ...data, type: 'sc' }), 422)
   assert.equal(await post(data, other), 403)
@@ -498,10 +520,12 @@ test('external event input binds tokens to sources, only accepts normalized chat
   t.mock.timers.tick(100)
   assert.equal(await post(next), 202)
   assert.equal(received[4].id, 'external:one::m2')
+  assert.equal((await sources())[0].lastRejected.status, 422)
   assert.equal(metrics.counters.get('drop.duplicate_id'), 2)
   t.mock.timers.reset()
   server.beginShutdown()
   assert.equal(await post(data), 503)
+  assert.equal((await sources())[0].lastRejected.status, 503)
   assert.equal(received.length, 5)
 })
 

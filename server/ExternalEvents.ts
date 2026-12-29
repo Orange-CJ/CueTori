@@ -1,4 +1,5 @@
 import { timingSafeEqual } from 'node:crypto'
+import { maxExternalSources } from '../contracts/externalSources'
 import type { WorldEvent } from '../contracts/index'
 import { pluginIdPattern } from '../contracts/plugin'
 import type { Config } from './config'
@@ -13,7 +14,7 @@ export function externalTokens(value: string | undefined): Map<string, Buffer> {
   if (!value?.trim()) return tokens
   let config: unknown
   try { config = JSON.parse(value) } catch { throw new Error('invalid VTUBER_EVENT_TOKENS JSON') }
-  if (!record(config) || Object.keys(config).length > 32) throw new Error('invalid VTUBER_EVENT_TOKENS')
+  if (!record(config) || Object.keys(config).length > maxExternalSources) throw new Error('invalid VTUBER_EVENT_TOKENS')
   for (const [source, token] of Object.entries(config)) {
     if (!pluginIdPattern.test(source) || typeof token !== 'string' || !/^[A-Za-z0-9_-]{32,128}$/u.test(token) ||
         [...tokens.values()].some(other => other.equals(Buffer.from(token))))
@@ -35,6 +36,8 @@ export class ExternalEvents {
     private readonly accept: (event: WorldEvent) => void,
   ) {}
 
+  get sources() { return this.tokens.keys() }
+
   authenticate(authorization?: string): string | null {
     const match = /^Bearer ([A-Za-z0-9_-]{32,128})$/iu.exec(authorization ?? '')
     if (!match) return null
@@ -45,7 +48,7 @@ export class ExternalEvents {
     return null
   }
 
-  submit(source: string, body: string): number {
+  submit(source: string, body: string): 202 | 400 | 403 | 422 | 429 {
     let raw: unknown
     try { raw = JSON.parse(body) } catch { return 400 }
     if (!record(raw) || raw.schemaVersion !== 1 || !Number.isSafeInteger(raw.ts) || Number(raw.ts) <= 0 ||
