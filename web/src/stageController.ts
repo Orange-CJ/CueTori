@@ -113,6 +113,7 @@ export function createStageController(deps: StageControllerDeps): StageControlle
   let desktopLoad: ((url: string, requestId?: string, rollbackOf?: string) => Promise<LoadResult>) | undefined
   const cleanups: (() => void)[] = []
   const switchWaiters = new Set<() => void>()
+  const pendingLoads = new Map<string, (rendered: string | null, ok: boolean, message: string, superseded?: boolean) => void>()
   const on: Bus['on'] = (type, handler) => {
     const off = bus.on(type, handler)
     cleanups.push(off)
@@ -375,28 +376,61 @@ export function createStageController(deps: StageControllerDeps): StageControlle
       return { ok: false, message: '未连接内核，无法切换皮套' }
     }
 
+    // A reconnect can miss A -> B -> A. Only the operator connection that started
+    // the trial may submit it, even if the load and disconnect finish in one tick.
     const trialId = controlOnly ? crypto.randomUUID() : undefined
-    const load = requestLoad(url, trialId)
-    if (load) {
-      const generation = models.generation
-      const result = await load
-      if (closed || models.generation !== generation) return { ok: false, message: '模型加载已被新请求取代' }
-      if (result.outcome !== 'loaded') {
-        return { ok: false, message: result.message, loadFailed: result.outcome === 'failed' }
+    const generation = models.generation
+    const disconnected = () => ({ ok: false, message: closed ? '控制台已关闭' : '内核连接已断开' })
+    let cancelled = false
+    let load: Promise<LoadResult> | undefined
+    let stop!: () => void
+    const interrupted = new Promise<void>(resolve => { stop = resolve })
+    const cancelTrial = () => {
+      cancelled = true
+      stop()
+      if (!load) return
+      switchWaiters.delete(cancelTrial)
+      if (trialId) {
+        desktopChannel?.postMessage({ type: 'cancel_trial', requestId: trialId })
+        pendingLoads.get(trialId)?.(null, false, disconnected().message, true)
+      } else if (host && models.generation === generation && !models.pending) {
+        host.cancelPendingLoadIfNot?.('')
+        // A local host may already have mounted the trial before returning its result.
+        if (!closed && host.currentModelUrl !== models.active) {
+          models = finishModel(models, host.currentModelUrl)
+          applyStageSync({ modelUrl: '', ...edits.confirmed })
+        }
       }
     }
+    if (operator && !sandbox) switchWaiters.add(cancelTrial)
+    let previous: Required<StageSync>
+    try {
+      load = requestLoad(url, trialId)
+      if (load) {
+        if (cancelled) cancelTrial() // Disconnected synchronously inside load().
+        const result = await Promise.race([load, interrupted])
+        if (cancelled || !result) return disconnected()
+        if (closed || models.generation !== generation) return { ok: false, message: '模型加载已被新请求取代' }
+        if (result.outcome !== 'loaded') {
+          return { ok: false, message: result.message, loadFailed: result.outcome === 'failed' }
+        }
+      }
 
-    // The old model may have received a newer snapshot or a rejected write during the download.
-    const prevModelUrl = models.active
-    const { confirmed } = edits
-    const sameModel = (confirmed.modelUrl || 'default') === currentModelId()
-    const prevCalibration = structuredClone(
-      sameModel && edits.calibration && confirmed.calibration ? confirmed.calibration : calibration
-    )
-    const prevViewport = (sameModel && edits.viewport ? confirmed.viewport : ctx.stageState.viewport) ?? defaultViewport()
-    const previous = { modelUrl: prevModelUrl, calibration: prevCalibration, viewport: prevViewport }
-    presentModel(url)
-    publishModelFields(trialId)
+      // The old model may have received a newer snapshot or a rejected write during the download.
+      const prevModelUrl = models.active
+      const { confirmed } = edits
+      const sameModel = (confirmed.modelUrl || 'default') === currentModelId()
+      const prevCalibration = structuredClone(
+        sameModel && edits.calibration && confirmed.calibration ? confirmed.calibration : calibration
+      )
+      const prevViewport = (sameModel && edits.viewport ? confirmed.viewport : ctx.stageState.viewport) ?? defaultViewport()
+      previous = { modelUrl: prevModelUrl, calibration: prevCalibration, viewport: prevViewport }
+      presentModel(url)
+      if (cancelled) return disconnected()
+      publishModelFields(trialId)
+    } finally {
+      switchWaiters.delete(cancelTrial)
+    }
 
     if (operator && !sandbox) {
       const requestId = crypto.randomUUID()
@@ -430,7 +464,7 @@ export function createStageController(deps: StageControllerDeps): StageControlle
       const cancel = () => {
         unsubscribeAck()
         globalThis.clearTimeout(timer)
-        resolveAck({ ok: false, message: closed ? '控制台已关闭' : '内核连接已断开' })
+        resolveAck(disconnected())
       }
       switchWaiters.add(cancel)
       try {
@@ -528,7 +562,6 @@ export function createStageController(deps: StageControllerDeps): StageControlle
     if (controlOnly) {
       on('preview_request', () => channel.postMessage({ type: 'preview_request' }))
       on('preview_stop', () => channel.postMessage({ type: 'preview_stop' }))
-      const pendingLoads = new Map<string, (rendered: string | null, ok: boolean, message: string, superseded?: boolean) => void>()
       const isReportedUrl = (value: unknown): value is string =>
         typeof value === 'string' && (value === '' || decodeStageModelPath(value) !== null)
       desktopLoad = (url, requestId = crypto.randomUUID(), rollbackOf) => new Promise(resolve => {
@@ -546,7 +579,7 @@ export function createStageController(deps: StageControllerDeps): StageControlle
           if (desktopTrialId === requestId) desktopTrialId = undefined
           const outcome = loadOutcome(!closed && !superseded, url, ok && rendered !== null, rendered ?? '')
           // A lost reply can be reconciled by inspect_model, or remain unconfirmed.
-          if (!closed && rendered === null) reportStageModel(null)
+          if (!closed && rendered === null && !superseded) reportStageModel(null)
           else if (!closed && rendered !== null && rendered !== ctx.stageModel?.renderedUrl)
             reportStageModel({ renderedUrl: rendered })
           resolve({ outcome, message })
@@ -751,12 +784,20 @@ export function createStageController(deps: StageControllerDeps): StageControlle
             }
             reportModel(requestId, result.outcome === 'loaded', result.message)
           })
-        } else if (msg.type === 'inspect_model' && host !== null) {
-          if (trial && trial.id === msg.requestId && trial.mountedEpoch === undefined) {
+        } else if ((msg.type === 'inspect_model' || msg.type === 'cancel_trial') && host !== null) {
+          // The old model can still be visible at the same URL after a failed reload.
+          const owned = currentTrial(msg.requestId)
+          if (owned && owned.mountedEpoch === undefined) {
             trial = undefined
-            if (!models.pending) host.cancelPendingLoadIfNot?.(host.currentModelUrl)
+            if (!models.pending) host.cancelPendingLoadIfNot?.('')
           }
-          reportModel(msg.requestId, true, '桌面舞台加载超时')
+          if (msg.type === 'inspect_model') {
+            reportModel(msg.requestId, owned?.mountedEpoch !== undefined, '桌面舞台加载超时')
+          } else if (owned?.mountedEpoch !== undefined) {
+            // The renderer mounted the trial but the operator never submitted it.
+            trial = undefined
+            applyStageSync({ modelUrl: '', ...edits.confirmed })
+          }
         }
       }
       on('viewport', value => {

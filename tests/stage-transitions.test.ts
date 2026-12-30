@@ -55,6 +55,7 @@ function pair(t: TestContext) {
     get currentModelUrl() { return rendered },
     async load(url: string) { rendered = url; return true },
     unload() { rendered = '' },
+    cancelPendingLoadIfNot: t.mock.fn((_keep: string) => undefined),
   }
   const display = createStageController({
     ...shared, ctx: stage, bus: stage.bus, calibration: stage.cfg, host,
@@ -369,6 +370,40 @@ test('a reconnected empty stage drops a rejected desktop trial', async t => {
   expectBoth('', 7)
 })
 
+for (const outcome of ['pending', 'failed', 'loaded']) {
+  test(`desktop inspects a same-URL reload after a missing reply: ${outcome}`, { timeout: 3000 }, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const { control, stage, host, snapshot, nextWrite, settle, writes } = pair(t)
+    snapshot({ modelUrl: a, viewport: viewport(7) })
+    await setImmediate()
+    assert.equal(host.currentModelUrl, a)
+
+    let finish!: (ok: boolean) => void
+    const pending = new Promise<boolean>(resolve => { finish = resolve })
+    host.load = async () => outcome === 'pending' ? pending : outcome === 'loaded'
+    const post = BroadcastChannel.prototype.postMessage
+    let inspecting = false
+    t.mock.method(BroadcastChannel.prototype, 'postMessage', function (this: BroadcastChannel, msg: { type: string }) {
+      if (msg.type === 'inspect_model') inspecting = true
+      if (msg.type === 'load_model_result' && !inspecting) return
+      post.call(this, msg)
+    })
+    const switching = control.switchModel!(a)
+    const delivered = new Promise<void>(resolve => stage.bus.on('preview_request', () => resolve()))
+    control.bus.emit('preview_request', undefined)
+    await delivered
+    t.mock.timers.tick(timing.modelLoadMs + 1000)
+    if (await Promise.race([nextWrite().then(() => true), switching.then(() => false)])) settle(0, true)
+    const result = await switching
+    finish(true) // A late success cannot revive a timed-out trial.
+    await setImmediate()
+    assert.equal(inspecting, true)
+    assert.deepEqual(host.cancelPendingLoadIfNot.mock.calls.map(c => c.arguments), outcome === 'pending' ? [['']] : [])
+    assert.equal(result.ok, outcome === 'loaded')
+    assert.equal(writes.length, outcome === 'loaded' ? 1 : 0)
+  })
+}
+
 test('desktop retry fields cannot overwrite a newer snapshot of the same model', async t => {
   const { control, stage, snapshot, nextWrite, settle, expectBoth } = pair(t)
   snapshot({ modelUrl: a, viewport: viewport(7) })
@@ -431,6 +466,46 @@ test('a desktop trial cannot interrupt the authoritative download and can retry 
   settle(0, true)
   assert.ok((await retry).ok)
   expectBoth(b, 0)
+})
+
+for (const target of [a, b]) {
+  test(`disconnect retires an unsubmitted desktop trial of ${target} even if the URL reconnects unchanged`, { timeout: 3000 }, async t => {
+    const { control, stage, host, snapshot, writes, expectBoth } = pair(t)
+    snapshot({ modelUrl: a, viewport: viewport(7) })
+    await setImmediate()
+    let finish!: (ok: boolean) => void
+    host.load = () => new Promise(resolve => { finish = resolve })
+    const switching = control.switchModel!(target)
+    const flush = () => new Promise<void>(resolve => {
+      const off = stage.bus.on('preview_stop', () => { off(); resolve() })
+      control.bus.emit('preview_stop', undefined)
+    })
+    await flush()
+    control.bus.emit('connection', { connected: false, operator: true })
+    control.bus.emit('connection', { connected: true, operator: true })
+    snapshot({ modelUrl: a, viewport: viewport(29) })
+    await flush()
+    assert.deepEqual(host.cancelPendingLoadIfNot.mock.calls.map(c => c.arguments), [['']])
+    assert.equal((await switching).ok, false)
+    finish(true)
+    await setImmediate()
+    expectBoth(a, 29)
+    assert.equal(writes.length, 0)
+  })
+}
+
+test('disconnect after mounting but before the desktop reply restores the confirmed model', { timeout: 3000 }, async t => {
+  const { control, stage, snapshot, expectBoth, writes } = pair(t)
+  snapshot({ modelUrl: a, viewport: viewport(7) })
+  await setImmediate()
+  const restored = new Promise<void>(resolve => stage.bus.on('load_model', ({ url }) => {
+    if (url === b) control.bus.emit('connection', { connected: false, operator: true })
+    if (url === a) resolve()
+  }))
+  assert.equal((await control.switchModel!(b)).ok, false)
+  await restored
+  expectBoth(a, 7)
+  assert.equal(writes.length, 0)
 })
 
 test('disconnect settles a pending model switch and disables the old ACK', async t => {
