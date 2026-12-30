@@ -9,7 +9,7 @@ type Connection = { ok: true; mode: 'new' | 'pair' | 'inspect'; port: number }
 type Failure = { ok: false; message: string }
 type Preview = {
   name: string; port: number; expressions: number
-  archive?: { name: string; source: 'new' | 'backup' | 'saved'; byName: boolean; bindings: number; bufferMs: number; recovery: boolean }
+  archive?: { name: string; source: 'new' | 'backup' | 'saved'; byName: boolean; unbound: boolean; bindings: number; bufferMs: number; recovery: boolean }
 }
 
 export interface VtsSetupBridge {
@@ -98,7 +98,7 @@ export default function VtsSetupWizard({ bridge, usingVts, canApplyProfiles, con
     <StudioButton size="sm" disabled={confirming || waiting}
       onClick={() => { clearAck(); setAck(null); setManaging(true) }}>{t('管理皮套档案', 'Manage profiles')}</StudioButton>
   )
-  if (managing || (state?.ok && state.mode === 'recover')) {
+  if (managing || preview?.archive || (state?.ok && state.mode === 'recover')) {
     const entry = preview?.archive
     const choice = preview?.choice
     return entry && preview ? (
@@ -107,12 +107,13 @@ export default function VtsSetupWizard({ bridge, usingVts, canApplyProfiles, con
           <div className="flex items-start gap-2">
             <ScanFace className="mt-0.5 size-4 shrink-0 text-sky-300" />
             <strong className="min-w-0 break-all text-slate-100">{operatorLabel(sourceLabel[entry.source])} · {entry.name}</strong>
-            <StudioButton size="xs" className="ml-auto shrink-0" disabled={confirming} onClick={back}>{t('返回档案', 'Back to profiles')}</StudioButton>
+            <StudioButton size="xs" className="ml-auto shrink-0" disabled={confirming} onClick={back}>{choice ? t('返回档案', 'Back to profiles') : t('上一步', 'Previous')}</StudioButton>
           </div>
           <span className="break-all text-slate-300">{t('VTS 当前皮套 ·', 'Current VTS avatar ·')} {preview.name} {t('· 端口', '· Port')} {preview.port}</span>
           <span className="text-slate-400">{t('缓冲', 'Buffer')} {entry.bufferMs} {t('ms · 已绑定', 'ms · Bound')} {entry.bindings} {t('个表情 · MouthOpen 可用', 'expressions · MouthOpen available')}</span>
           {entry.source === 'new' && <span>{t('将使用默认动作参数，保留其他皮套的设置。', 'Uses default motion settings and preserves other avatars’ settings.')}</span>}
           {entry.source === 'backup' && <span>{t('恢复后，原档案的参数将保留为备份。', 'The original profile settings will be saved as a backup.')}</span>}
+          {entry.unbound && !entry.byName && <span className="text-amber-200">{t('原配置尚未绑定模型 ID。请确认这套参数属于当前皮套，保存后将按 ID 识别。', 'This profile is not linked yet. Verify the settings belong to this avatar. Saving links its model ID.')}</span>}
           {entry.byName && (
             <>
               <span className="text-amber-200">{t('按原名称匹配，请确认这是原皮套。保存后将按模型 ID 识别。', 'Matched by name. Confirm this is the original avatar. Saving links the model ID.')}</span>
@@ -187,7 +188,7 @@ export default function VtsSetupWizard({ bridge, usingVts, canApplyProfiles, con
           </label>
           {!valid && <span className="text-rose-300">{t('端口应为 1–65535 之间的整数。', 'Enter a whole number from 1 to 65535.')}</span>}
           <p className="m-0 text-slate-400">
-            {state.mode === 'pair' ? t('已找到配置，只补充授权。', 'Settings found. Only authorization is needed.') : state.mode === 'inspect' ? t('已找到授权，只补充模型配置。', 'Authorization found. Only model setup is needed.') : t('首次连接需要在 VTS 中允许授权。', 'Allow access in VTS on first connection.')}
+            {state.mode === 'pair' ? t('配对会保留原配置。模型 ID 匹配时会同时登记档案。', 'Pairing keeps your settings and records a matching model ID in the profile library.') : state.mode === 'inspect' ? t('已找到授权，只补充模型配置。', 'Authorization found. Only model setup is needed.') : t('首次连接需要在 VTS 中允许授权。', 'Allow access in VTS on first connection.')}
             {t('只连接本机，预览期间不会驱动角色或切换舞台。', 'Connects locally. Preview keeps the avatar and stage unchanged.')}
           </p>
           {ack && <div role="status"><AckBanner ack={ack} /></div>}

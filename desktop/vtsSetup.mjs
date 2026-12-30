@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { vtsChangeMs } from '../contracts/vts.mjs'
 import { matchesVtsModel, readProfile, readVtsToken } from '../tools/vts-bridge/profile.mjs'
-import { chooseProfile, displayName, hasProfiles, snapshot } from './vtsProfiles.mjs'
+import { chooseProfile, displayName, firstProfile, hasProfiles, snapshot } from './vtsProfiles.mjs'
 import { runVoiceProcess as runTool } from './voiceProcess.mjs'
 import { t } from './locale.mjs'
 
@@ -158,15 +158,20 @@ export async function prepareVtsSetup({ dir, port, stagePort, nodeBin, env, sign
         return { ok: false, message }
       if (existing && !matchesVtsModel(dir, port, existing.model, model))
         return { ok: false, message: t('当前皮套与已有配置不符，请在 VTS 中加载原皮套后重试。', 'The current avatar differs from the saved configuration. Load the original avatar in VTS and retry.') }
-      const selected = selection?.match(id, model.modelName, suggestedProfile)
-      if (selection && !selected)
-        return { ok: false, message: t('VTS 当前皮套与所选档案不符。请手动加载对应皮套，或使用自动识别。', 'The VTS avatar differs from this profile. Load the matching avatar or use auto-detection.') }
-      const profile = selected?.profile ?? before.profile ?? JSON.stringify(suggestedProfile, null, 2) + '\n'
       const name = displayName(model.modelName)
+      const create = body => save(dir, before, body, token)
+      // Pairing alone cannot migrate a name-only file. An exact ID goes through the library lock and rollback.
+      const draft = selection ? selection.match(model.modelName, suggestedProfile)
+        : existing && existing.model !== id ? { profile: before.profile, save: () => create(before.profile) }
+        : firstProfile(dir, before, suggestedProfile, model.modelName, create)
+      if (!draft) return { ok: false, message: selection && (choice.index !== null || choice.separate)
+        ? t('VTS 当前皮套与所选档案不符。请手动加载对应皮套，或使用自动识别。', 'The VTS avatar differs from this profile. Load the matching avatar or use auto-detection.')
+        : t('模型 ID 与未绑定的旧档案冲突。请核实后从列表选用原档案，或使用独立运行目录。', 'The model ID conflicts with an unlinked profile. Verify and select the original profile from the list or use a separate runtime folder.') }
+      const { profile, save: saveDraft, details } = draft
       return {
         ok: true,
         preview: { name: name || t('当前模型', 'Current model'), port, expressions: expressions.length,
-          ...(selected && { archive: selected.details }) },
+          ...(details && { archive: details }) },
         preflight: async (check, checkSignal = signal) => {
           // A parked bridge may exit while the operator reviews the draft or the check runs.
           const blocked = await checkPrepared?.(checkSignal)
@@ -181,7 +186,7 @@ export async function prepareVtsSetup({ dir, port, stagePort, nodeBin, env, sign
           if (result !== null || !checkPrepared) return result
           return checkPrepared(checkSignal)
         },
-        save: selected?.save ?? (() => save(dir, before, profile, token)),
+        save: saveDraft,
       }
     })
   } catch {

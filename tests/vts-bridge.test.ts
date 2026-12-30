@@ -596,21 +596,41 @@ test('VTS first setup previews without writing live files, checks the same ID an
   assert.deepEqual(await readdir(dir), [])
   model.modelID = 'model-one'
   assert.equal(await draft.preflight(verify), 'ready')
+  const open = fs.openSync
+  const broken = t.mock.method(fs, 'openSync', (...args: Parameters<typeof open>) => {
+    if (args[0] === file) throw Error('simulated initial profile creation failure')
+    return open(...args)
+  })
+  syncBuiltinESMExports()
+  try { assert.ok(draft.save()) } finally { broken.mock.restore(); syncBuiltinESMExports() }
+  assert.deepEqual(await readdir(dir), [])
   assert.equal(draft.save(), null)
   assert.equal(await readFile(token, 'utf8'), 'test-only-credential')
   assert.equal((await readProfile(dir)).model, 'model-one')
   assert.equal(calls.filter(x => x === 'AuthenticationToken').length, 1)
-  assert.deepEqual((await readdir(dir)).sort(), ['vts-token', 'vts.json'])
+  assert.deepEqual((await readdir(dir)).sort(), ['vts-profiles.json', 'vts-token', 'vts.json'])
+  model.modelID = 'model-two'
+  assert.equal(await verify(dir, false), 'model')
+  model.modelID = 'model-one'
 
   await rm(file)
+  assert.equal((await vtsSetupState(dir)).mode, 'recover')
+  await rm(join(dir, 'vts-profiles.json'))
   const resume = await prepareVtsSetup({ ...options, mode: 'inspect' })
-  assert.ok(resume.ok && resume.save)
+  assert.ok(resume.ok && resume.preflight && resume.save)
   assert.equal(calls.filter(x => x === 'AuthenticationToken').length, 1)
-  model.modelName = 'Named avatar'
-  const edited = JSON.stringify({ ...profile, model: model.modelName, expressions: {}, mapping: { mouthOpenScale: 0.8 } })
+  assert.equal(await resume.preflight(verify), 'ready')
+  const edited = JSON.stringify({ ...profile, model: 'Named avatar', expressions: {}, mapping: { mouthOpenScale: 0.8 } })
   await writeFile(file, edited)
   assert.ok(resume.save())
   assert.equal(await readFile(file, 'utf8'), edited)
+  await rm(file)
+  assert.equal(resume.save(), null)
+  model.modelID = 'model-two'
+  assert.equal(await verify(dir, false), 'model')
+  model.modelID = 'model-one'
+  model.modelName = 'Named avatar'
+  await writeFile(file, edited)
   await rm(token)
   assert.deepEqual(await vtsSetupState(dir), { ok: true, mode: 'pair', port: profile.port })
   const paired = await prepareVtsSetup({ ...options, mode: 'pair' })
@@ -628,6 +648,66 @@ function profileList(dir: string) {
   assert.ok('profiles' in result)
   return result
 }
+
+test('an unbound profile key cannot automatically claim a different avatar by ID', async t => {
+  const { dir, file, token, options, model } = await setupPeer(t)
+  const original = JSON.stringify({ port: options.port, model: model.modelName, bufferMs: 62, expressions: {} })
+  await writeFile(file, original)
+  assert.ok(vtsProfiles(dir, { revision: profileList(dir).revision, index: 0, action: 'backup' }).ok)
+  const index = join(dir, 'vts-profiles.json')
+  const before = await readFile(index, 'utf8')
+  model.modelID = model.modelName
+  model.modelName = 'Other'
+  const preview = (index: number | null) => prepareVtsSetup({ ...options, mode: 'profiles',
+    choice: { revision: profileList(dir).revision, index, restore: false } })
+  assert.equal((await preview(null)).ok, false)
+  const explicit = await preview(0)
+  assert.ok(explicit.preview?.archive?.unbound)
+  assert.equal(explicit.preview.archive.byName, false)
+  assert.equal(await readFile(file, 'utf8'), original)
+  await rm(file)
+  assert.equal((await preview(null)).ok, false)
+  await rm(token)
+  assert.equal((await prepareVtsSetup(options)).ok, false)
+  assert.deepEqual(await readdir(dir), ['vts-profiles.json'])
+  assert.equal(await readFile(index, 'utf8'), before)
+})
+
+test('pairing registers an exact ID without rewriting the active file and recovery previews the saved mapping', async t => {
+  const { dir, file, token, options, model, verify } = await setupPeer(t)
+  const original = JSON.stringify({ port: options.port, model: model.modelID, bufferMs: 51,
+    expressions: { happy: 'local.exp3.json' }, mapping: { mouthOpenScale: 0.71 } })
+  await writeFile(file, original)
+  await rm(token)
+  const pair = await prepareVtsSetup({ ...options, mode: 'pair' })
+  assert.ok(pair.preview?.archive?.unbound && pair.preflight && pair.save)
+  assert.equal(await pair.preflight(verify), 'ready')
+  const lock = join(dir, 'vts-profiles.json.lock')
+  await writeFile(lock, '')
+  assert.ok(pair.save())
+  await rm(lock)
+  assert.deepEqual(await readdir(dir), ['vts.json'])
+  assert.equal(pair.save(), null)
+  assert.equal(await readFile(file, 'utf8'), original)
+  const previous = { ...model }
+  model.modelName = model.modelID
+  model.modelID = 'another-model'
+  assert.equal(await verify(dir, false), 'model')
+  Object.assign(model, previous)
+
+  await rm(file)
+  await rm(token)
+  const draft = await prepareVtsSetup(options)
+  const saved = draft.preview?.archive
+  assert.ok(saved?.recovery && draft.preflight && draft.save)
+  assert.equal(saved.source, 'saved')
+  assert.equal(saved.unbound, false)
+  assert.equal(saved.bufferMs, 51)
+  assert.equal(saved.bindings, 1)
+  assert.equal(await draft.preflight(verify), 'ready')
+  assert.equal(draft.save(), null)
+  assert.equal(await readFile(file, 'utf8'), original)
+})
 
 test('managed VTS checks the parked bridge before preview and on both sides of profile preflight', async t => {
   const { dir, options, calls, file } = await setupPeer(t)

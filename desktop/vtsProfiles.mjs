@@ -96,7 +96,7 @@ function sameFiles({ dir, before, text }) {
 
 // Serialize short local writes, including across desktops. Stage in the same directory,
 // commit the active profile last and roll back the index if replacement fails.
-function commit(book, profile, preserveOriginal = false) {
+function commit(book, { profile, preserveOriginal = false, create } = {}) {
   const { dir, items, before, text, active } = book
   const index = join(dir, library)
   const live = join(dir, 'vts.json')
@@ -120,14 +120,18 @@ function commit(book, profile, preserveOriginal = false) {
     if (!sameFiles(book)) return changed()
     const target = replace ? stage(live, profile) : null
     const staged = stage(index, raw)
-    const rollback = replace && text !== null ? stage(index, text) : null
+    const rollback = (replace || create) && text !== null ? stage(index, text) : null
     if (!sameFiles(book)) return changed()
     if (replace && before.profile !== null && (active < 0 || preserveOriginal))
       writeFileSync(live + '.' + randomUUID() + '.bak', before.profile, { flag: 'wx', mode: 0o600 })
     renameSync(staged, index)
-    if (target) {
-      try { renameSync(target, live) }
-      catch {
+    if (target || create) {
+      let failure
+      try {
+        if (create) failure = create()
+        else renameSync(target, live)
+      } catch { failure = failed() }
+      if (failure) {
         try {
           if (rollback) renameSync(rollback, index)
           else unlinkSync(index)
@@ -135,7 +139,7 @@ function commit(book, profile, preserveOriginal = false) {
           if (rollback) temp.delete(rollback)
           return t('当前配置未替换，但档案库未能回滚。请保留运行目录中的临时文件并核对档案。', 'The active profile is unchanged. The library could not be restored. Keep the temporary files and check your profiles.')
         }
-        return failed()
+        return failure
       }
     }
     return null
@@ -152,6 +156,59 @@ function commit(book, profile, preserveOriginal = false) {
       catch (error) { console.warn('vts.profiles.lock_cleanup', error.code) }
     }
   }
+}
+
+function addProfile(items, suggested) {
+  const profile = JSON.stringify(suggested, null, 2) + '\n'
+  const row = { id: suggested.model, name: '', profile, parsed: parseSaved(profile), backup: null }
+  items.push(row)
+  return row
+}
+
+// A matching file key is not proof of identity. Only confirmed IDs can be
+// recovered automatically. Unbound keys require an explicit profile selection.
+function profileDraft(book, modelName, suggested, { row, choice, create }) {
+  const { items } = book
+  const { port, model: id } = suggested
+  const slot = items.find(item => item.parsed.port === port && item.parsed.model === id)
+  if (slot?.id === null && slot !== row) return
+  const legacy = item => item.parsed.port === port && !item.id && item.parsed.model === modelName
+  let target = row ?? slot ?? (choice && items.find(legacy))
+  if (target && (slot ? target !== slot : !legacy(target))) return
+  if (choice?.separate) {
+    if (slot || !target) return
+    target = undefined
+  }
+  const byName = !slot && !!target
+  const source = choice?.restore ? 'backup' : !target ? 'new' : 'saved'
+  const unbound = target?.id === null
+  target ??= addProfile(items, suggested)
+  if (choice?.restore) [target.profile, target.backup] = [target.backup, target.profile]
+  if (byName) {
+    const bind = raw => JSON.stringify({ ...JSON.parse(raw.replace(/^\uFEFF/u, '')), model: id }, null, 2) + '\n'
+    target.profile = bind(target.profile)
+    if (target.backup) {
+      target.backup = bind(target.backup)
+      parseSaved(target.backup)
+    }
+  }
+  target.id = id
+  target.name ||= displayName(modelName) || t('皮套 ', 'Avatar ') + items.length
+  const { profile, name } = target
+  const { bindings, bufferMs } = parseSaved(profile)
+  return {
+    profile,
+    details: choice || source === 'saved'
+      ? { name, source, byName, unbound, bufferMs, bindings: bindings.size, recovery: book.active < 0 }
+      : undefined,
+    save: () => commit(book, create ? { create: () => create(profile) }
+      : { profile, preserveOriginal: byName && target === items[book.active] }),
+  }
+}
+
+export function firstProfile(dir, before, suggested, modelName, create) {
+  const book = openLibrary(dir, before)
+  return profileDraft(book, modelName, suggested, { row: book.items[book.active], create })
 }
 
 function selected(book, choice) {
@@ -197,45 +254,6 @@ export function chooseProfile(dir, before, choice, requestedPort) {
   return {
     port,
     approve: book.port === undefined,
-    match(id, modelName, suggested) {
-      const { items } = book
-      const available = items.filter(item => item.parsed.port === suggested.port)
-      const known = available.find(item => item.id === id) ??
-        available.find(item => !item.id && item.parsed.model === id)
-      const legacy = item => !item.id && item.parsed.model === modelName
-      let target = row ?? known ?? available.find(legacy)
-      if (target && (known ? target !== known : !legacy(target))) return
-      if (choice.separate) {
-        if (known || !target) return
-        target = undefined
-      }
-      const byName = !known && !!target
-      const source = choice.restore ? 'backup' : !target ? 'new' : 'saved'
-      if (!target) {
-        const profile = JSON.stringify(suggested, null, 2) + '\n'
-        target = { id, name: '', profile, parsed: parseSaved(profile), backup: null }
-        items.push(target)
-      }
-      if (choice.restore) [target.profile, target.backup] = [target.backup, target.profile]
-      // A name-only file could otherwise reattach to a different, identically named
-      // model after restart. Only the confirmed draft adopts the inspected ID.
-      if (byName) {
-        const bind = raw => JSON.stringify({ ...JSON.parse(raw.replace(/^\uFEFF/u, '')), model: id }, null, 2) + '\n'
-        target.profile = bind(target.profile)
-        if (target.backup) {
-          target.backup = bind(target.backup)
-          parseSaved(target.backup)
-        }
-      }
-      target.id = id
-      target.name ||= displayName(modelName) || '皮套 ' + items.length
-      const { profile, name } = target
-      const { bindings, bufferMs } = parseSaved(profile)
-      return {
-        profile,
-        details: { name, source, byName, bufferMs, bindings: bindings.size, recovery: book.active < 0 },
-        save: () => commit(book, profile, byName && target === items[book.active]),
-      }
-    },
+    match: (modelName, suggested) => profileDraft(book, modelName, suggested, { row, choice }),
   }
 }
