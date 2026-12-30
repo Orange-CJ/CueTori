@@ -335,7 +335,7 @@ BliveChat 与 Web 直连共用聚合窗口、回复优先级和抢占限频。�
 
 「管理明细」支持修改和测试。首次保存以[内置词库](../plugins/meme-wiki/entries.json)为底本，在当前运行目录创建 `plugins/meme-wiki/entries.json`。默认完整路径为 `runtime/plugins/meme-wiki/entries.json`。升级前请备份自己维护的词库，迁移方式见[插件接入指南](PLUGIN-HOOKS.zh-CN.md)。
 
-[插件接入指南](PLUGIN-HOOKS.zh-CN.md)包含事件订阅与过滤、模型请求前补充资料、具名工具调用与结果回传，以及默认关闭的本机 `POST /v1/events` 和 [`POST /v2/events`](PLUGIN-HOOKS.zh-CN.md#v2-普通聊天)。V2 普通聊天和[结构化礼物](PLUGIN-HOOKS.zh-CN.md#v2-结构化礼物)需在启动前同时设置 `VTUBER_EVENT_TOKENS_V2` 和 `VTUBER_EVENT_SOURCES_V2`，逐来源绑定一个房间和授权。V1 变量与 Twitch 适配器保持原样。可选清单 `plugins/meme-wiki/with-tools.json` 授予两个查询工具，模型主动调用会多一次请求。原 V1 插件可沿用原有权限和握手。
+[插件接入指南](PLUGIN-HOOKS.zh-CN.md)包含事件订阅与过滤、模型请求前补充资料、具名工具调用与结果回传，以及默认关闭的本机 `POST /v1/events` 和 [`POST /v2/events`](PLUGIN-HOOKS.zh-CN.md#v2-普通聊天)。V2 普通聊天、[结构化礼物](PLUGIN-HOOKS.zh-CN.md#v2-结构化礼物)和[聊天撤回](PLUGIN-HOOKS.zh-CN.md#v2-普通聊天撤回)需在启动前同时设置 `VTUBER_EVENT_TOKENS_V2` 和 `VTUBER_EVENT_SOURCES_V2`，逐来源绑定一个房间和授权。撤回须显式授予 `message.revoke.own`，收到 `202` 后按原目标复查至 `200`。V1 变量与 Twitch 适配器保持原样。可选清单 `plugins/meme-wiki/with-tools.json` 授予两个查询工具，模型主动调用会多一次请求。原 V1 插件可沿用原有权限和握手。
 
 单独加 `--plugins-config <文件>` 时仅加载指定清单，保留清单授权和原有开关记录。若要同时保留内置梗百科、语音和视觉，在新内核的同一命令末尾加 `--with-builtin-plugins`，清单中只列外部插件。详见[组合加载与停用记录](PLUGIN-HOOKS.zh-CN.md#自定义清单)。回放沿用单独加载方式。
 

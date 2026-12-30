@@ -44,7 +44,7 @@ function ExternalInputs({ rows, stale }: { rows: ExternalSourceStatus[]; stale: 
     400: t('格式错误', 'Invalid message'), 403: t('来源或权限不符', 'Source or permission mismatch'),
     413: t('请求过大', 'Payload too large'), 415: t('内容类型错误', 'Unsupported content type'),
     422: t('不支持的事件', 'Unsupported event'), 429: t('本机限流', 'Local rate limit'),
-    503: t('正在关停', 'Shutting down'),
+    503: t('正在关停或容量不足', 'Shutting down or at capacity'),
   }
   return (
     <StudioCard title={t('外部输入', 'External inputs')} icon={<MessagesSquare />}
