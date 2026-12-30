@@ -97,11 +97,16 @@ local function start_refresh()
         reject(scene_source, "浏览器没有 refreshnocache 按钮")
         return
     end
-    obs.obs_source_addref(source)
+    local retained = obs.obs_source_get_ref(source)
+    if retained == nil then
+        obs.obs_properties_destroy(properties)
+        reject(scene_source, "浏览器源已失效")
+        return
+    end
     obs.obs_sceneitem_addref(browser)
     obs.obs_sceneitem_addref(cover)
     active = { scene_source = scene_source, browser = browser, cover = cover,
-        source = source, properties = properties, button = button,
+        source = retained, properties = properties, button = button,
         started = obs.os_gettime_ns(), frames = 0, refreshed = false, hold_ms = hold_ms,
         ready_file = ready_file, baseline_token = read_ready_token(ready_file),
         last_poll = 0, ready_seen_at = 0 }
