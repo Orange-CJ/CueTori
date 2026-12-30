@@ -245,6 +245,7 @@ if (subtitleOnly) {
 
     if (obs) {
       if (showEmbeddedSubtitle) {
+        uiMount.classList.add('obs-subtitles')
         const { mountSubtitle } = await import('./subtitleEntry')
         if (disposed) return
         subtitleStore = new SubtitleStore(bus)

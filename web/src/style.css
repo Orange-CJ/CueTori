@@ -88,6 +88,19 @@ body.subtitle-unlocked .subtitle-drag-chrome {
   -webkit-backdrop-filter: blur(14px);
 }
 
+/* Avoid a costly first paint on the same OBS thread as Live2D. */
+.obs-subtitles .subtitle-card {
+  background: #0c0e14e7;
+  box-shadow: none;
+}
+
+/* Resolve Latin and CJK fonts on mount without adding text to the live region. */
+.obs-subtitles .subtitle-card:empty::before {
+  content: "A字";
+  position: absolute;
+  visibility: hidden;
+}
+
 @keyframes tally-pulse {
   0%, 100% {
     opacity: 1;
