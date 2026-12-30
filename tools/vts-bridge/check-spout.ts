@@ -61,7 +61,7 @@ try {
     throw Error('Expected Spout2 Capture / ' + sender + ' / Premultiplied Alpha')
   const { propertyItems } = await get('GetInputPropertiesListPropertyItems',
     { inputName: source, propertyName: 'spoutsenders' })
-  if (!Array.isArray(propertyItems) || !propertyItems.some(p => p?.itemValue === sender))
+  if (!Array.isArray(propertyItems) || !propertyItems.some(p => p?.itemValue === sender && p.itemEnabled !== false))
     throw Error('Spout sender unavailable: ' + sender)
   const { currentProgramSceneName: sceneName } = await get('GetCurrentProgramScene')
   const { sceneItems } = await get('GetSceneItemList', { sceneName })
