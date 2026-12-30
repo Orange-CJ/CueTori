@@ -124,6 +124,7 @@ export async function openRehearsal(cli, { firstVisit, makerOnly, studioArgs, on
     ...(app.isPackaged ? [] : ['desktop/main.mjs']),
     '--playground', ...(cli.runtimeOverride ? ['--runtime-dir', resolve(cli.runtimeOverride)] : []),
   ]))
+  view.on('render-process-gone', () => window.destroy())
   // Closing while the page loads rejects loadURL before Electron emits 'closed'.
   window.once('close', () => pending.abort())
   window.once('closed', () => { pending.abort(); app.quit() })

@@ -202,7 +202,7 @@ async function exitApp(code = 0, failure = null, relaunchArgs = null) {
     // A killed child can have exited without flushing the previous session.
     if (exitCode !== 0 || result?.code !== 0) {
       exitCode ||= 1
-      failure = { title: t('已取消渲染端切换', 'Renderer switch cancelled'), message: t('托管内核未正常退出，请检查运行目录中的 desktop-kernel.log 后手动启动。', 'The managed kernel did not exit cleanly. Check desktop-kernel.log in the runtime folder and start CueTori manually.') }
+      failure = { title: t('已取消桌面重启', 'Desktop restart cancelled'), message: t('托管内核未正常退出，请检查运行目录中的 desktop-kernel.log 后手动启动。', 'The managed kernel did not exit cleanly. Check desktop-kernel.log in the runtime folder and start CueTori manually.') }
     } else {
       try {
         app.relaunch({ args: relaunchArgs })
@@ -801,8 +801,7 @@ if (owner) app.whenReady().then(async () => {
               })
               if (response !== 1 || shuttingDown) return
               if (!voiceSetupBase()) return await dialog.showMessageBox(control, existingConfig())
-              app.relaunch({ args: ['--voice-setup', ...args] })
-              await exitApp(0)
+              await exitApp(0, null, ['--voice-setup', ...args])
             } catch (error) {
               console.error('desktop.voice-setup', String(error))
             } finally {
