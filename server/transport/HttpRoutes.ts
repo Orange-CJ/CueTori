@@ -199,7 +199,10 @@ export class HttpRoutes {
     if (body === null) return reply(413)
     if (this.server.isShuttingDown()) return reply(503)
     if (version === 2 && !isUtf8(body)) return reply(400)
-    reply(ingress.submit(source, body.toString('utf8')))
+    const result = ingress.submit(source, body.toString('utf8'))
+    // A status check is neither a new acceptance nor a rejection.
+    if (result === 'pending' || result === 'saved') res.writeHead(result === 'saved' ? 200 : 202).end()
+    else reply(result)
   }
 
   private async plugins(req: IncomingMessage, res: ServerResponse, admin: boolean): Promise<void> {

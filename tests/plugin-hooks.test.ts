@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import type { WorldEvent } from '../contracts/index'
 import type { ExternalSourceStatus } from '../contracts/externalSources'
 import { buildLookup } from '../plugins/meme-wiki/lookup.mjs'
-import { ExternalEvents, externalTokens } from '../server/ExternalEvents'
+import { ExternalEvents, externalRevocations, externalTokens } from '../server/ExternalEvents'
 import { Metrics } from '../server/Metrics'
 import { loadPluginConfig, PluginHost } from '../server/PluginHost'
 import { PluginRPC } from '../server/PluginRPC'
@@ -18,7 +18,7 @@ import { observeChatTools, ToolRound } from '../server/ModelTools'
 import { invokeTools, type ModelTool } from '../server/turn/ModelCompletion'
 import { StandaloneWSServer } from '../server/StandaloneWSServer'
 import { sanitizeChildEnv } from '../server/childEnv'
-import { observedWindow, waitingWindow } from './fixtures/turn'
+import { observedWindow, setupTurn, waitingWindow } from './fixtures/turn'
 import { isRecognizedViewer } from '../contracts/chatIdentity'
 import { baseSettings, makeDummyConfig, makeEvent } from './fixtures'
 
@@ -499,7 +499,8 @@ test('external V2 checks version, source, capability and normalized rank before 
   assert.equal(await post(denied, c), 403)
   assert.equal(await post({ ...denied, type: 'gift' }, c), 403)
   assert.equal(ingress.submit(binding.source, JSON.stringify(v2Gift).replace('"amount":10', '"amount":-1e-400')), 403)
-  assert.equal(await post({ ...v2Chat, type: 'message_delete' }), 422)
+  assert.equal(await post({ ...v2Chat, type: 'message_delete' }), 403)
+  assert.equal(await post({ ...v2Chat, type: 'gift_delete' }), 422)
   for (const patch of [{ schemaVersion: 1 }, { source: undefined }, { roomId: 123456 }, { roomId: '*' },
     { eventId: 'x'.repeat(97) }, { eventId: 9 }, { ts: 0 }, { priority: 1 }, { verified: true }, { payload: [] }])
     assert.equal(await post({ ...v2Chat, ...patch }), 400)
@@ -509,6 +510,8 @@ test('external V2 checks version, source, capability and normalized rank before 
   assert.equal(await post(denied), 403)
   assert.equal(await post({ ...v2Chat, payload: { ...v2Chat.payload, text: '请问 ＠主\u200b播' } }), 403)
   assert.deepEqual((await sources()).map(r => r.lastRejected?.status), [undefined, 403, 403])
+  assert.equal(await post({ schemaVersion: 1, source: 'old', ts: 1, type: 'message_delete', payload: {} }, a, 1), 422)
+  assert.equal((await sources())[0].lastRejected?.status, 422)
   assert.equal(received.length, 0)
   t.mock.timers.enable({ apis: ['setTimeout'] })
   try {
@@ -529,6 +532,87 @@ test('external V2 checks version, source, capability and normalized rank before 
     type: 'chat', payload: { ...v2Chat.payload, messageId: digest } })), 202)
   assert.equal(received[2].uid, received[0].uid)
   assert.equal(received[2].id, 'external:studio-a::' + digest)
+})
+
+const deletion = (targetMessageId: string, eventId = 'notice') =>
+  ({ ...v2Chat, type: 'message_delete', eventId, payload: { targetMessageId } })
+
+test('external V2 deletion follows the chat key and polls only the snapshot containing that target', async t => {
+  const callbacks: (() => void)[] = []
+  const { coordinator, context, metrics, window } = await setupTurn(t, () => assert.fail(), {
+    onDirty: (_, saved) => { callbacks.push(saved) },
+  })
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'pause' })
+  const key = 'a'.repeat(32)
+  const tokens = externalTokens('', JSON.stringify({ [binding.source]: key }), JSON.stringify([
+    { ...binding, grants: ['chat.publish', 'gift.publish', 'message.revoke.own'], maxPriority: 3, paidUnits: ['bits'] },
+  ]))
+  assert.throws(() => new ExternalEvents(tokens, makeDummyConfig(), () => {}), /persistence/)
+  const ingress = new ExternalEvents(tokens, makeDummyConfig(), e => window.accept(e), externalRevocations(coordinator))
+  const { origin, sources, server } = await externalServer(t, ingress, metrics)
+  const post = async (event: unknown) => (await fetch(origin + '/v2/events', { method: 'POST', body: JSON.stringify(event),
+    headers: { authorization: 'Bearer ' + key, 'content-type': 'application/json' } })).status
+  const first = deletion(v2Chat.eventId)
+  for (const payload of [{}, { targetMessageId: 7 }, { targetMessageId: 'external:other::7' },
+    { targetMessageId: 'x'.repeat(97) }, { ...first.payload, kind: 'gift' }])
+    assert.equal(await post({ ...first, payload }), 400)
+  assert.equal(await post({ ...first, roomId: 'elsewhere' }), 403)
+  assert.equal(await post(v2Chat), 202)
+  window.flush()
+  assert.equal(coordinator.pendingCount, 1)
+  assert.equal(await post(first), 202)
+  assert.equal(coordinator.pendingCount, 0)
+  assert.equal(ingress.hasPendingRevocations, true)
+  const accepted = await sources()
+  assert.equal(await post(deletion(v2Chat.eventId, 'other')), 202)
+  assert.deepEqual(await sources(), accepted)
+  assert.equal(await post(deletion('007')), 202)
+  const second = await sources()
+  callbacks[0]()
+  assert.equal(await post(first), 200)
+  assert.equal(await post(deletion('007')), 202)
+  assert.deepEqual(await sources(), second)
+  assert.equal(ingress.hasPendingRevocations, true)
+  callbacks[1]()
+  assert.equal(await post(deletion('007')), 200)
+  assert.equal(ingress.hasPendingRevocations, false)
+  assert.equal(callbacks.length, 2)
+  assert.equal(metrics.counters.get('external.studio-a.accepted'), 3)
+  assert.equal(metrics.counters.get('message.revoked'), 2)
+  assert.equal(metrics.counters.has('sc.deleted'), false)
+  assert.equal(context.getCounts().revokedCount, 2)
+  assert.equal(await post({ ...v2Gift, eventId: v2Chat.eventId }), 202)
+  window.flush()
+  assert.equal(coordinator.pendingCount, 1)
+  server.beginShutdown()
+  assert.equal(await post(first), 503)
+})
+
+test('external V2 deletion reserves through reentry, isolates sources and leaves one SC slot', async t => {
+  const nested: unknown[] = []
+  let writes = 0
+  const { coordinator, context, metrics } = await setupTurn(t, () => assert.fail(), {
+    onDirty() {
+      if (++writes === 50) nested.push(submit('49'), submit('extra'), submit('49', 'other'))
+    },
+  })
+  const tokens = externalTokens('', JSON.stringify({ [binding.source]: 'a'.repeat(32), other: 'b'.repeat(32) }),
+    JSON.stringify([binding.source, 'other'].map(source => ({ ...binding, source, grants: ['message.revoke.own'], maxPriority: 0 }))))
+  const ingress = new ExternalEvents(tokens, makeDummyConfig(), () => assert.fail(), externalRevocations(coordinator))
+  const submit = (id: string, source = binding.source) => ingress.submit(source, JSON.stringify({ ...deletion(id), source }))
+  assert.equal(ingress.submit(binding.source, JSON.stringify(v2Chat)), 403)
+  for (let i = 0; i < 50; i++) assert.equal(submit(String(i)), 202)
+  assert.deepEqual(nested, ['pending', 429, 202])
+  const { revokedCount, revokedLimit } = context.getCounts()
+  context.revoke(Array.from({ length: revokedLimit - revokedCount - 2 }, (_, i) => 'sc-' + i))
+  assert.equal(submit('last', 'other'), 202)
+  assert.equal(submit('full'), 429)
+  assert.equal(submit('full', 'other'), 503)
+  assert.equal(submit('49'), 'pending')
+  assert.equal(writes, 53)
+  assert.equal(metrics.counters.get('message.revoked'), 52)
+  assert.equal(coordinator.revokeEvents(['last-sc']).added.size, 1)
+  assert.equal(context.getCounts().revokedCount, revokedLimit)
 })
 
 test('external V2 gifts require a separate grant, an allowed unit and sufficient priority', () => {

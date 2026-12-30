@@ -36,7 +36,7 @@ import { createTurnSession, type TurnRuntime } from './TurnRuntime'
 import { Astra } from './Astra'
 import { loadAstraControl } from './AstraControl'
 import { PluginHost } from './PluginHost'
-import { ExternalEvents, externalTokens } from './ExternalEvents'
+import { ExternalEvents, externalRevocations, externalTokens } from './ExternalEvents'
 
 const { options, explicitPort, danmakuSource, speed, nativeStart } = parseLaunchArgs(process.argv.slice(2))
 const demoEnabled = options.has('--demo')
@@ -180,7 +180,6 @@ if (danmakuSource !== undefined) {
 let recorder: Recorder | null = null
 let hub: StandaloneWSServer | null = null
 const acceptEvent = (event: WorldEvent): void => turns.accept(event)
-const externalEvents = eventTokens?.size ? new ExternalEvents(eventTokens, config, acceptEvent) : null
 // Keep explicit manual access to an external host on a separate port.
 const blivechatHost = replay !== null || config.blivechatPort === config.port ? null : new BliveChatHostManager({
   executablePath: resolveBliveChatExecutable(config.blivechatExecutable, blivechatConfigPath),
@@ -299,6 +298,8 @@ metrics.traces.snapshot = () => ({
 })
 
 const { context } = coordinator
+const externalEvents: ExternalEvents | null = eventTokens?.size
+  ? new ExternalEvents(eventTokens, config, acceptEvent, externalRevocations(coordinator)) : null
 const ttsLabel = 'CosyVoice3 GGUF · 24k→48k FIR'
 hub = new StandaloneWSServer({
   settings: initialSettings,
@@ -423,6 +424,7 @@ async function close(): Promise<void> {
   } finally {
     await clean('memory.drain', async () => {
       if (!await memory.drain()) process.exitCode = 1
+      if (externalEvents?.hasPendingRevocations) throw new Error('External message revocations still pending')
     })
     await clean('recap', () => metrics.recap.close())
     runtimeLock.close()

@@ -6,10 +6,13 @@ import type { Config } from './config'
 import { clean, makeWorld } from './input/chat'
 import { decodePluginChat, normalizePluginChat } from './input/published'
 import { priority } from './ReplyCandidates'
+import type { TurnRuntime } from './TurnRuntime'
 import { isRecord } from './types'
 
 type Policy = { room: string; grants: ReadonlySet<string>; paidUnits: ReadonlySet<string>; maxPriority: number }
 type Credential = { token: Buffer; policy?: Policy }
+const revokeGrant = 'message.revoke.own'
+const grantsV2 = new Set(['chat.publish', 'gift.publish', revokeGrant])
 const validUnit = (unit: unknown): unit is string => typeof unit === 'string' && /^[a-z0-9][a-z0-9_-]{0,31}$/u.test(unit)
 
 function parse(value: string | undefined, name: string, empty: unknown): unknown {
@@ -25,7 +28,7 @@ function bindings(value?: string) {
     if (!isRecord(row) || Object.keys(row).length !== ('paidUnits' in row ? 5 : 4) ||
         typeof row.source !== 'string' || !pluginIdPattern.test(row.source) || policies.has(row.source) ||
         typeof row.room !== 'string' || !pluginIdentifierPattern.test(row.room) ||
-        !Array.isArray(row.grants) || row.grants.length > 2 || row.grants.some(g => g !== 'chat.publish' && g !== 'gift.publish') ||
+        !Array.isArray(row.grants) || row.grants.length > grantsV2.size || row.grants.some(g => !grantsV2.has(g)) ||
         typeof row.maxPriority !== 'number' || !Number.isInteger(row.maxPriority) || row.maxPriority < 0 || row.maxPriority > 5)
       throw new Error('invalid V2 event source binding')
     const grants = new Set<string>(row.grants)
@@ -92,17 +95,48 @@ function decodeGift(payload: Record<string, unknown>, policy: Policy) {
   return { viewerId, nickname, paid, gift: { room: policy.room, id: giftId, name, count: quantity } }
 }
 
+// A grant requires a writer. Only the coordinator can actually withdraw a message.
+export function externalRevocations(turn: Pick<TurnRuntime, 'context' | 'revokeEvents'>) {
+  const { context } = turn
+  if (!context.hasWriter) return
+  return {
+    status: (key: string) => context.revocationStatus(key),
+    revoke(key: string) {
+      // Reserve the last available slot for a built-in SC. Saved history is evictable.
+      const { revokedLimit, revokedCount } = context.getCounts()
+      let free = revokedLimit - revokedCount
+      if (free < 2) {
+        for (const id of context.exportState().revokedEventIds ?? [])
+          if (context.revocationStatus(id) === 'saved' && ++free >= 2) break
+      }
+      return free >= 2 && !turn.revokeEvents([key], 'message').rejected.has(key)
+    },
+  }
+}
+
+const pendingPerSource = 50
 // Leave room for other inputs in the shared filter RPCs and window, across both HTTP versions.
 const burst = { total: 16, perSource: 8, perViewer: 2, holdMs: 100 }
 
 export class ExternalEvents {
   private readonly recent = new Set<Pick<WorldEvent, 'source' | 'uid'>>()
+  private readonly targets = new Map<string, Set<string>>()
 
   constructor(
     private readonly tokens: ReadonlyMap<string, Credential>,
     private readonly config: Pick<Config, 'mentions' | 'keywords'>,
     private readonly accept: (event: WorldEvent) => void,
-  ) {}
+    private readonly revocations?: ReturnType<typeof externalRevocations>,
+  ) {
+    if (!revocations && [...tokens.values()].some(c => c.policy?.grants.has(revokeGrant)))
+      throw new Error('V2 message revocation requires memory persistence')
+  }
+
+  get hasPendingRevocations() {
+    for (const keys of this.targets.values())
+      for (const key of keys) if (this.revocations!.status(key) === 'pending') return true
+    return false
+  }
 
   get sources() { return this.tokens.keys() }
 
@@ -132,7 +166,7 @@ export class ExternalEvents {
     if (policy) return (tags: WorldEvent['tags']) => priority({ ...event, tags }) <= policy.maxPriority
   }
 
-  submit(source: string, body: string): 202 | 400 | 403 | 422 | 429 {
+  submit(source: string, body: string): 202 | 400 | 403 | 422 | 429 | 503 | 'pending' | 'saved' {
     const credential = this.tokens.get(source)
     if (!credential) return 403
     const { policy } = credential
@@ -146,30 +180,54 @@ export class ExternalEvents {
         typeof raw.eventId !== 'string' || !pluginIdentifierPattern.test(raw.eventId))) return 400
     if (source !== raw.source || (policy && raw.roomId !== policy.room)) return 403
     const { payload, type } = raw
-    if (type !== 'chat' && !(policy && type === 'gift')) return 422
-    if (policy && !policy.grants.has(type + '.publish')) return 403
     const origin = 'external:' + source
-    const eventKey = () => {
-      const key = JSON.stringify([raw.roomId, type === 'gift' ? 'gift' : 'message', raw.eventId])
+    const eventKey = (kind: 'message' | 'gift', id = raw.eventId) => {
+      const key = JSON.stringify([policy!.room, kind, id])
       return origin + ':v2:' + createHash('sha256').update(key).digest('hex')
     }
+    if (policy && type === 'message_delete') {
+      if (!policy.grants.has(revokeGrant)) return 403
+      const id = payload.targetMessageId
+      if (Object.keys(payload).length !== 1 || typeof id !== 'string' || !pluginIdentifierPattern.test(id)) return 400
+      return this.withdraw(source, eventKey('message', id))
+    }
+    if (type !== 'chat' && !(policy && type === 'gift')) return 422
+    if (policy && !policy.grants.has(type + '.publish')) return 403
     let event: WorldEvent | null
     if (policy && type === 'gift') {
       const input = decodeGift(payload, policy)
       if (!input) return 400
       const { gift, viewerId, nickname, paid } = input
       event = makeWorld(paid ? 'gift' : 'free_gift', giftText(gift), nickname, origin + ':' + viewerId,
-        eventKey(), Number(raw.ts), origin, this.config, { gift })
+        eventKey('gift'), Number(raw.ts), origin, this.config, { gift })
     } else {
       if (Object.keys(payload).length !== (policy ? 3 : 4)) return 400
       const chat = decodePluginChat(policy ? { ...payload, messageId: raw.eventId } : payload)
       if (!chat) return 400
       event = normalizePluginChat(chat, source, Number(raw.ts), this.config, 'external')
-      if (policy && event) event.id = eventKey()
+      if (policy && event) event.id = eventKey('message')
     }
     if (!event || !event.nickname) return 400
     if (policy && priority(event) > policy.maxPriority) return 403
     return this.admit(event)
+  }
+
+  private withdraw(source: string, key: string) {
+    const { status, revoke } = this.revocations!
+    const existing = status(key)
+    if (existing) return existing
+
+    // Index keys only. Polling must not refresh retention, reschedule a save or consume burst slots.
+    const targets = this.targets.get(source) ?? new Set<string>()
+    if (targets.size >= pendingPerSource) {
+      for (const id of targets) if (status(id) !== 'pending') targets.delete(id)
+      if (targets.size >= pendingPerSource) return 429
+    }
+    // Reserve before the writer or an observer can synchronously submit another request.
+    this.targets.set(source, targets.add(key))
+    if (revoke(key)) return 202
+    targets.delete(key)
+    return 503
   }
 
   private admit(event: WorldEvent): 202 | 429 {
