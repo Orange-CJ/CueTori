@@ -35,11 +35,20 @@ test('R2-Persona-Default-And-Migration: built-in defaults and persisted legacy p
   assert.equal(defaults(minCfg).basicReplyFilter ?? false, false)
   assert.equal(minCfg.persona.length <= PREVIOUS_DEFAULT_PERSONA.length, true)
   const rtPrevious = join(dir, 'rt-previous')
-  await saveSettings({ ...defaults(minCfg), persona: PREVIOUS_DEFAULT_PERSONA, basicReplyFilter: true }, rtPrevious)
-  const updated = await readPersistedSettings(rtPrevious, defaults(minCfg), decodeControl)
+  const previous = '  ' + PREVIOUS_DEFAULT_PERSONA + '\n'
+  await writeFile(minCfgPath, JSON.stringify({ persona: previous }))
+  const base = defaults(await loadConfig(minCfgPath))
+  assert.equal(base.persona, DEFAULT_PERSONA)
+  assert.equal((await readPersistedSettings(rtPrevious, base, decodeControl)).migrated, false)
+  await saveSettings({ ...base, revision: 5, persona: PREVIOUS_DEFAULT_PERSONA, basicReplyFilter: true }, rtPrevious)
+  const updated = await readPersistedSettings(rtPrevious, base, decodeControl)
   assert.equal(updated.settings.persona, DEFAULT_PERSONA)
   assert.equal(updated.settings.basicReplyFilter, true)
   assert.equal(updated.migrated, true)
+  await saveSettings({ ...updated.settings, persona: previous }, rtPrevious)
+  await loadPersistedSettings(rtPrevious, base, decodeControl, { persistMigration: true })
+  const restart = await readPersistedSettings(rtPrevious, base, decodeControl)
+  assert.deepEqual(restart, { settings: updated.settings, migrated: false })
   assert.throws(() => decodeControl({ type: 'SETTINGS_SET', revision: 0, requestId: 'bad',
     patch: { basicReplyFilter: 'true' } }), /invalid settings field/)
 
@@ -99,6 +108,10 @@ test('kernel startup handles early managed stop and closes after a token write f
   await once(probe, 'close')
   const config = join(root, 'config.json')
   await writeFile(config, JSON.stringify({ room: '', port: addr.port, blivechatPort: addr.port === 12450 ? 12451 : 12450 }))
+  // A temporary voice fallback must not become part of a persona migration.
+  const stored = { ...defaults(await loadConfig(config)), revision: 8, persona: PREVIOUS_DEFAULT_PERSONA,
+    voice: 'offline_voice', basicReplyFilter: true }
+  await saveSettings(stored, root)
   await mkdir(join(root, 'desktop-token'))
   for (const managed of [true, false]) {
     const child = spawn(process.execPath, ['--import', 'tsx', 'server/main.ts', '--config', config, '--runtime-dir', root,
@@ -111,6 +124,8 @@ test('kernel startup handles early managed stop and closes after a token write f
     assert.doesNotMatch(log, /kernel.ready|\.shutdown/)
     if (!managed) assert.match(log, /kernel.start[\s\S]*desktop-token/)
   }
+  assert.deepEqual(JSON.parse(await readFile(join(root, 'settings.json'), 'utf8')),
+    { ...stored, persona: DEFAULT_PERSONA })
 })
 
 test('R3-Bind-First-Persona-Migration: failed bind leaves settings, recording and audit paths untouched', async t => {

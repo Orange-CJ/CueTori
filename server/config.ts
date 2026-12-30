@@ -11,6 +11,7 @@ import { findCudaDirectory, parsePort, portableDataDir, readConfigSource, resolv
 import { DEFAULT_EMOTION_GAIN_DB, DEFAULT_TARGET_RMS_DBFS } from './LoudnessNormalizer'
 import { llmKeyEnv, type LlmConfig } from './LlmEndpoint'
 import { DEFAULT_PERSONA } from './defaultPersona'
+import { defaultVoiceId, validateCosyVoices } from './voice-config.mjs'
 
 interface CosyReference {
   prompt: string
@@ -24,25 +25,6 @@ interface CosyVoiceProfile extends CosyReference {
 }
 
 const cosyEmotionTags = new Set<string>(emotionTags)
-
-function isCosyReference(value: unknown): value is CosyReference {
-  if (
-    value === null ||
-    typeof value !== 'object' ||
-    !('prompt' in value) ||
-    typeof value.prompt !== 'string' ||
-    value.prompt.trim().length === 0 ||
-    !('instruction' in value) ||
-    typeof value.instruction !== 'string' ||
-    value.instruction.trim().length === 0
-  ) {
-    return false
-  }
-  if ('gainDb' in value && value.gainDb !== undefined) {
-    return typeof value.gainDb === 'number' && Number.isFinite(value.gainDb) && value.gainDb >= -18 && value.gainDb <= 18
-  }
-  return true
-}
 
 export interface Config extends LlmConfig {
   ttsEngine: 'cosy'
@@ -125,7 +107,7 @@ const configDefaults: Omit<Config, 'port' | 'blivechatPort'> = {
   ttsExecutable: 'build/cosy-native/bin/cosy-worker.exe',
   ttsModel: voiceDir + 'CosyVoice3-2512_F16.gguf',
   ttsSha256: '66f77746c066c6144ad48deae30c06b38a98bec2835aeb5bfe827b70c9254c24',
-  voiceId: 'bench',
+  voiceId: defaultVoiceId,
   viewerProfilesEnabled: false,
   viewerProfileTtlDays: initial.viewerProfileTtlDays,
   device: null,
@@ -271,33 +253,7 @@ export async function validateConfig(
   if (c.room !== '' && !/^[1-9]\d{0,14}$/u.test(c.room)) {
     throw new Error('config.room must be empty or a positive integer room ID')
   }
-  if (!/^[\p{L}\p{N}_-]{1,64}$/u.test(c.voiceId)) {
-    throw new Error('config.voiceId invalid')
-  }
-  if (c.cosyVoices !== undefined) {
-    if (!Array.isArray(c.cosyVoices)) throw new Error('config.cosyVoices must be an array')
-    const ids = new Set([c.voiceId])
-    for (const voice of c.cosyVoices) {
-      if (
-        !voice ||
-        typeof voice.id !== 'string' ||
-        !/^[\p{L}\p{N}_-]{1,64}$/u.test(voice.id) ||
-        ids.has(voice.id) ||
-        !isCosyReference(voice)
-      )
-        throw new Error('config.cosyVoices entry invalid or duplicate')
-      const { emotions } = voice
-      if (
-        emotions !== undefined &&
-        (emotions === null ||
-          typeof emotions !== 'object' ||
-          Array.isArray(emotions) ||
-          Object.entries(emotions).some(([tag, reference]) => !cosyEmotionTags.has(tag) || !isCosyReference(reference)))
-      )
-        throw new Error(`config.cosyVoices.${voice.id}.emotions invalid`)
-      ids.add(voice.id)
-    }
-  }
+  validateCosyVoices(c)
   if (!['stream', 'sentence', 'adaptive'].includes(c.ttsPlaybackMode))
     throw new Error('config.ttsPlaybackMode invalid')
   if (!Number.isFinite(c.ttsBufferMarginMs) || c.ttsBufferMarginMs < 0 || c.ttsBufferMarginMs > 5000)

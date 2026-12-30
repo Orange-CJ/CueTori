@@ -102,11 +102,11 @@ const llmKey = llmApiKey(config)
 if (!llmKey) metrics.faults.add('llm_http')
 
 let initialSettings: Settings = defaults(config)
-let settingsMigrated = false
+let migratedSettings: Settings | undefined
 try {
   const loaded = await readPersistedSettings(runtimeDirectory, initialSettings, decodeControl)
   initialSettings = loaded.settings
-  settingsMigrated = loaded.migrated
+  if (loaded.migrated) migratedSettings = loaded.settings
 } catch (error) {
   metrics.setFaultSource('config_io', 'settings_load')
   console.error('settings.load', String(error))
@@ -139,7 +139,8 @@ if (initialStageState.modelUrl) {
 }
 
 const voices = [config.voiceId, ...(config.cosyVoices ?? []).map(voice => voice.id)]
-if (!voices.includes(initialSettings.voice)) initialSettings.voice = config.voiceId
+// A voice missing from this configuration is a runtime fallback only.
+if (!voices.includes(initialSettings.voice)) initialSettings = { ...initialSettings, voice: config.voiceId }
 
 const token = generateToken()
 const attachToken = generateToken()
@@ -445,8 +446,8 @@ try {
   signal.throwIfAborted()
   await metrics.recap.open(runtimeDirectory, replay !== null)
   signal.throwIfAborted()
-  if (settingsMigrated && coordinator.currentSettings.revision === initialSettings.revision) {
-    await saveSettings(coordinator.currentSettings, runtimeDirectory).then(
+  if (migratedSettings && coordinator.currentSettings.revision === migratedSettings.revision) {
+    await saveSettings(migratedSettings, runtimeDirectory).then(
       () => metrics.clearFaultSource('config_io', 'settings_load'),
       error => console.error('settings.migrate', String(error))
     )

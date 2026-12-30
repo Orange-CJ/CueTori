@@ -151,6 +151,20 @@ test('only an omitted --config tolerates a missing config.local.json in desktop 
     assert.equal((await loadConfig('config.local.json')).port, 19080)
     await writeFile(path, '{')
     await assert.rejects(loadConfig(), SyntaxError)
+
+    // A complete override must stand alone, even with a broken default file.
+    const file = join(dir, 'isolated config.json')
+    const audio = { mentions: ['viewer'], python: 'chosen-python', ttsModel: 'model.gguf',
+      ttsSha256: 'a'.repeat(64), cosyPrompt: 'base.gguf', cosyPromptMode: 'mandarin', voiceId: 'primary',
+      cosyVoices: [{ id: 'second', prompt: 'alt.gguf', instruction: 'read',
+        emotions: { happy: { prompt: 'happy.gguf', instruction: 'smile', gainDb: 1 } } }], device: 0 }
+    await writeFile(file, JSON.stringify(audio))
+    const direct = ['--config', file]
+    const managed = buildManagedKernelArgs(parseDesktopArgs(direct), 8787).slice(3)
+    for (const args of [direct, managed]) {
+      const config = await loadConfig(parseLaunchArgs(args).options.get('--config'))
+      assert.deepEqual(Object.fromEntries((Object.keys(audio) as (keyof typeof audio)[]).map(k => [k, config[k]])), audio)
+    }
   } finally {
     process.chdir(original)
   }

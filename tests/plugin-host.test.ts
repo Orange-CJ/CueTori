@@ -725,6 +725,9 @@ test('explicit inputs require the bundled entry, interpreter and complete protec
   const loaded = await loadPluginConfig(path, { python: 'my-python', onError: index => rejected.push(index) })
   assert.deepEqual(rejected, [0, 1, 2, 3])
   assert.deepEqual(loaded.map(p => [p.builtinInput, p.interpreter]), [['voice', 'my-python'], ['vision', 'my-python']])
+  await writeFile(path, JSON.stringify({ plugins: [{ ...voice, interpreter: 'my-python' }] }))
+  const explicit = await loadPluginConfig(path, { python: 'my-python' })
+  assert.deepEqual(explicit.map(p => p.interpreter), ['my-python'])
 })
 
 test('voice playback edges precede finish even with audio_ready queued during a stalled write', async t => {
@@ -1223,6 +1226,7 @@ test('plugin preflight reports skipped entries without starting the subject', as
     const grant = ['context.provide', 'chat.publish', 'admin.provide']
     await writeFile(configPath, JSON.stringify({ plugins: [{ manifest, grant, interpreter: 'python' }] }))
     assert.equal(check().status, 1)
+    assert.equal(check('--python', 'other-python').status, 1)
     assert.equal(check('--python', 'python').status, 0)
   }
 })
