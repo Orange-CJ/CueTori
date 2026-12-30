@@ -48,9 +48,13 @@ local function reject(scene_source, message)
     log_error(message)
 end
 
+local function collection_matches()
+    return collection_name:find("%S") ~= nil and obs.obs_frontend_get_current_scene_collection() == collection_name
+end
+
 local function start_refresh()
     if active ~= nil then return end
-    if collection_name ~= "" and obs.obs_frontend_get_current_scene_collection() ~= collection_name then
+    if not collection_matches() then
         log_error("仅允许场景集合「" .. collection_name .. "」")
         return
     end
@@ -117,6 +121,7 @@ function script_tick(seconds)
     if not active.refreshed then
         active.frames = active.frames + 1
         if active.frames < 2 or now - active.started < 60000000 then return end
+        if not collection_matches() then finish(); log_error("集合已切换，已取消"); return end
         active.baseline_token = read_ready_token(active.ready_file)
         local ok, message = pcall(obs.obs_property_button_clicked, active.button, active.source)
         if not ok then finish(); log_error(tostring(message)); return end
@@ -165,7 +170,7 @@ local function on_frontend_event(event)
 end
 
 function script_description()
-    return "刷新（保画面）\n请核对场景、浏览器源和静帧源名称，可限定场景集合。\n" ..
+    return "刷新（保画面）\n请核对场景、浏览器源和静帧源名称，必须限定场景集合。\n" ..
         "把无字幕静帧「刷新占位」放在浏览器上方，默认隐藏。\n" ..
         "动作：先盖静帧，等待至少 60 ms / 两帧，再执行原生刷新，保持指定毫秒后撤下。\n" ..
         "在 设置 → 热键 绑定「刷新（保画面）」，建议 Ctrl+Alt+R。"
@@ -182,7 +187,7 @@ end
 
 function script_properties()
     local properties = obs.obs_properties_create()
-    obs.obs_properties_add_text(properties, "collection", "限定场景集合（留空不限）", obs.OBS_TEXT_DEFAULT)
+    obs.obs_properties_add_text(properties, "collection", "限定场景集合（必填）", obs.OBS_TEXT_DEFAULT)
     obs.obs_properties_add_text(properties, "scene", "场景名", obs.OBS_TEXT_DEFAULT)
     obs.obs_properties_add_text(properties, "browser", "浏览器源名", obs.OBS_TEXT_DEFAULT)
     obs.obs_properties_add_text(properties, "cover", "静帧图像源名", obs.OBS_TEXT_DEFAULT)
