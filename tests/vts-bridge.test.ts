@@ -55,6 +55,27 @@ test('VTS mouth expiry follows playout, while cutoff cancels even buffered frame
   assert.throws(() => send('tick', { seq: 100 }), /sequence/)
 })
 
+test('reconnect captions cannot select an expression before the reported playout', t => {
+  const stage = new StandaloneWSServer({ settings: baseSettings, metrics: new Metrics(), token: 'test',
+    voices: [], modelUrl: '', onCommand: async () => {} })
+  stage.publish({ ...control, text_chunk: 'First sentence. ' })
+  stage.publish({ ...control, text_chunk: 'Second sentence.' })
+  const [snapshot] = stage.stagePlaybackSnapshot()
+  assert.ok(snapshot?.type === 'control')
+  assert.equal(snapshot.text_chunk, 'First sentence. Second sentence.')
+  let now = 0
+  t.mock.method(performance, 'now', () => now)
+  const driver = new Driver(15)
+  driver.receive({ ...snapshot, seq: 1, t_server: 0 })
+  driver.receive({ type: 'playback_start', id: control.id, seq: 2, t_server: 0, ts: 25, index: 1, emotion: 'pout' })
+  now = 39
+  assert.equal(driver.sample().emotion, 'neutral')
+  now = 40
+  assert.equal(driver.sample().emotion, 'pout')
+  driver.receive({ ...control, seq: 3, t_server: 40, text_chunk: 'Late caption' })
+  assert.equal(driver.sample().emotion, 'pout')
+})
+
 async function fixture(t: TestContext) {
   const dir = await fixtureDir(t, 'vtuber-bridge-')
   const api = new WebSocketServer({ host: '127.0.0.1', port: 0 })
@@ -408,6 +429,34 @@ test('managed bridge with a legacy model name rejects a different ID on reconnec
     await waitForWorker(retried, 8000)
     assert.ok(calls.slice(count).includes('CurrentModel'))
     assert.ok(!calls.slice(count).includes('InjectParameterData'))
+  } finally { await renderer.close() }
+})
+
+test('a failed stage reconnect cannot confirm a previous mouth release', { timeout: 16_000 }, async t => {
+  const { file, profile, model, dir, api, calls } = await setupPeer(t, true)
+  await writeFile(file, JSON.stringify({ ...profile, model: model.modelID, expressions: {} }))
+  const stage = new StandaloneWSServer({
+    settings: baseSettings, metrics: new Metrics(), voices: [], token: 'test', modelUrl: '',
+    getVtsStatus: () => ({ state: 'connecting' }), onCommand: async () => {},
+  })
+  await stage.listen(0)
+  t.after(() => stage.close())
+  const renderer = await VtsRenderer.load(dir, stage.boundPort)
+  renderer.start()
+  try {
+    const deadline = AbortSignal.timeout(6000)
+    while (renderer.status.state !== 'ready') {
+      deadline.throwIfAborted()
+      await new Promise(done => setTimeout(done, 20))
+    }
+    const retried = new Promise<void>(resolve => api.once('connection', ws => ws.once('close', () => resolve())))
+    for (const ws of api.clients) ws.terminate()
+    await stage.close()
+    const count = calls.length
+    await waitForWorker(retried, 8000)
+    assert.ok(calls.slice(count).includes('InputParameterList'))
+    assert.ok(!calls.slice(count).includes('InjectParameterData'))
+    assert.equal(await renderer.close(), 'unconfirmed')
   } finally { await renderer.close() }
 })
 
@@ -851,7 +900,7 @@ test('vts:inspect reports model identity, supported/missing inputs, expressions 
   await assert.rejects(inspectVts(profile.port, join(dir, 'vts-token')), /加载模型/)
 })
 
-for (const mode of ['slow shutdown', 'expression error', 'api disconnect', 'release refused', 'lost write replies'] as const) {
+for (const mode of ['slow shutdown', 'expression error', 'api disconnect', 'release refused', 'lost write replies', 'same file after cutoff'] as const) {
   test('managed VTS resets the mouth and recovers expressions on ' + mode, { timeout: 15_000 }, async t => {
     const { dir, api } = await fixture(t)
     const stage = new StandaloneWSServer({
@@ -874,6 +923,7 @@ for (const mode of ['slow shutdown', 'expression error', 'api disconnect', 'rele
     let connections = 0
     const opening = once(events, 'opening')
     const reset = once(events, 'reset')
+    const reused = mode === 'same file after cutoff' ? once(events, 'reused') : null
     const recovered = mode === 'api disconnect' ? once(events, 'recovered') : null
     api.on('connection', ws => {
       const attempt = ++connections
@@ -896,6 +946,12 @@ for (const mode of ['slow shutdown', 'expression error', 'api disconnect', 'rele
             applied.push(request.data.active)
             return
           }
+          if (reused && !applied.length) {
+            // Turn B starts before A's activation is acknowledged, reusing the same file.
+            stage.publish({ type: 'BARGE_IN', id: control.id, reason: 'operator' })
+            stage.publish({ ...control, id: 'next' })
+            stage.publish({ type: 'playback_start', id: 'next', latencyMs: 0, ts: Date.now() })
+          }
           if (mode === 'expression error') return send('APIError', { errorID: 501 })
           if (mode === 'api disconnect' && attempt === 1) {
             expressionActive = true
@@ -909,8 +965,9 @@ for (const mode of ['slow shutdown', 'expression error', 'api disconnect', 'rele
             expressionActive = Boolean(request.data.active)
             applied.push(request.data.active)
             send('ExpressionActivationResponse', {})
+            if (reused && applied.length === 3) events.emit('reused')
             if (mode === 'api disconnect' && attempt >= 2 && request.data.active === false) events.emit('recovered')
-          }, mode === 'slow shutdown' ? 1400 : 20)
+          }, mode === 'slow shutdown' ? 1400 : reused && !applied.length ? 200 : 20)
           return
         }
         if (mode === 'lost write replies' && type === 'InjectParameterData' && request.data.faceFound) return
@@ -927,11 +984,12 @@ for (const mode of ['slow shutdown', 'expression error', 'api disconnect', 'rele
       await waitForWorker(opening, 6000)
       if (mode === 'expression error') await waitForWorker(reset, 3000)
       if (recovered) await waitForWorker(recovered, 8000)
+      if (reused) await waitForWorker(reused, 3000)
       const closing = renderer.close()
       assert.equal(renderer.close(), closing)
       const unconfirmed = mode === 'release refused' || mode === 'lost write replies'
       assert.equal(await closing, unconfirmed ? 'unconfirmed' : undefined)
-      assert.deepEqual(applied, mode === 'expression error' ? [] : unconfirmed ? [true] : [true, false])
+      assert.deepEqual(applied, reused ? [true, false, true, false] : mode === 'expression error' ? [] : unconfirmed ? [true] : [true, false])
       assert.deepEqual(await waitForWorker(reset, 500), [[{ id: 'MouthOpen', value: 0 }, { id: 'JawOpen', value: 0 }]])
     } finally { await renderer.close() }
   })

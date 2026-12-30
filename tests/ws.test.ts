@@ -89,12 +89,12 @@ test('recaps require operator access, reject stale or untrusted marks and stop w
   assert.equal((await post({ action: 'start', id })).status, 503)
 })
 
-test('VTS mode publishes external renderer health, hides native modelUrl and rejects STAGE_SYNC writes', async t => {
+test('VTS mode publishes external renderer health, hides native modelUrl and rejects STAGE_SYNC writes', { timeout: 5000 }, async t => {
   const vts = { state: 'ready', fps: 60 } as const
   let writes = 0
   const server = new StandaloneWSServer({
     settings: baseSettings, token: 'test', metrics: new Metrics(), voices: [], modelUrl: '/models/native.model3.json',
-    getVtsStatus: () => vts,
+    stageState: { viewport: { panX: 0, panY: 0, zoom: 2 } }, getVtsStatus: () => vts,
     onCommand: async frame => { if (frame.type === 'STAGE_SYNC') writes++ },
   })
   await server.listen(0)
@@ -106,8 +106,10 @@ test('VTS mode publishes external renderer health, hides native modelUrl and rej
   const token = await exchangeSession(origin, 'test')
   const ws = new WebSocket(`ws://${host}/ws?role=operator`, { headers: { Authorization: `Bearer ${token}` } })
   const messages = on(ws, 'message', { signal: t.signal })
+  const stage = new WebSocket(`ws://${host}/ws?role=stage`)
+  const updates = on(stage, 'message', { signal: t.signal })
   try {
-    await once(ws, 'open')
+    await Promise.all([once(ws, 'open'), once(stage, 'open')])
     // A live source switch publishes a metrics-only health frame between regular ticks.
     server.publish({ type: 'health', ...new Metrics().health(), danmakuSource: 'blivechat' })
     ws.send(JSON.stringify({ type: 'STAGE_SYNC', requestId: 'old-control', modelUrl: '' }))
@@ -125,7 +127,15 @@ test('VTS mode publishes external renderer health, hides native modelUrl and rej
     assert.deepEqual(frames.find(f => f.type === 'health' && f.danmakuSource === 'blivechat')?.vts, vts)
     assert.equal(frames.find(f => f.type === 'stage_sync')?.modelUrl, '')
     assert.equal(writes, 0)
-  } finally { ws.terminate() }
+    for await (const [data] of updates) {
+      const frame = JSON.parse(data.toString())
+      if (frame.type === 'health' && frame.danmakuSource === 'blivechat') {
+        assert.deepEqual(frame.vts, vts)
+        return
+      }
+    }
+    assert.fail('stage health frame missing')
+  } finally { ws.terminate(); stage.terminate() }
 })
 
 test('an unprintable diagnostics failure ends the HTTP request and leaves the next one usable', async t => {
