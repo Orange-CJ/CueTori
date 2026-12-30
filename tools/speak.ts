@@ -32,9 +32,12 @@ async function speak() {
   }
   await tts.start()
   if (outPath === null) device.start()
+  // A live restart must not turn a failed one-shot attempt into a successful retry.
+  const generation = device.generation
+  const deviceLost = () => outPath === null && (!device.pid || device.generation !== generation)
   const deadline = Date.now() + 120000
   for (;;) {
-    const failure = workerFailure ?? (metrics.counters.has('device.exit') ? 'device' : undefined)
+    const failure = workerFailure ?? (deviceLost() ? 'device' : undefined)
     if (failure || Date.now() > deadline) {
       console.log(JSON.stringify({ case: 'tts-speak', status: 'INCOMPLETE', failure: failure ?? 'timeout' }))
       process.exitCode = 2
@@ -60,7 +63,7 @@ async function speak() {
     for await (const chunk of pipeline.run(input())) {
       samples += chunk.samples.length
       if (outPath === null) {
-        if (!(await device.submit(chunk, chunk.sentence, pipeline.playbackSignal))) {
+        if (deviceLost() || !(await device.submit(chunk, chunk.sentence, pipeline.playbackSignal))) {
           deviceOk = false
           break
         }
@@ -74,7 +77,7 @@ async function speak() {
   } finally {
     await out?.close()
   }
-  if (outPath === null && deviceOk) deviceOk = await device.end(sentence.id)
+  if (outPath === null && deviceOk) deviceOk = !deviceLost() && await device.end(sentence.id)
   const complete = samples > 0 && !pipeline.hasSentenceFailure && deviceOk
   console.log(
     JSON.stringify({
