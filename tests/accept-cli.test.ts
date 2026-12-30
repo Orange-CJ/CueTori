@@ -8,6 +8,8 @@ import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
+import { defaults, loadConfig, readPersistedSettings } from '../server/config'
+import { decodeControl } from '../server/transport/control'
 import { parseLaunchArgs, parseSpeakArgs } from '../server/config-source.mjs'
 import { attachChildSignals, isMainModule, runAcceptance } from '../tools/accept.mjs'
 import { loadHardwareRoute, loadObsScene } from '../tools/hardware-config.mjs'
@@ -146,6 +148,31 @@ test('accept forwards non-Windows signals and Windows SIGTERM only to a live chi
   linuxTtyChild.emit('exit', 0)
 })
 
+test('prepare copies only voice reference fields and never overwrites the output', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'vtuber-prepare-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const file = join(root, 'source.json')
+  const out = join(root, 'candidate.json')
+  const happy = { prompt: 'happy.gguf', instruction: 'smile', gainDb: 2, note: 'private-marker' }
+  await writeFile(file, JSON.stringify({ room: '123', cosyVoices: [
+    { id: 'alternate', prompt: 'voice.gguf', instruction: 'read', note: 'private-marker', emotions: { happy } },
+  ] }))
+  const prepare = () => childProcess.spawnSync(process.execPath, ['--import', 'tsx', 'tools/run-acceptance.ts',
+    'prepare', '--config', file, '--device', '0', '--port', '19092', '--out', out],
+    { windowsHide: true, timeout: 10000, encoding: 'utf8' })
+  const result = prepare()
+  assert.equal(result.status, 0, result.stderr)
+  const raw = await readFile(out, 'utf8')
+  assert.doesNotMatch(raw, /private-marker/)
+  const config = await loadConfig(out)
+  assert.equal(config.device, 0)
+  assert.equal(config.room, '')
+  assert.deepEqual(config.cosyVoices?.[0].emotions?.happy,
+    { prompt: resolve('happy.gguf'), instruction: 'smile', gainDb: 2 })
+  assert.match(prepare().stderr, /EEXIST/)
+  assert.equal(await readFile(out, 'utf8'), raw)
+})
+
 test('hardware acceptance requires a named audio endpoint and reads the isolated scene collection', async t => {
   const root = await mkdtemp(join(tmpdir(), 'vtuber-hardware-route-'))
   t.after(() => rm(root, { recursive: true, force: true }))
@@ -157,8 +184,13 @@ test('hardware acceptance requires a named audio endpoint and reads the isolated
   }
   await writeFile(route, '\uFEFF{"device":0,"deviceName":"隔离输出"}')
   await writeFile(join(root, 'config.local.json'), '{}')
+  await writeFile(join(root, 'custom.json'), '{}')
   const selected = await loadHardwareRoute(root, env)
   assert.ok(selected.protectedFiles.includes('config.local.json'))
+  assert.ok(selected.protectedFiles.includes('runtime/settings.json'))
+  assert.ok(selected.protectedFiles.includes('runtime/stage-state.json'))
+  assert.ok(selected.protectedFiles.includes('build/cosy-native/bin/cosy-worker.exe'))
+  await assert.rejects(loadHardwareRoute(root, { ...env, LIVE2D_ACCEPTANCE_CONFIG: 'route.json' }), /separate/)
   assert.equal(selected.configPath, 'custom.json')
   assert.equal(selected.device, 0)
   assert.equal(selected.deviceName, '隔离输出')
@@ -198,10 +230,12 @@ test('D02 hardware session reports failed scene restore, still restores the prof
   await copyFile('tools/hardware-config.mjs', join(root, 'tools/hardware-config.mjs'))
   await mkdir(join(root, 'server'))
   await copyFile('server/config-source.mjs', join(root, 'server/config-source.mjs'))
+  await copyFile('server/voice-config.mjs', join(root, 'server/voice-config.mjs'))
   await mkdir(join(root, 'desktop'))
   await copyFile('desktop/auth.mjs', join(root, 'desktop/auth.mjs'))
   await mkdir(join(root, 'contracts'))
   await copyFile('contracts/shutdown.mjs', join(root, 'contracts/shutdown.mjs'))
+  await copyFile('contracts/emotions-core.mjs', join(root, 'contracts/emotions-core.mjs'))
   await writeFile(join(root, 'fail-scene.mjs'), `
     import fs from 'node:fs/promises'
     import { syncBuiltinESMExports } from 'node:module'
@@ -226,15 +260,23 @@ test('D02 hardware session reports failed scene restore, still restores the prof
   assert.match(stderr, /Protected file changed/)
   const before = JSON.parse(await readFile(join(root, session, 'protected-before.json'), 'utf8'))
   const after = JSON.parse(await readFile(join(root, session, 'protected-after.json'), 'utf8'))
-  assert.ok(before['runtime/settings.json'])
+  assert.match(before['runtime/settings.json'], /^[a-f0-9]{64}$/)
   assert.equal(after['runtime/settings.json'], null)
+  assert.match(before['config.local.json'], /^[a-f0-9]{64}$/)
+  assert.equal(after['config.local.json'], before['config.local.json'])
   assert.notEqual(before[scene], after[scene])
   assert.equal(before[profile], after[profile])
   assert.equal(await readFile(join(root, profile), 'utf8'), files[profile])
 
   // A log open failure is asynchronous and must still reach both restore operations.
   await writeFile(join(root, scene), files[scene])
-  await writeFile(join(root, 'runtime/settings.json'), '{"voice":"test","idleTalkEnabled":true}')
+  await writeFile(join(root, 'runtime/settings.json'), JSON.stringify({
+    voice: 'second', idleTalkEnabled: true, revision: 9, persona: 'private-marker', mood_baseline: { valence: 1, arousal: 1 },
+  }))
+  const source = { voiceId: 'test', python: 'custom-python', mentions: ['private-marker'], ttsModel: 'fixture.gguf',
+    ttsSha256: 'b'.repeat(64), cosyPrompt: 'reference.gguf', llmUrl: 'https://example.invalid/?key=private-marker',
+    room: '123', device: 9, cosyVoices: [{ id: 'second', prompt: 'alt.gguf', instruction: 'read', note: 'private-marker' }] }
+  await writeFile(join(root, 'config.local.json'), JSON.stringify(source))
   const logFailure = session + '-bad-log'
   await mkdir(join(root, logFailure, 'kernel.log'), { recursive: true })
   const broken = spawn(process.execPath, ['tools/hardware-session.mjs', logFailure],
@@ -246,15 +288,56 @@ test('D02 hardware session reports failed scene restore, still restores the prof
   assert.equal(await readFile(join(root, scene), 'utf8'), files[scene])
   assert.equal(await readFile(join(root, profile), 'utf8'), files[profile])
   assert.match(error, /kernel\.log/)
-  assert.equal(JSON.parse(await readFile(join(root, logFailure, 'candidate.json'), 'utf8')).device, 7)
-  assert.deepEqual(JSON.parse(await readFile(join(root, logFailure, 'state/settings.json'), 'utf8')),
-    { voice: 'test', idleTalkEnabled: false })
+  const candidateFile = join(root, logFailure, 'candidate.json')
+  assert.doesNotMatch(await readFile(candidateFile, 'utf8'), /private-marker/)
+  const candidate = await loadConfig(candidateFile)
+  assert.equal(candidate.device, 7)
+  assert.equal(candidate.port, 8789)
+  assert.equal(candidate.room, '')
+  assert.equal(candidate.python, source.python)
+  assert.equal(candidate.ttsModel, source.ttsModel)
+  assert.equal(candidate.ttsSha256, source.ttsSha256)
+  assert.equal(candidate.cosyPrompt, source.cosyPrompt)
+  assert.deepEqual(candidate.cosyVoices, [{ id: 'second', prompt: 'alt.gguf', instruction: 'read' }])
+  const state = join(root, logFailure, 'state')
+  assert.doesNotMatch(await readFile(join(state, 'settings.json'), 'utf8'), /private-marker/)
+  const clean = defaults(candidate)
+  const persisted = await readPersistedSettings(state, clean, decodeControl)
+  assert.deepEqual(persisted, { settings: { ...clean, voice: 'second' }, migrated: false })
   assert.deepEqual(JSON.parse(await readFile(join(root, logFailure, 'protected-after.json'), 'utf8')),
     JSON.parse(await readFile(join(root, logFailure, 'protected-before.json'), 'utf8')))
 
+  // Reject invalid raw profiles before the allowlist can turn them into valid-looking copies.
+  const voice = source.cosyVoices[0]
+  const invalid = [null, [{ ...voice, emotions: [] }], [{ ...voice, emotions: true }]]
+  for (const [index, cosyVoices] of invalid.entries()) {
+    const path = join(root, 'config.local.json')
+    await writeFile(path, JSON.stringify({ ...source, cosyVoices }))
+    await assert.rejects(loadConfig(path), /config\.cosyVoices/)
+    const run = session + '-invalid-' + index
+    await mkdir(join(root, run, 'kernel.log'), { recursive: true })
+    const rejected = childProcess.spawnSync(process.execPath, ['tools/hardware-session.mjs', run],
+      { cwd: root, env, windowsHide: true, timeout: 5000, encoding: 'utf8' })
+    assert.equal(rejected.status, 1)
+    assert.match(rejected.stderr, /config\.cosyVoices/)
+    await assert.rejects(stat(join(root, run, 'candidate.json')), { code: 'ENOENT' })
+  }
+  await writeFile(join(root, 'config.local.json'), JSON.stringify(source))
+
+  const occupied = session + '-occupied'
+  await mkdir(join(root, occupied, 'kernel.log'), { recursive: true })
+  const prior = join(root, occupied, 'candidate.json')
+  await writeFile(prior, 'preserve')
+  const collision = childProcess.spawnSync(process.execPath, ['tools/hardware-session.mjs', occupied],
+    { cwd: root, env, windowsHide: true, timeout: 5000, encoding: 'utf8' })
+  assert.equal(collision.status, 1)
+  assert.match(collision.stderr, /fresh acceptance directory/)
+  assert.equal(await readFile(prior, 'utf8'), 'preserve')
+  await assert.rejects(stat(join(root, occupied, 'state')), { code: 'ENOENT' })
+
   // Run the real dotenv loader with the kernel's spawn options, without opening a port or audio device.
   const keys = ['DEEPSEEK_API_KEY', 'GEMINI_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'LLM_API_KEY',
-    'BILI_COOKIE', 'VTUBER_EVENT_TOKENS', 'VTUBER_EVENT_TOKENS_V2', 'VTUBER_EVENT_SOURCES_V2']
+    'BILI_COOKIE', 'BLC_TOKEN', 'VTUBER_EVENT_TOKENS', 'VTUBER_EVENT_TOKENS_V2', 'VTUBER_EVENT_SOURCES_V2']
   await writeFile(join(root, '.env'), keys.map(key => key + '=fixture-file').join('\n'))
   await writeFile(join(root, 'probe-kernel.mjs'), `
     import { loadDotEnv } from ${JSON.stringify(pathToFileURL(resolve('server/config.ts')).href)}

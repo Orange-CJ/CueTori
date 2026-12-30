@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { kernelGraceMs } from '../contracts/shutdown.mjs'
 import { probeKernelHealth } from '../desktop/auth.mjs'
+import { acceptanceVoices, validateCosyVoices } from '../server/voice-config.mjs'
 import { parseConfigJson, withoutEventSources } from '../server/config-source.mjs'
 import { loadHardwareRoute, loadObsScene } from './hardware-config.mjs'
 
@@ -24,7 +25,7 @@ if (!relDir || relDir === '..' || relDir.startsWith('..' + '\\') || relDir.start
 const route = await loadHardwareRoute(root)
 await mkdir(directory, { recursive: true })
 const prior = (await readdir(directory)).find(name =>
-  /^(?:stop-session|obs-scene-before\.json|obs-profile-before\.ini|protected-(?:before|after)\.json|pids\.json)$/i.test(name))
+  /^(?:stop-session|candidate\.json|empty-input\.jsonl|obs-scene-before\.json|obs-profile-before\.ini|protected-(?:before|after)\.json|pids\.json)$/i.test(name))
 if (prior) throw new Error(`Use a fresh acceptance directory, found ${prior}`)
 // Exclusive creation reserves the run before any backup or OBS mutation.
 await mkdir(join(directory, 'state'))
@@ -49,7 +50,8 @@ for (const key of Object.keys(childEnv)) {
 }
 // The kernel fills missing keys from the project's .env. Empty values prevent that fallback.
 const kernelEnv = { ...childEnv, DEEPSEEK_API_KEY: '', LLM_API_KEY: '', GEMINI_API_KEY: '', OPENAI_API_KEY: '',
-  ANTHROPIC_API_KEY: '', BILI_COOKIE: '', VTUBER_EVENT_TOKENS: '', VTUBER_EVENT_TOKENS_V2: '', VTUBER_EVENT_SOURCES_V2: '' }
+  ANTHROPIC_API_KEY: '', BILI_COOKIE: '', BLC_TOKEN: '',
+  VTUBER_EVENT_TOKENS: '', VTUBER_EVENT_TOKENS_V2: '', VTUBER_EVENT_SOURCES_V2: '' }
 const terminateChild = async (child, name) => {
   if (child === null || child.exitCode !== null || child.signalCode !== null) return
   const exited = new Promise(done => child.once('exit', done))
@@ -91,6 +93,8 @@ const checkStop = () => {
 process.on('SIGINT', interrupt)
 process.on('SIGTERM', interrupt)
 try {
+  const configSource = parseConfigJson(await readFile(route.configPath, 'utf8'))
+  validateCosyVoices(configSource)
   const scene = await loadObsScene(scenePath)
   const cover = Array.isArray(scene.sources) ? scene.sources.find(source => source.name === '刷新占位') : null
   if (!cover || !cover.settings) throw new Error('OBS scene missing 刷新占位 source')
@@ -107,14 +111,14 @@ try {
   profile = profile.replace(/^FilePath=[^\r\n]*/m, () => 'FilePath=' + recordingsDir)
   obsProfileMutated = true
   await writeFile(profilePath, profile)
-  const configSource = parseConfigJson(await readFile(route.configPath, 'utf8'))
-  const keys = ['port', 'python', 'room', 'mentions', 'keywords', 'llmUrl', 'llmModel', 'llmDialect', 'llmProfile', 'llmKeyEnv',
-    'ttsEngine', 'ttsExecutable', 'ttsModel', 'ttsSha256', 'cosyPrompt', 'cosyVoices',
+  // Local playback uses an empty replay. It needs no live channel or model endpoint.
+  const keys = ['python', 'ttsEngine', 'ttsExecutable', 'ttsModel', 'ttsSha256', 'cosyPrompt',
     'voiceId', 'cudaBin', 'ttsPlaybackMode', 'cosyBufferSeconds', 'cosyFirstBufferSeconds',
     'cosyBackend', 'cosyDiffusionSteps', 'cosyThreads', 'cosyChunkTokens',
     'ttsBufferMarginMs', 'ttsLoudnessNormalize', 'ttsTargetRmsDbfs', 'ttsEmotionGainDb',
-    'fillerFiles', 'modelUrl', 'device']
+    'fillerFiles', 'modelUrl']
   const candidate = Object.fromEntries(keys.filter(key => key in configSource).map(key => [key, configSource[key]]))
+  candidate.cosyVoices = acceptanceVoices(configSource.cosyVoices)
   candidate.port = 8789
   candidate.room = ''
   candidate.device = route.device
@@ -122,10 +126,12 @@ try {
   if (![candidate.voiceId, ...(candidate.cosyVoices ?? []).map(voice => voice.id)].includes(settings.voice)) {
     throw new Error('Current voice missing from acceptance config')
   }
-  await writeFile(join(directory, 'candidate.json'), JSON.stringify(candidate, null, 2))
-  await writeFile(join(directory, 'state', 'settings.json'), JSON.stringify({ ...settings, idleTalkEnabled: false }))
+  await writeFile(join(directory, 'candidate.json'), JSON.stringify(candidate, null, 2), { flag: 'wx' })
+  await writeFile(join(directory, 'state', 'settings.json'), JSON.stringify({
+    revision: 0, mood_baseline: { valence: 0, arousal: 0.2 }, voice: settings.voice, idleTalkEnabled: false,
+  }))
   await copyFile('runtime/stage-state.json', join(directory, 'state', 'stage-state.json'))
-  await writeFile(join(directory, 'empty-input.jsonl'), '')
+  await writeFile(join(directory, 'empty-input.jsonl'), '', { flag: 'wx' })
   const launch = async (bin, args, log, cwd = root, env = childEnv) => {
     const stream = createWriteStream(join(directory, log), { flags: 'wx' })
     await once(stream, 'open')

@@ -746,7 +746,9 @@ test('external event input binds tokens to sources, only accepts normalized chat
   assert.throws(() => externalTokens(JSON.stringify({ one: token, two: token })))
   assert.throws(() => externalTokens(JSON.stringify({ 'Bad:Id': token })))
   assert.throws(() => externalTokens('{"one":"short"}'))
-  assert.deepEqual(sanitizeChildEnv({ Vtuber_Event_Tokens: token, Vtuber_Plugin_Data_Dir: 'old', SAME: 'ok' }), { SAME: 'ok' })
+  assert.deepEqual(sanitizeChildEnv({
+    Vtuber_Event_Tokens: token, Vtuber_Plugin_Data_Dir: 'old', Blc_Token: 'fixture', SAME: 'ok',
+  }), { SAME: 'ok' })
   const config = makeDummyConfig()
   const metrics = new Metrics()
   const window = observedWindow(metrics, () => {}, () => false)

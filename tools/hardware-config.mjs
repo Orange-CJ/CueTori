@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
+import { readFile, stat } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { parseConfigJson } from '../server/config-source.mjs'
 
@@ -10,6 +10,11 @@ export async function loadHardwareRoute(root, env = process.env) {
   if (!Number.isSafeInteger(route?.device) || route.device < 0 ||
       typeof route.deviceName !== 'string' || !route.deviceName.trim())
     throw new Error('Isolated audio route requires a device index and deviceName: ' + routePath)
+
+  const configFile = await stat(resolve(root, configPath), { bigint: true })
+  const routeFile = await stat(resolve(root, routePath), { bigint: true })
+  if (configFile.dev === routeFile.dev && configFile.ino === routeFile.ino)
+    throw new Error('Use separate files for the source configuration and audio route')
 
   // Protect existing local profiles even when the run uses a separate input config.
   const optional = existsSync(resolve(root, 'config.local.json')) ? ['config.local.json'] : []
