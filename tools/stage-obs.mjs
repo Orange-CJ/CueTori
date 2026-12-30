@@ -1,7 +1,7 @@
 import { cp, lstat, mkdir, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { loadObsScene } from './hardware-config.mjs'
+import { loadObsScene, obsStageUrl, obsUserIni } from './hardware-config.mjs'
 
 // One private portable instance per hardware batch. Never copy OBS account data,
 // browser profiles, plugin state, update settings, cookies or websocket credentials.
@@ -23,7 +23,7 @@ for (const source of scene.sources) {
   source.hotkeys = {}
   source.private_settings = {}
   if (source.id === 'browser_source') {
-    source.settings = { url: 'http://127.0.0.1:' + port + '/?mode=obs&demo=1&subtitle=1', width: 1920, height: 1080 }
+    source.settings = { url: obsStageUrl(port), width: 1920, height: 1080 }
   }
   if (source.id === 'image_source') source.settings = {}
   if (source.id === 'wasapi_input_capture' && (!source.settings.device_id || source.settings.device_id === 'default'))
@@ -46,8 +46,7 @@ async function create(path, content) {
 await create(sceneFile, JSON.stringify(scene, null, 2))
 await create('global.ini', '[General]\nEnableAutoUpdates=false\nBrowserHWAccel=true\n[Audio]\nDisableAudioDucking=true\n')
 // OBS sets FirstRun=true after scheduling the first-run configuration wizard.
-await create('user.ini', '[General]\nFirstRun=true\nConfirmOnExit=false\n[Basic]\nProfile=未命名\nProfileDir=未命名\n' +
-  'SceneCollection=' + scene.name + '\nSceneCollectionFile=isolated.json\n')
+await create('user.ini', obsUserIni(scene.name))
 await create('basic/profiles/未命名/basic.ini', '[General]\nName=未命名\n[Output]\nMode=Simple\n' +
   '[SimpleOutput]\nFilePath=' + output + '\nRecFormat2=mkv\nRecQuality=Stream\nStreamEncoder=nvenc\nRecEncoder=nvenc\n' +
   '[AdvOut]\nRecFilePath=' + output + '\nFFFilePath=' + output + '\nRecFormat2=mkv\n' +

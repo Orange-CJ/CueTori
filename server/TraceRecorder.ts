@@ -1,20 +1,22 @@
 import { randomUUID } from 'node:crypto'
-import type { WorldEvent } from '../contracts/index'
+import { initial, type WorldEvent } from '../contracts/index'
 import {
   memoryDetails, traceIdPattern, traceListLimit, traceStepLimit, type EventTrace, type TraceCode,
   type TraceFilter, type TraceState, type TraceStep, type TraceSummary,
 } from '../contracts/trace'
 import type { RecapTicket, StreamRecap } from './StreamRecap'
-import type { RequestTrace } from './LLMStreamWorker'
-import { viewerKind } from './types'
+import type { TraceFields } from './turn/diagnostics'
+import { notify, notifyTrace, readDiagnostic, viewerKind, type RequestProgress } from './types'
 
 const retentionMs = 15 * 60_000
-const limits = { active: 256, paid: 256, issues: 128, other: 512 }
+// The open window can hold one ID history of provisional inputs in addition
+// to the bounded waiting groups, filter backlog and live turns.
+const limits = { active: initial.dedupLimit + 512, activePaid: 1024, paid: 256, issues: 128, other: 512 }
 type Pool = keyof typeof limits
-type Fields = Pick<TraceStep, 'memory' | 'segmentIndex' | 'delayMs' | 'status' | 'relatedTraceId' | 'requestAttempt' | 'round'>
 interface Entry {
   data: EventTrace
   ticket?: RecapTicket
+  selected?: boolean
   start: number
   updated: number
   paid: boolean
@@ -39,7 +41,7 @@ export class TraceRecorder {
   private readonly index = new Map<string, Entry>()
   // Separate FIFO budgets keep a burst of ordinary drops from evicting active or paid traces.
   private readonly pools: Record<Pool, Map<string, Entry>> = {
-    active: new Map(), paid: new Map(), issues: new Map(), other: new Map(),
+    active: new Map(), activePaid: new Map(), paid: new Map(), issues: new Map(), other: new Map(),
   }
   snapshot?: () => TraceState
 
@@ -53,6 +55,15 @@ export class TraceRecorder {
         for (const alias of item.aliases) this.index.delete(alias)
       }
     }
+  }
+
+  private retain(entry: Entry, now: number): void {
+    const { data } = entry
+    this.pools[entry.pool].delete(data.traceId)
+    entry.pool = !data.outcome ? (entry.paid ? 'activePaid' : 'active') : entry.paid ? 'paid' : data.issue ? 'issues' : 'other'
+    entry.updated = now
+    this.pools[entry.pool].set(data.traceId, entry)
+    this.prune(now)
   }
 
   private alias(entry: Entry, id: string): void {
@@ -75,26 +86,30 @@ export class TraceRecorder {
     const start = performance.now()
     const data: EventTrace = {
       traceId, sessionId: this.sessionId, kind: viewerKind(event), startedAt: Date.now(),
-      attempts: 0, issue: false, outcome: null, last: 'received', omitted: 0, steps: [],
+      attempts: 0, issue: false, outcome: null, last: 'received', omitted: 0,
+      steps: [{ seq: 1, ms: 0, code: 'received' }],
     }
     const entry: Entry = { data, start, updated: start, pool: 'active', paid, aliases: new Set() }
-    entry.ticket = this.recap?.receive(data.kind, paid, !!drop)
     this.index.set(traceId, entry)
+    // Index ownership and expiry must survive a disabled or failing step recorder.
+    this.retain(entry, start)
     // A duplicate can even be the same object. Never rebind the original.
     if (!drop) this.events.set(event, traceId)
-    this.note(traceId, 'received')
-    if (drop) this.finish(traceId, drop)
+    entry.ticket = readDiagnostic('recap.receive', () => this.recap?.receive(data.kind, paid, !!drop))
+    if (drop) notify('trace.drop', () => this.finish(traceId, drop))
   }
 
-  adopt(original: WorldEvent, replacement: WorldEvent): void {
-    const id = this.events.get(original)
-    if (id) this.events.set(replacement, id)
+  adopt(aliases: readonly [original: WorldEvent, replacement: WorldEvent][]): void {
+    for (const [original, replacement] of aliases) {
+      const id = this.events.get(original)
+      if (id) this.events.set(replacement, id)
+    }
   }
 
-  merge(kept: WorldEvent, incoming: WorldEvent, merged: WorldEvent): void {
-    this.adopt(kept, merged)
-    this.note(kept, 'gift_merge', { relatedTraceId: this.events.get(incoming) })
-    this.finish(incoming, 'merged', kept)
+  merge(kept: WorldEvent, incoming: WorldEvent): void {
+    if (!this.get(kept)?.data.outcome)
+      notifyTrace(this, kept, 'gift_merge', { relatedTraceId: this.events.get(incoming) })
+    notify('trace.merge', () => this.finish(incoming, 'merged', kept))
   }
 
   start(event: WorldEvent, turnId: string): string | undefined {
@@ -104,14 +119,16 @@ export class TraceRecorder {
     entry.turnId = traceIdPattern.test(turnId) ? turnId : undefined
     entry.route = undefined
     entry.data.attempts++
-    this.note(event, 'started')
+    notifyTrace(this, event, 'started')
     return entry.ticket?.session
   }
 
-  note(key: WorldEvent | string, code: TraceCode, fields: Fields = {}): void {
+  note(key: WorldEvent | string, code: TraceCode, fields: TraceFields = {}): void {
     const entry = this.get(key)
     if (!entry) return
     const { data } = entry
+    // An earlier callback in the same batch may have already withdrawn this event.
+    if (code === 'clear' && data.outcome === 'revoked') return
     const now = performance.now()
     const step: TraceStep = {
       seq: data.omitted + data.steps.length + 1, ms: Math.round(now - entry.start), code,
@@ -125,17 +142,11 @@ export class TraceRecorder {
     if (fields.memory && memoryDetails.includes(fields.memory)) step.memory = fields.memory
     if (fields.relatedTraceId && traceIdPattern.test(fields.relatedTraceId)) step.relatedTraceId = fields.relatedTraceId
     if (code === 'astra' || code === 'http' || code === 'fallback') entry.route = code
-    if (anomalies.has(code)) {
-      data.issue = true
-      // A failing health probe must not interfere with a turn or a memory write.
-      try {
-        if (this.snapshot) {
-          const { pending, llm, ttsReady, deviceReady, bufferedMs, underruns } = this.snapshot()
-          step.state = { pending, llm, ttsReady, deviceReady, bufferedMs, underruns, route: entry.route }
-        }
-      } catch { /* retain the event without a snapshot */ }
-    }
-    if (code === 'selected' && entry.ticket) this.recap?.selected(entry.ticket)
+    const anomaly = anomalies.has(code)
+    if (anomaly) data.issue = true
+    // Replacing the representative can select a previously queued viewer again.
+    const selected = code === 'selected' && !entry.selected ? entry.ticket : undefined
+    if (selected) entry.selected = true
     if (code === 'committed') entry.saving = true
     if (data.steps.length === traceStepLimit) {
       data.steps.splice(1, 1) // preserve arrival and the newest tail
@@ -143,11 +154,16 @@ export class TraceRecorder {
     }
     data.steps.push(step)
     data.last = code
-    this.pools[entry.pool].delete(data.traceId)
-    entry.pool = !data.outcome ? 'active' : entry.paid ? 'paid' : data.issue ? 'issues' : 'other'
-    entry.updated = now
-    this.pools[entry.pool].set(data.traceId, entry)
-    this.prune(now)
+    this.retain(entry, now)
+    if (selected) notify('recap.selected', () => this.recap?.selected(selected))
+    // A snapshot can re-enter with a withdrawal. Commit this step's sequence first.
+    if (anomaly && this.snapshot) {
+      const state = readDiagnostic('trace.snapshot', this.snapshot)
+      if (state) {
+        const { pending, llm, ttsReady, deviceReady, bufferedMs, underruns } = state
+        step.state = { pending, llm, ttsReady, deviceReady, bufferedMs, underruns, route: entry.route }
+      }
+    }
   }
 
   link(event: WorldEvent, id: string): void {
@@ -160,29 +176,30 @@ export class TraceRecorder {
     if (!entry) return
     if (entry.data.outcome && outcome !== 'revoked') return
     if (entry.data.outcome === outcome) return
-    if (entry.ticket) this.recap?.finish(entry.ticket, entry.data.kind, outcome)
     entry.data.outcome = outcome
-    this.note(key, outcome, { relatedTraceId: related && this.events.get(related) })
+    this.retain(entry, performance.now())
+    notifyTrace(this, key, outcome, { relatedTraceId: related && this.events.get(related) })
+    const { ticket } = entry
+    if (ticket && entry.data.outcome === outcome)
+      notify('recap.finish', () => this.recap?.finish(ticket, entry.data.kind, outcome))
   }
 
   preempt(current: WorldEvent, next: WorldEvent): void {
-    this.note(current, 'priority', { relatedTraceId: this.events.get(next) })
-    this.note(next, 'preempt', { relatedTraceId: this.events.get(current) })
+    notifyTrace(this, current, 'priority', { relatedTraceId: this.events.get(next) })
+    notifyTrace(this, next, 'preempt', { relatedTraceId: this.events.get(current) })
   }
 
   // Project the existing request observer onto a fixed schema. Never spread a worker event.
   requestObserver(event: WorldEvent) {
     let round = 1
-    return (signal: RequestTrace) => {
+    return (signal: RequestProgress | { type: 'content_finished' }) => {
       switch (signal.type) {
-        case 'request': this.note(event, 'request', { round, requestAttempt: signal.attempt }); break
-        case 'response_headers': this.note(event, signal.type, { round, status: signal.status }); break
+        case 'request': return this.note(event, 'request', { round, requestAttempt: signal.attempt })
+        case 'response_headers': return this.note(event, signal.type, { round, status: signal.status })
         case 'tools_done':
-          this.note(event, signal.type, { round })
-          round++
-          break
+          return this.note(event, signal.type, { round: round++ })
         case 'request_flushed': case 'first_bytes': case 'tool_tail': case 'tools_start':
-        case 'transport_error': case 'content_finished': this.note(event, signal.type, { round })
+        case 'transport_error': case 'content_finished': return this.note(event, signal.type, { round })
       }
     }
   }
@@ -190,13 +207,13 @@ export class TraceRecorder {
   memoryResult(id: string, saved: boolean): void {
     const entry = this.get(id)
     if (!entry?.saving || entry.turnId !== id) return
-    this.note(id, saved ? 'saved' : 'save_failed')
+    notifyTrace(this, id, saved ? 'saved' : 'save_failed')
     if (saved) entry.saving = false
   }
 
-  read(id: string): EventTrace | null {
+  read(key: string | WorldEvent): EventTrace | null {
     this.prune(performance.now())
-    return this.index.get(id)?.data ?? null
+    return this.get(key)?.data ?? null
   }
 
   list(filter: TraceFilter): TraceSummary[] {

@@ -1,3 +1,5 @@
+import { t } from '../../locale'
+import { operatorError, operatorLabel } from '../../operatorText'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { BookOpen, ChevronLeft, ChevronRight, MessageSquareText, Pencil, Plus, Save, Search, Trash2 } from 'lucide-react'
 import { StatusPill, StudioButton, StudioCard, StudioInput, StudioSwitch, StudioTextarea } from '../../ui/primitives'
@@ -67,28 +69,28 @@ function MatchTest({ locked, callAdmin, revision }: Pick<PluginAdminViewProps, '
     setResult(undefined)
     test.clearError()
   }
-  return <StudioCard title="弹幕 / SC 试匹配" icon={<MessageSquareText />} className="plugin-card">
+  return <StudioCard title={t('弹幕 / SC 试匹配', 'Test chat / SC matching')} icon={<MessageSquareText />} className="plugin-card">
     <form className="flex flex-col gap-2" onSubmit={async event => {
       event.preventDefault()
       if (disabled || !text.trim()) return
       const hits = await test.run('test', { text, sc })
       setResult(hits ? { hits, revision } : undefined)
     }}>
-      <StudioInput aria-label="测试文本" placeholder={sc ? '醒目留言（￥30）：行波管很难过' : '输入弹幕，看看会命中哪些梗'}
+      <StudioInput aria-label={t('测试文本', 'Test text')} placeholder={sc ? t('醒目留言（￥30）：行波管很难过', 'Super Chat (¥30) · Enter a phrase to match') : t('输入弹幕，看看会命中哪些梗', 'Enter chat to check matches')}
         value={text} maxLength={512} disabled={disabled} onChange={e => changeInput(e.target.value, sc)} />
       <div className="plugin-actions">
-        <StudioSwitch label="按 SC 匹配" checked={sc} disabled={disabled} onChange={value => changeInput(text, value)} />
+        <StudioSwitch label={t('按 SC 匹配', 'Match as SC')} checked={sc} disabled={disabled} onChange={value => changeInput(text, value)} />
         <StudioButton size="sm" type="submit" disabled={disabled || !text.trim()}>
-          {test.pending ? '匹配中…' : '测试命中'}
+          {test.pending ? t('匹配中…', 'Matching…') : t('测试命中', 'Test matches')}
         </StudioButton>
       </div>
     </form>
-    {test.error && <p className="studio-error" role="alert">{test.error}</p>}
+    {test.error && <p className="studio-error" role="alert">{operatorError(test.error)}</p>}
     {hits && <div aria-live="polite" className="flex flex-col gap-2">
-      {sc && <p className="plugin-help">去掉前缀后 · {hits.query || '空文本'}</p>}
+      {sc && <p className="plugin-help">{t('去掉前缀后 ·', 'Without prefix ·')} {hits.query || t('空文本', 'Empty text')}</p>}
       {([['自动上下文命中', hits.autoHits], ['模型工具显式查询', hits.explicitHits]] as const).map(([label, matches]) =>
         <div key={label} className="rounded-xl bg-[var(--well)] p-3">
-          <StatusPill label={label + (matches.length ? ` · ${matches.length} 条` : ' · 未命中')} tone={matches.length ? 'ok' : 'muted'} />
+          <StatusPill label={operatorLabel(label) + (matches.length ? t(` · ${matches.length} 条`, ` · ${matches.length} matches`) : t(' · 未命中', ' · Misses'))} tone={matches.length ? 'ok' : 'muted'} />
           {matches.map((hit, i) => <p key={i} className="mt-1"><strong>{hit.title}</strong> · {hit.meaning}</p>)}
         </div>)}
     </div>}
@@ -116,25 +118,25 @@ function EntryForm({ original, locked, save, cancel, error, clearError }: {
       meaning: meaning.trim(), example: example.trim(),
     })
   }}>
-    <h4 className="font-semibold">{original ? '编辑词条' : '新增词条'}</h4>
-    <label>标题 <span className="plugin-help float-right">{title.length}/32</span>
+    <h4 className="font-semibold">{original ? t('编辑词条', 'Edit entry') : t('新增词条', 'Add entry')}</h4>
+    <label>{t('标题', 'Title')} <span className="plugin-help float-right">{title.length}/32</span>
       <StudioInput autoFocus required maxLength={32} value={title} disabled={locked} onChange={e => setTitle(e.target.value)} />
     </label>
-    <StudioSwitch label="允许整句标题直接匹配" checked={matchTitle} disabled={locked}
+    <StudioSwitch label={t('允许整句标题直接匹配', 'Match the full title directly')} checked={matchTitle} disabled={locked}
       onChange={value => { setMatchTitle(value); clearError() }} />
-    <label>别名 <span className="plugin-help">· 每行一条，至少一条</span>
-      <span className="plugin-help float-right">已填 {aliases.length} 条</span>
+    <label>{t('别名', 'Aliases')} <span className="plugin-help">{t('· 每行一条，至少一条', '· One per line, at least one')}</span>
+      <span className="plugin-help float-right">{t('已填', 'Entered')} {aliases.length} {t('条', 'items')}</span>
       <StudioTextarea rows={3} required value={lines} disabled={locked} onChange={e => setLines(e.target.value)} />
     </label>
     {([['释义', meaning, setMeaning], ['例句', example, setExample]] as const).map(([label, value, change]) =>
-      <label key={label}>{label} <span className="plugin-help float-right">{value.length}/100</span>
+      <label key={label}>{operatorLabel(label)} <span className="plugin-help float-right">{value.length}/100</span>
         <StudioTextarea rows={2} required maxLength={100} value={value} disabled={locked} onChange={e => change(e.target.value)} />
       </label>)}
-    {error ? <p className="studio-error" role="alert">{error}</p> :
-      !complete && <p className="plugin-help">请填写标题、别名、释义和例句。</p>}
+    {error ? <p className="studio-error" role="alert">{operatorError(error)}</p> :
+      !complete && <p className="plugin-help">{t('请填写标题、别名、释义和例句。', 'Fill in the title, aliases, definition and example.')}</p>}
     <div className="flex justify-end gap-2">
-      <StudioButton variant="ghost" disabled={!cancel} onClick={cancel}>取消</StudioButton>
-      <StudioButton variant="primary" type="submit" disabled={locked || !complete}><Save size={15} />保存并热生效</StudioButton>
+      <StudioButton variant="ghost" disabled={!cancel} onClick={cancel}>{t('取消', 'Cancel')}</StudioButton>
+      <StudioButton variant="primary" type="submit" disabled={locked || !complete}><Save size={15} />{t('保存并热生效', 'Save and apply')}</StudioButton>
     </div>
   </form>
 }
@@ -150,14 +152,14 @@ function Dictionary({ actions, ready, locked, callAdmin, changed }: {
   const [page, setPage] = useState<Page>()
   const [editor, setEditor] = useState<{ original?: ListedEntry } | null>(null)
   const [confirm, setConfirm] = useState<ListedEntry | null>(null)
-  const [message, setMessage] = useState('')
+  const [message, setMessage] = useState<{ title: string; saved: boolean }>()
   const searchForm = useRef<HTMLFormElement>(null)
   const { run: load, cancel: cancelLoad, pending, error } = useRequest(callAdmin, isPage)
   const write = useRequest(callAdmin, isSaved, '插件状态已变化，写入结果未知，请重新检索词条后再操作。')
   const disabled = locked || pending || write.pending
   useEffect(() => {
     setConfirm(null)
-    setMessage('')
+    setMessage(undefined)
   }, [callAdmin])
   useEffect(() => {
     if (!canList || locked || editor) return
@@ -175,12 +177,12 @@ function Dictionary({ actions, ready, locked, callAdmin, changed }: {
     setSearch(query)
     setFilter({ query, page })
     setConfirm(null)
-    setMessage('')
+    setMessage(undefined)
     searchForm.current?.scrollIntoView({ block: 'nearest' })
   }
   function edit(original?: ListedEntry) {
     write.clearError()
-    setMessage('')
+    setMessage(undefined)
     setConfirm(null)
     setEditor({ original })
   }
@@ -191,7 +193,7 @@ function Dictionary({ actions, ready, locked, callAdmin, changed }: {
     if (!saved) return
     setConfirm(null)
     setEditor(null)
-    setMessage(`「${title}」已${entry ? '保存' : '删除'}，本次修改已生效。`)
+    setMessage({ title, saved: !!entry })
     if (entry && title !== editor?.original?.title) {
       setSearch(title)
       setFilter({ query: title, page: 1 })
@@ -203,20 +205,20 @@ function Dictionary({ actions, ready, locked, callAdmin, changed }: {
   const pages = page ? Math.max(1, Math.ceil(page.filtered / page.pageSize)) : 1
   const pager = page && <div className="plugin-actions text-xs tabular-nums">
     <StudioButton size="xs" disabled={disabled || page.page <= 1} onClick={() => browse(filter.query, page.page - 1)}>
-      <ChevronLeft size={14} />上一页
+      <ChevronLeft size={14} />{t('上一页', 'Previous')}
     </StudioButton>
-    第 {page.page} / {pages} 页
+    {t('第', 'Page')} {page.page} / {pages} {t('页', '')}
     <StudioButton size="xs" disabled={disabled || page.page >= pages} onClick={() => browse(filter.query, page.page + 1)}>
-      下一页<ChevronRight size={14} />
+      {t('下一页', 'Next')}<ChevronRight size={14} />
     </StudioButton>
   </div>
-  return <StudioCard title="梗百科词库" icon={<BookOpen />} className="plugin-card" badge={
+  return <StudioCard title={t('梗百科词库', 'Meme dictionary')} icon={<BookOpen />} className="plugin-card" badge={
     ready && canEdit && !editor && <StudioButton size="sm" variant="primary" disabled={disabled} onClick={() => edit()}>
-      <Plus size={15} />新增词条
+      <Plus size={15} />{t('新增词条', 'Add entry')}
     </StudioButton>
   }>
-    {!ready && <p>请先启用并启动插件，运行后即可管理词条、测试命中。</p>}
-    {!editor && write.error && <p role="alert" className="studio-error">{write.error}</p>}
+    {!ready && <p>{t('请先启用并启动插件，运行后即可管理词条、测试命中。', 'Enable and start the plugin to manage entries and test matches.')}</p>}
+    {!editor && write.error && <p role="alert" className="studio-error">{operatorError(write.error)}</p>}
     {editor ? <EntryForm original={editor.original} locked={locked || write.pending} error={write.error} clearError={write.clearError}
       save={entry => void commit('upsert', entry.title, entry)}
       cancel={write.pending ? undefined : () => { write.clearError(); setEditor(null) }} /> : ready && <>
@@ -224,46 +226,49 @@ function Dictionary({ actions, ready, locked, callAdmin, changed }: {
         event.preventDefault()
         if (!disabled) browse(search.trim())
       }}>
-        <StudioInput type="search" className="min-w-32 flex-1" aria-label="检索词库" placeholder="搜标题、别名、释义或例句"
+        <StudioInput type="search" className="min-w-32 flex-1" aria-label={t('检索词库', 'Search dictionary')} placeholder={t('搜标题、别名、释义或例句', 'Search titles, aliases, definitions or examples')}
           value={search} onChange={e => setSearch(e.target.value)} disabled={disabled} />
-        <StudioButton type="submit" disabled={disabled}><Search size={15} />搜索</StudioButton>
-        <StudioButton variant="ghost" disabled={disabled} onClick={() => browse('')}>重置</StudioButton>
-      </form> : <p className="plugin-help">当前清单未授权检索词库。</p>}
-      {message && <p className="text-emerald-300" role="status">{message}</p>}
-      {pending && <p role="status">正在读取词库…</p>}
-      {error ? <p className="studio-error" role="alert">{error}</p> : page && <>
-          <p className="plugin-help" role="status">共 {page.total} 条 · 筛选后 {page.filtered} 条</p>
+        <StudioButton type="submit" disabled={disabled}><Search size={15} />{t('搜索', 'Search')}</StudioButton>
+        <StudioButton variant="ghost" disabled={disabled} onClick={() => browse('')}>{t('重置', 'Reset')}</StudioButton>
+      </form> : <p className="plugin-help">{t('当前清单未授权检索词库。', 'The current manifest does not allow search.')}</p>}
+      {message && <p className="text-emerald-300" role="status">
+        {t(`「${message.title}」已${message.saved ? '保存' : '删除'}，本次修改已生效。`,
+          `“${message.title}” ${message.saved ? 'saved' : 'deleted'}. Changes are live.`)}
+      </p>}
+      {pending && <p role="status">{t('正在读取词库…', 'Loading dictionary…')}</p>}
+      {error ? <p className="studio-error" role="alert">{operatorError(error)}</p> : page && <>
+          <p className="plugin-help" role="status">{t('共', 'Total')} {page.total} {t('条 · 筛选后', 'entries · Matching')} {page.filtered} {t('条', 'items')}</p>
           {pager}
-          {!page.items.length && <p>未找到匹配的词条。</p>}
+          {!page.items.length && <p>{t('未找到匹配的词条。', 'No matching entries.')}</p>}
           {page.items.map(item => <article key={item.title} className="flex flex-col gap-2 border-t border-[var(--line)] pt-3">
             <div className="plugin-actions">
               <div className="flex flex-wrap items-center gap-2">
                 <strong className="text-sm">{item.title}</strong>
-                {item.matchTitle === false && <StatusPill label="仅别名触发" tone="info" />}
+                {item.matchTitle === false && <StatusPill label={t('仅别名触发', 'Aliases only')} tone="info" />}
               </div>
               <div className="flex gap-1">
                 {confirming(item) ? <>
                   <StudioButton size="xs" variant="danger" disabled={disabled}
-                    onClick={() => void commit('delete', item.title)}>确认删除</StudioButton>
+                    onClick={() => void commit('delete', item.title)}>{t('确认删除', 'Confirm deletion')}</StudioButton>
                   <StudioButton size="xs" variant="ghost" disabled={disabled}
-                    onClick={() => { write.clearError(); setConfirm(null) }}>取消</StudioButton>
+                    onClick={() => { write.clearError(); setConfirm(null) }}>{t('取消', 'Cancel')}</StudioButton>
                 </> : <>
                   {canEdit && <StudioButton size="xs" variant="ghost" disabled={disabled} onClick={() => edit(item)}>
-                    <Pencil size={13} />编辑
+                    <Pencil size={13} />{t('编辑', 'Edit')}
                   </StudioButton>}
                   {canDelete && <StudioButton size="xs" variant="ghost" disabled={disabled} onClick={() => {
                     write.clearError()
-                    setMessage('')
+                    setMessage(undefined)
                     setConfirm(item)
                   }}>
-                    <Trash2 size={13} />删除
+                    <Trash2 size={13} />{t('删除', 'Delete')}
                   </StudioButton>}
                 </>}
               </div>
             </div>
             <div className="plugin-grants">{item.aliases.map((alias, i) => <span key={i}>{alias}</span>)}</div>
             <p>{item.meaning}</p>
-            <p className="plugin-help">例句 · {item.example}</p>
+            <p className="plugin-help">{t('例句 ·', 'Example ·')} {item.example}</p>
           </article>)}
           {pages > 1 && page.items.length > 3 && pager}
         </>}

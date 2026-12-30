@@ -51,6 +51,12 @@
 
 只有操作员能读 `/metrics?diagnostics=1`。诊断页可见时每次响应后约 2 秒刷新，切页、折叠和失联时中止请求。OBS 数量来自标记了 `source=obs` 的舞台连接，无法确认 OBS 首帧或录制结果。
 
+### 撤回计数
+
+- `message.revoked` 按本次首次受理的唯一目标数累加。旁观消息、同文候补和先删后到的消息都计入。先删后到在受理撤回时计一次，原消息后来被拦截时只增加 `drop.revoked`。
+- 同一批按规范化后的消息键去重。已有撤回标记的目标、重复复查和因容量不足被拒绝的目标不增加计数。通用撤回审计中的 `ids` 和 `removed` 分别记录这批新受理的键和数量。计数不表示已写入磁盘。
+- `sc.deleted` 仍按 SC 实际清理的窗口输入、队列主项、当前轮及已更正回执计数。仅清理历史时一批计一次。两类计数分开记录。
+
 ## 按消息追踪
 
 - 在「队列 → 付费互动记录」点「查看追踪」，可以查到还没开始生成就被跳过或过期的消息。
@@ -107,6 +113,26 @@
 
 [硬件会话](../tools/hardware-session.mjs)和[故障演练](../tools/hardware-exercise.mjs)会使用真实声卡和独立 OBS。演练会播放测试语音并主动结束测试内核的 Cosy Worker。仅在隔离环境使用，日常[浏览器源刷新](USAGE.zh-CN.md#常用运行模式)不需要这些脚本。
 
-- 两个脚本默认读取 `config.local.json` 和 `configs/obs-route.local.json`。可分别用 `LIVE2D_ACCEPTANCE_CONFIG` 和 `LIVE2D_ACCEPTANCE_ROUTE` 指定其他路径，两个脚本应使用相同的值。相对路径从项目根目录解析。
-- 路由文件格式为 `{"device":7,"deviceName":"隔离输出设备的完整名称"}`。用 `.venv/Scripts/python -m sounddevice` 查找专用输出设备，替换示例编号和名称。演练在发声前核对设备编号、名称和进程 ID。
-- 场景集合名读取自隔离 OBS 的 `config/obs-studio/basic/scenes/isolated.json` 中的 `name`。保留「刷新占位」图像源，并准备 `artifacts/recordings/obs-hold.png`。
+在独立候选根准备同版硬件脚本、内核运行文件、前端构建、依赖和获准使用的 `runtime/settings.json`、`runtime/stage-state.json` 副本。合成数据也要使用有效设置。两个脚本从自身所在的项目根读取输入。先核对以下文件。
+
+- [原生运行文件](../server/acceptanceManifest.ts)包括 `build/process-loopback.exe`，以及 `build/cosy-native/bin/` 下的 `cosy-worker.exe`、`cosyvoice.dll`、`ggml.dll`、`ggml-base.dll`、`ggml-cpu.dll` 和 `ggml-cuda.dll`。
+- 准备实际能出帧的 Live2D 角色。按授权单独安装 [Live2D 组件](../server/live2dComponents.ts)，核对 `dependencies/live2d/` 下的 `live2dcubismcore.min.js` 和 `cubism4.min.js`。只安装 npm 依赖不足以运行舞台。
+
+1. 在核准构建时运行 `node tools/accept.mjs snapshot --out runtime-manifest.local.json`，保留摘要。两个终端都要把 `LIVE2D_ACCEPTANCE_MANIFEST` 设为这份清单的绝对路径。不要在演练失败后重新生成清单来放行。
+2. 两个终端用相同的 `LIVE2D_ACCEPTANCE_CONFIG` 和 `LIVE2D_ACCEPTANCE_ROUTE`，默认分别为 `config.local.json` 和 `configs/obs-route.local.json`。配置显式指定 `python`。路由用 `{"device":7,"deviceName":"隔离输出设备的完整名称"}`，用对应 Python 的 `-m sounddevice` 核对实际编号和名称。启动前查 Windows WASAPI 输出能力，演练每次发声前再查实际端点和进程。旧设置只有省略 `voice` 才沿用配置音色，配置省略 `voiceId` 时用 `bench`。获准使用硬件后，可用 `node tools/accept.mjs doctor --config "<隔离配置路径>" --loopback --stage` 预检配置、模型与设备。预检会探测硬件，实际演练还需核对独立路由和舞台状态。
+3. 预先决定专用集合名，设为 `LIVE2D_ACCEPTANCE_COLLECTION`。核对 `dependencies/obs-isolated/config/obs-studio/basic/scenes/isolated.json` 中的 `name` 和独立采集设备。保留「刷新占位」图像源并准备 `artifacts/recordings/obs-hold.png`。硬件会话使用 8789，桌面和 OBS 调试端口为 18981 和 18982，均需空闲。
+4. 在候选根用 PowerShell 7.2+ 启动会话。会话目录必须放在本轮 `$evidence` 下。沙箱退出会清理 `$scratch`。沙箱负责创建一次性 OBS 和录制目录，勿将 `LIVE2D_ACCEPTANCE_OBS` 指向原实例。
+
+```powershell
+./tools/acceptance-sandbox.ps1 -ObsPort 8789 -Run {
+  param($scratch, $evidence)
+  node tools/hardware-session.mjs (Join-Path $evidence 'hardware')
+  if ($LASTEXITCODE) { throw 'Hardware session failed' }
+}
+```
+
+等 `session-started` 后，在第二个终端进入同一候选根，执行 `node tools/hardware-exercise.mjs "<会话目录>" final`。使用打印出的完整目录，每轮换一个新标签，保留 `stop-session` 作为会话停止标记。故障演练要求 `adaptive` 或 `stream`，`sentence` 在起播前已完成合成，无法验证合成中断。
+
+- 演练期间保持设备和音色不变，避免并发试听。轮间设备重启须重新核对端点，轮内换代、音色变化或设置连接中断都要停止验收。脚本可以拒绝错误记录，无法撤销已发出的声音。正常打断或异常收尾只针对已受理的本轮演示 ID。若请求超时丢失 ID 或未确认停音，先核对设备和会话日志。故障动作前核对当前内核报告的 Cosy PID。
+- 脚本不自动录像或安装 [保画面刷新脚本](../tools/obs-refresh-hold.lua)。如需另验刷新，在独立 OBS 中将 `collection` 设为预期集合名，`ready_file` 指向 `<会话目录>/state/stage-ready` 的绝对路径。单独测试保画面刷新时给浏览器源加 `&hold=1`，再次演练前恢复原地址。演练严格匹配原始地址。
+- 结束时在会话目录创建空文件 `stop-session`，等待 `session-stopped`。核对 `pids.json`、清单和 Worker 摘要，以及会话和演练各自的 `protected-before.json`、`protected-after.json`。缺失、摘要变化或 `null` 均不能通过。异常时保留证据和原副本，先检查恢复结果。正常收尾会卸载采样探针。若调试连接断开，页面端从安装起最多保留探针一小时。需要立即重试时，先重载隔离浏览器源。

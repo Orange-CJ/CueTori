@@ -7,10 +7,10 @@ import { validateModelAssets } from './modelAssets'
 import { readNativeStage } from './nativeStage'
 
 async function check() {
-  const { options, explicitPort, nativeStart } = parseLaunchArgs(process.argv.slice(2))
+  const { options, explicitPort, nativeStart, danmakuSource } = parseLaunchArgs(process.argv.slice(2))
   const dir = options.get('--runtime-dir')
   if (!dir) throw Error('Missing runtime directory')
-  const config = await loadConfig(options.get('--config'), explicitPort)
+  const config = await loadConfig(options.get('--config'), explicitPort, danmakuSource)
   let target: string
   try {
     const stage = await readNativeStage(dir, config.modelUrl, nativeStart)

@@ -74,7 +74,7 @@ class DeviceDspTest(unittest.TestCase):
         self.assertTrue(any(e['type'] == 'error' and 'capture.wav' in e['message'] for e in events), events)
         self.assertFalse(any(e['type'] == 'ready' for e in events), events)
 
-    def test_writer_cancels_pending_acks_when_stdout_disconnects(self):
+    def test_writer_cancels_pending_acks_on_shutdown_or_stdout_disconnect(self):
         config = dict(renderTap=None, device=0, fadeMs=1, interruptFadeMs=1, fillers=[])
         for shutdown in (False, True):
             with self.subTest(shutdown=shutdown):
@@ -86,16 +86,18 @@ class DeviceDspTest(unittest.TestCase):
                 capacity = {'type': 'capacity', 'samples': 960}
                 events.put(None if shutdown else capacity)
                 timers = [MagicMock(), MagicMock()]
-                failed = threading.Event()
+                finished = threading.Event()
+                if shutdown:
+                    timers[-1].cancel.side_effect = finished.set
                 sd = MagicMock()
                 stream = sd.OutputStream.return_value
 
                 def enter_stream():
-                    self.assertTrue(failed.wait(2))
+                    self.assertTrue(finished.wait(2))
                     return stream
 
                 def disconnect(_event):
-                    failed.set()
+                    finished.set()
                     raise BrokenPipeError('stdout disconnected')
 
                 stream.__enter__.side_effect = enter_stream
@@ -110,7 +112,10 @@ class DeviceDspTest(unittest.TestCase):
                 ):
                     device.main()
 
-                emit.assert_called_once_with(first_ack if shutdown else capacity)
+                if shutdown:
+                    emit.assert_not_called()
+                else:
+                    emit.assert_called_once_with(capacity)
                 thread_error.assert_not_called()
                 for timer in timers:
                     timer.start.assert_called_once_with()

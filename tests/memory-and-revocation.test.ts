@@ -12,9 +12,10 @@ import { ContextManager, type PersistedMemory } from '../server/ContextManager'
 import { LLMStreamWorker } from '../server/LLMStreamWorker'
 import { MemoryWriter } from '../server/MemoryWriter'
 import { Metrics } from '../server/Metrics'
-import { TurnCoordinator, type CoordinatorDeps } from '../server/TurnCoordinator'
+import { TurnRuntime, type CoordinatorDeps } from '../server/TurnRuntime'
 import { SummaryUnavailable, type ChatPair, type Prompt } from '../server/types'
 import { Window } from '../server/Window'
+import { observedWindow } from './fixtures/turn'
 import { baseSettings, makeDummyConfig, makeEvent } from './fixtures'
 import { createServer } from 'node:http'
 import { EventEmitter, once } from 'node:events'
@@ -25,6 +26,37 @@ const emptyMemory = { schemaVersion: 1, summary: '', profiles: {} } satisfies Pe
 const pair = (id: string): ChatPair => ({ id, eventId: id, ask: id, said: `回复 ${id}`, ending: 'done' })
 const sc = (id: string, uid: string) => makeEvent({ id, uid, tags: ['sc'], text: id })
 const longIdPrefix = '醒'.repeat(199) + '🐟'
+
+test('legacy room keys restore before revocation checks without joining sources or turn IDs', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'cuetori-source-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const a = 'external:one:123:m', b = 'external:two:123:m', plugin = 'plugin:one:123:m'
+  const make = () => new ContextManager(null, undefined, contextOptions)
+  const profile = (id: string) => ({ hitCount: 2, lastSeen: Date.now(), traits: ['我喜欢茶'], traitEventIds: [id] })
+  const cm = make()
+  cm.importState({
+    ...emptyMemory, history: [pair(a), pair(b), pair(plugin)], pendingSummary: [pair(a), pair(b)],
+    profiles: { 'external:one:v': profile(a), 'external:two:v': profile(b), 'plugin:one:v': profile(plugin) },
+    summary: '旧摘要', summarizedEventIds: [a], revokedEventIds: [a, 'external:one:456:m', 'external:one:invalid:m'],
+  })
+  const saved = cm.exportState()
+  assert.deepEqual(saved.profiles['external:one:v'].traits, [])
+  assert.deepEqual(saved.profiles['external:two:v'].traitEventIds, ['external:two::m'])
+  assert.deepEqual(saved.history?.map(p => [p.id, p.eventId]), [[b, 'external:two::m'], [plugin, 'plugin:one::m']])
+  assert.deepEqual(saved.pendingSummary?.map(p => p.eventId), ['external:two::m'])
+  assert.equal(saved.summary, '')
+  assert.deepEqual(saved.revokedEventIds, ['external:one::m', 'external:one:invalid:m'])
+  await saveMemory(saved, dir)
+  const restored = make()
+  restored.importState((await loadMemory(dir)).state)
+  restored.revoke(['external:two::m'])
+  await saveMemory(restored.exportState(), dir)
+  const final = make()
+  final.importState((await loadMemory(dir)).state)
+  assert.ok(final.isEventRevoked('external:one::m') && final.isEventRevoked('external:two::m'))
+  assert.deepEqual(final.exportState().history?.map(p => p.eventId), ['plugin:one::m'])
+  assert.deepEqual(final.exportState().profiles['plugin:one:v'].traits, ['我喜欢茶'])
+})
 
 test('runtime ownership excludes a second writer until release and allows independent directories', async t => {
   const root = await mkdtemp(join(tmpdir(), 'vtuber-runtime-lock-'))
@@ -419,10 +451,10 @@ test('summary shutdown during the third attempt preserves the batch and its two 
   const shutdown = new AbortController()
   const batch = Array.from({ length: 8 }, (_, i) => pair(String(i)))
   let attempts = 0
-  const context = new ContextManager(async () => {
+  const context = new ContextManager(async (_, _batch, signal) => {
     if (++attempts === 3) {
-      await once(shutdown.signal, 'abort')
-      throw shutdown.signal.reason
+      await once(signal, 'abort')
+      throw signal.reason
     }
     throw new Error('provider failure')
   }, undefined, contextOptions, shutdown.signal)
@@ -436,6 +468,7 @@ test('summary shutdown during the third attempt preserves the batch and its two 
   await setImmediate()
   context.resumePendingSummary()
   assert.equal(attempts, 3)
+  assert.equal(context.getCounts().summarizing, false)
   assert.equal(context.droppedSummaryPairs, 0)
   assert.deepEqual(context.exportState().pendingSummary, batch)
   assert.equal(context.exportState().summary, '原摘要')
@@ -644,10 +677,9 @@ function gate() {
 
 function setupCoordinator(
   t: TestContext,
-  context: ContextManager,
+  source: ContextManager | NonNullable<CoordinatorDeps['memory']>,
   stream: (prompt: Prompt) => AsyncGenerator<StreamEvent>,
   device: Partial<CoordinatorDeps['device']> = {},
-  flushMemory?: CoordinatorDeps['flushMemory'],
 ) {
   const previousKey = process.env.DEEPSEEK_API_KEY
   process.env.DEEPSEEK_API_KEY = 'memory-revocation-test'
@@ -658,12 +690,13 @@ function setupCoordinator(
   t.mock.method(LLMStreamWorker.prototype, 'stream', stream)
   const events: Payload<ServerPayloads>[] = []
   const metrics = new Metrics()
-  const coordinator = new TurnCoordinator({
+  const coordinator = new TurnRuntime({
     config: makeDummyConfig({ ttsPlaybackMode: 'stream' }),
     runtimeDirectory: '.',
     metrics,
-    context,
-    flushMemory,
+    ...(source instanceof ContextManager ? { context: source } : {
+      memory: source, summarize: async () => '', profiles: contextOptions,
+    }),
     tts: {
       ready: true,
       voice: 'bench',
@@ -688,26 +721,150 @@ function setupCoordinator(
     observe: () => {},
     auditDirectory: null,
   })
-  const window = new Window(metrics, coordinator.schedule, coordinator.canTriggerFiller, context.isEventRevoked)
-  coordinator.attach({
+  const window = coordinator.attach({
     publish: event => { events.push(event) },
     updateSettings() {},
     updateStageState() {},
-  }, window)
-  t.after(() => {
-    window.close()
-    coordinator.close()
   })
-  return { coordinator, window, metrics, events }
+  t.after(() => coordinator.close())
+  return { coordinator, context: coordinator.context, window, metrics, events }
 }
+
+test('a replacement writer receives both schedule and flush on the same instance', async t => {
+  class Writer {
+    #snapshot?: PersistedMemory
+    schedule(state: PersistedMemory) { this.#snapshot = state }
+    async flush() { return this.#snapshot?.summary === 'edited' }
+  }
+  const { coordinator, events } = setupCoordinator(t, new Writer(), async function* () {})
+  await coordinator.handleCommand({
+    type: 'MEMORY_OP', requestId: 'edit', op: 'set_summary', baseSummary: '', summary: 'edited',
+  })
+  assert.deepEqual(events.filter(e => e.type === 'ack').map(e => e.ok), [true])
+})
+
+test('closing a runtime stops summaries even for a context without a shutdown signal', async t => {
+  let requests = 0
+  const context = new ContextManager(async (_, _batch, signal) => {
+    requests++
+    await once(signal, 'abort')
+    return 'late'
+  }, undefined, contextOptions)
+  const { coordinator } = setupCoordinator(t, context, async function* () {})
+  const pendingSummary = Array.from({ length: initial.summaryBatch }, (_, i) => pair(String(i)))
+  context.importState({ ...emptyMemory, pendingSummary })
+  coordinator.close()
+  await setImmediate()
+  assert.equal(requests, 1)
+  assert.equal(context.getCounts().summarizing, false)
+  assert.equal(context.exportState().summary, '')
+  assert.deepEqual(context.exportState().pendingSummary, pendingSummary)
+})
+
+test('a preloaded context cannot supply scheduling without a flush binding', t => {
+  const writer = new MemoryWriter(async () => {}, new Metrics())
+  const context = new ContextManager(null, writer.schedule)
+  assert.throws(() => setupCoordinator(t, context, async function* () {}), /complete writer/)
+})
+
+test('resaving an unchanged summary retries a failed handoff without another edit', async t => {
+  const writes: string[] = []
+  const writer = new MemoryWriter(async state => { writes.push(state.summary) }, new Metrics())
+  t.after(() => writer.beginShutdown())
+  let fail = false
+  const { coordinator, context, events } = setupCoordinator(t, {
+    schedule(snapshot, saved) {
+      if (fail) throw Error('not scheduled')
+      writer.schedule(snapshot, saved)
+    },
+    flush: writer.flush,
+  }, async function* () {})
+  const save = (baseSummary: string, summary: string) => coordinator.handleCommand({
+    type: 'MEMORY_OP', requestId: baseSummary + summary, op: 'set_summary', baseSummary, summary,
+  })
+  await save('', 'A')
+  fail = true
+  await save('A', 'B')
+  const version = context.getDirtyPayload().version
+  fail = false
+  await save('B', 'B')
+  assert.deepEqual(events.filter(e => e.type === 'ack').map(e => e.ok), [true, false, true])
+  assert.deepEqual(writes, ['A', 'B'])
+  assert.equal(context.getDirtyPayload().version, version)
+})
+
+test('a rejected save handoff cannot skip SC cleanup or repeat it on retry', async t => {
+  const started = gate(), finish = gate()
+  t.after(finish.release)
+  let attempts = 0, stops = 0
+  let confirm!: () => void
+  const { coordinator, context, window, metrics } = setupCoordinator(t, {
+    schedule(state, saved) {
+      if (++attempts === 1) throw Error('schedule unavailable')
+      assert.deepEqual(state.revokedEventIds, ['active'])
+      confirm = saved
+    },
+    async flush() { return true },
+  }, async function* () {
+    started.release()
+    await finish.promise
+    yield { type: 'done', finishReason: 'stop' }
+  }, { async cutoff() { stops++ } })
+  window.accept(sc('active', '11'))
+  window.flush()
+  await started.promise
+  assert.equal(coordinator.revokeEvents(['active']).needsSave, true)
+  assert.equal(stops, 1)
+  assert.deepEqual(coordinator.operatorStatus.recentPaid.map(p => [p.outcome, p.nickname, p.text]), [['revoked', '', '']])
+  assert.equal(context.revocationStatus('active'), 'pending')
+  assert.equal(coordinator.revokeEvents(['active']).added.size, 0)
+  assert.equal(coordinator.revokeEvents(['active']).needsSave, true)
+  assert.equal(attempts, 2)
+  assert.equal(context.revocationStatus('active'), 'pending')
+  confirm()
+  assert.equal(context.revocationStatus('active'), 'saved')
+  finish.release()
+  await coordinator.waitForActiveTurn(1000)
+  assert.equal(stops, 1)
+  assert.equal(metrics.counters.get('sc.deleted'), 1)
+  assert.deepEqual(context.exportState().history, [])
+})
+
+test('a failed schedule leaves live settlement and manual edits observable', async t => {
+  let flushes = 0
+  const { coordinator, window, context, metrics, events } = setupCoordinator(t, {
+    schedule() { throw Error('schedule unavailable') },
+    async flush() { flushes++; return true },
+  }, async function* () {
+    yield { type: 'text', delta: '欢迎你来到直播间。' }
+    yield { type: 'done', finishReason: 'stop' }
+  })
+  window.accept(makeEvent({ id: 'A', uid: '11', tags: ['chat'] }))
+  window.flush()
+  await coordinator.waitForActiveTurn()
+  window.accept(makeEvent({ id: 'B', uid: '11', text: '追问', tags: ['chat'] }))
+  assert.equal(metrics.counters.get('drop.recent_viewer'), 1)
+  assert.equal(metrics.counters.get('turn.error'), undefined)
+  assert.equal(events.filter(e => e.type === 'metrics').length, 1)
+  assert.equal(context.getMemorySnapshot().pairs.length, 1)
+  const version = context.getDirtyPayload().version
+  const result = await coordinator.handleCommand({ type: 'MEMORY_OP', requestId: 'edit', op: 'clear_history' })
+  assert.ok(result?.writeError)
+  assert.equal(context.getDirtyPayload().version, version + 1)
+  assert.ok(events.some(e => e.type === 'memory_snapshot' && !e.pairs.length))
+  assert.deepEqual(events.filter(e => e.type === 'ack').map(e => e.ok), [false])
+  assert.equal(flushes, 0)
+})
 
 test('MEMORY_OP waits for disk flush and reports a failed write after updating memory', async t => {
   const flush = gate()
-  const context = new ContextManager(async () => '')
-  const { coordinator, events } = setupCoordinator(t, context, async function* () {}, {}, async () => {
-    await flush.promise
-    return false
-  })
+  const { coordinator, context, events } = setupCoordinator(t, {
+    schedule() {},
+    async flush() {
+      await flush.promise
+      return false
+    },
+  }, async function* () {})
   const command = coordinator.handleCommand({
     type: 'MEMORY_OP', requestId: 'save-memory', op: 'set_summary', baseSummary: '', summary: '人工摘要',
   })
@@ -723,6 +880,24 @@ test('MEMORY_OP waits for disk flush and reports a failed write after updating m
   })
 })
 
+for (const mode of ['throw', 'reject'] as const) test('MEMORY_OP reports a flush ' + mode + ' as a memory failure', async t => {
+  const { coordinator, events } = setupCoordinator(t, {
+    schedule() {},
+    flush() {
+      if (mode === 'throw') throw Error('flush offline')
+      return Promise.reject(Object.create(null))
+    },
+  }, async function* () {})
+  const result = await coordinator.handleCommand({
+    type: 'MEMORY_OP', requestId: 'edit', op: 'set_summary', baseSummary: '', summary: 'edited',
+  })
+  assert.ok(result?.writeError)
+  assert.deepEqual(events.map(e => e.type), ['memory_snapshot', 'health', 'ack'])
+  assert.deepEqual(events.at(-1), {
+    type: 'ack', requestId: 'edit', ok: false, revision: baseSettings.revision, message: '记忆已更新，但写入磁盘失败',
+  })
+})
+
 test('MEMORY_OP acknowledges its own file while a later dialogue still awaits persistence', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'memory-ack-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
@@ -731,8 +906,7 @@ test('MEMORY_OP acknowledges its own file while a later dialogue still awaits pe
     await first.promise
     await saveMemory(state, dir)
   }, new Metrics())
-  const context = new ContextManager(async () => '', writer.schedule, contextOptions)
-  const { coordinator, events } = setupCoordinator(t, context, async function* () {}, {}, writer.flush)
+  const { coordinator, context, events } = setupCoordinator(t, writer, async function* () {})
   const command = coordinator.handleCommand({
     type: 'MEMORY_OP', requestId: 'A', op: 'set_summary', baseSummary: '', summary: 'A',
   })
@@ -765,8 +939,7 @@ test('a failed command keeps its negative ACK when the queued save coalesces a l
     }
     await saveMemory(state, dir)
   }, metrics)
-  const context = new ContextManager(async () => '', writer.schedule, contextOptions)
-  const { coordinator, events } = setupCoordinator(t, context, async function* () {}, {}, writer.flush)
+  const { coordinator, context, events } = setupCoordinator(t, writer, async function* () {})
   const command = coordinator.handleCommand({
     type: 'MEMORY_OP', requestId: 'A', op: 'set_summary', baseSummary: '', summary: 'A',
   })
@@ -794,8 +967,10 @@ test('automatic retries stop at five failures but a duplicate revoke can force o
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const metrics = new Metrics()
   let attempts = 0
-  const writer = new MemoryWriter(async () => {
-    if (++attempts <= 6) throw new Error('injected memory write failure')
+  const writer = new MemoryWriter(() => {
+    if (++attempts === 1) throw Error('synchronous write failure')
+    if (attempts <= 6) return Promise.reject(Error('injected memory write failure'))
+    return Promise.resolve()
   }, metrics)
   writer.schedule(emptyMemory)
   for (const ms of [500, 500, 1000, 2000, 4000, 30000]) {
@@ -810,6 +985,101 @@ test('automatic retries stop at five failures but a duplicate revoke can force o
   assert.equal(await repeated, true)
   assert.equal(attempts, 7)
   assert.equal(metrics.faults.has('config_io'), false)
+})
+
+for (const arrival of ['during', 'after']) test(`a revocation ${arrival} the fifth failed write keeps the capped delay`, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const fifth = gate()
+  const writes: PersistedMemory[] = []
+  const writer = new MemoryWriter(async state => {
+    writes.push(state)
+    if (writes.length === 5) await fifth.promise
+    if (writes.length <= 5) throw Error('injected memory write failure')
+  }, new Metrics())
+  const context = new ContextManager(null, writer.schedule)
+  context.revoke(['A'])
+  for (const ms of [500, 500, 1000, 2000, 4000]) {
+    t.mock.timers.tick(ms)
+    await setImmediate()
+  }
+  assert.equal(writes.length, 5)
+  if (arrival === 'during') context.revoke(['B'])
+  fifth.release()
+  await setImmediate()
+  if (arrival === 'after') context.revoke(['B'])
+
+  t.mock.timers.tick(3999)
+  assert.equal(writes.length, 5)
+  assert.equal(writer.status.failures, 5)
+  assert.equal(context.revocationStatus('B'), 'pending')
+  context.revoke(['C'])
+  t.mock.timers.tick(1)
+  await setImmediate()
+  assert.equal(writes.length, 6)
+  assert.deepEqual(writes[5].revokedEventIds, ['A', 'B', 'C'])
+  assert.equal(context.revocationStatus('B'), 'saved')
+  assert.equal(writer.status.failures, 0)
+})
+
+test('a revocation forced inside the save callback cannot be overwritten by the older snapshot', async () => {
+  const saved: PersistedMemory[] = []
+  let next!: Promise<boolean>
+  const writer = new MemoryWriter(async state => {
+    if (state.revokedEventIds?.length === 1) {
+      context.revoke(['B'])
+      next = writer.force()
+    }
+    saved.push(state)
+  }, new Metrics())
+  const context = new ContextManager(null, writer.schedule)
+  context.revoke(['A'])
+  assert.equal(await writer.force(), true)
+  assert.equal(await next, true)
+  assert.deepEqual(saved.map(state => state.revokedEventIds), [['A'], ['A', 'B']])
+  assert.equal(context.revocationStatus('B'), 'saved')
+})
+
+for (const fault of ['onSaved', 'setFaultSource', 'clearFaultSource'] as const) {
+  test(`a queued force keeps its own result when ${fault} throws`, async t => {
+    const metrics = new Metrics()
+    const logged = t.mock.method(console, 'error', () => {})
+    const fail = () => { throw Error(fault) }
+    if (fault !== 'onSaved') t.mock.method(metrics, fault, fail, { times: 1 })
+    const writes: PersistedMemory[] = []
+    const writer = new MemoryWriter(async state => {
+      writes.push(state)
+      if (writes.length === 1 && fault === 'setFaultSource') throw Error('disk')
+    }, metrics)
+    const context = new ContextManager(null, (snapshot, confirm) => {
+      writer.schedule(snapshot, fault === 'onSaved' && !writes.length ? fail : confirm)
+    })
+    context.revoke(['A'])
+    const first = writer.flush()
+    context.revoke(['B'])
+    const next = writer.force()
+    assert.equal(writer.flush(), next)
+    assert.deepEqual(await Promise.all([first, next]), [fault !== 'setFaultSource', true])
+    assert.ok(logged.mock.calls.some(call => String(call.arguments[1]).includes(fault)))
+    assert.equal(context.revocationStatus('A'), 'saved')
+    assert.equal(context.revocationStatus('B'), 'saved')
+    writer.beginShutdown()
+    context.revoke(['C'])
+    assert.equal(await writer.drain(), true)
+    assert.deepEqual(writes.map(state => state.revokedEventIds), [['A'], ['A', 'B'], ['A', 'B', 'C']])
+  })
+}
+
+test('a rejected write hands off to the queued snapshot without hiding the original error', async () => {
+  const writes: string[] = []
+  const writer = new MemoryWriter(async state => { writes.push(state.summary) }, new Metrics())
+  // Fail the predecessor after IO, outside the normal storage failure and notification paths.
+  writer.schedule({ ...emptyMemory, summary: 'A', get history(): never { throw Error('report failed') } })
+  const first = writer.force()
+  writer.schedule({ ...emptyMemory, summary: 'B' })
+  const next = writer.force()
+  await assert.rejects(first, /report failed/)
+  assert.equal(await next, true)
+  assert.deepEqual(writes, ['A', 'B'])
 })
 
 test('shutdown retries an in-flight failure and waits for a revoke arriving during its last save', async () => {
@@ -949,7 +1219,7 @@ test('restore excludes normalized revoked history, summary and traits before the
     '42': { traits: ['旧版普通观众'], lastSeen, hitCount: 2 },
   })
   assert.deepEqual(restored.revokedEventIds, [longIdPrefix])
-  assert.equal(context.revoke(new Set([longIdPrefix])), 0)
+  assert.equal(context.revoke(new Set([longIdPrefix])).removed, 0)
   assert.equal(dirty.length, 0)
 })
 
@@ -971,7 +1241,7 @@ test('revocation removes pending pairs and rebuilds an in-flight summary using o
     ...Array.from({ length: initial.contextTurns - 3 }, (_, i) => `history-${i}`)]
   for (const id of [...batchIds, ...historyIds, 'next-history']) context.commit(pair(id))
   assert.deepEqual(batches, [{ old: '', ids: batchIds }])
-  assert.equal(context.revoke(new Set(['sc-pending', 'sc-in-flight', 'sc-history'])), 3)
+  assert.equal(context.revoke(new Set(['sc-pending', 'sc-in-flight', 'sc-history'])).removed, 3)
   context.commit(pair('refill-history'))
   context.commit(pair('latest-history'))
   first.release()
@@ -982,9 +1252,9 @@ test('revocation removes pending pairs and rebuilds an in-flight summary using o
   assert.equal(snapshots.some(state => state.summary === '过期摘要'), false)
   assert.equal(context.exportState().history?.some(item => item.eventId === 'sc-history'), false)
   assert.deepEqual(context.exportState().summarizedEventIds, cleanIds)
-  assert.equal(context.revoke(new Set(['unrelated-id'])), 0)
+  assert.equal(context.revoke(new Set(['unrelated-id'])).removed, 0)
   assert.equal(context.exportState().summary, '干净摘要')
-  assert.equal(context.revoke(new Set([cleanIds[0]])), 1)
+  assert.equal(context.revoke(new Set([cleanIds[0]])).removed, 1)
   assert.equal(context.exportState().summary, '')
   assert.equal(context.exportState().summarizedEventIds, undefined)
 })
@@ -1000,7 +1270,7 @@ test('clearing a completed summary discards its in-flight successor and requeues
   context.importState({ ...emptyMemory, summary: '旧 SC 摘要', summarizedEventIds: ['sc-completed'] })
   const ids = Array.from({ length: initial.summaryBatch + initial.contextTurns }, (_, i) => `clean-${i}`)
   for (const id of ids) context.commit(pair(id))
-  assert.equal(context.revoke(new Set(['sc-completed'])), 1)
+  assert.equal(context.revoke(new Set(['sc-completed'])).removed, 1)
   first.release()
   await setImmediate()
   assert.deepEqual(batches, [
@@ -1023,7 +1293,7 @@ test('revocation preserves the active batch and two full pending batches without
   for (const id of ids) context.commit(pair(id))
 
   const droppedBefore = context.droppedSummaryPairs
-  assert.equal(context.revoke(new Set([ids[0]])), 1)
+  assert.equal(context.revoke(new Set([ids[0]])).removed, 1)
   const clean = ids.slice(1, initial.summaryBatch + capacity)
   const snapshot = context.exportState()
   assert.deepEqual(snapshot.pendingSummary?.map(item => item.id), clean)
@@ -1040,7 +1310,7 @@ test('revocation preserves the active batch and two full pending batches without
 
 test('Window deduplicates overlong IDs by the same normalized ID used for revocation', () => {
   const metrics = new Metrics()
-  const window = new Window(metrics, () => assert.fail('revoked candidate must not run'), () => false)
+  const window = new Window(metrics, () => assert.fail('revoked candidate must not run'), () => false, () => false)
   window.accept(makeEvent({ id: longIdPrefix + '-original', uid: '71' }))
   window.accept(makeEvent({ id: longIdPrefix + '-duplicate', uid: '72' }))
   assert.equal(metrics.counters.get('drop.duplicate_id'), 1)
@@ -1062,8 +1332,109 @@ test('summary attribution becomes unavailable after exceeding its 1024-ID limit'
   await setImmediate()
   assert.equal(context.exportState().summary, '累计摘要')
   assert.equal(context.exportState().summarizedEventIds, undefined)
-  assert.equal(context.revoke(new Set(['unattributed-id'])), 1)
+  assert.equal(context.revoke(new Set(['unattributed-id'])).removed, 1)
   assert.equal(context.exportState().summary, '')
+})
+
+test('only a missed handoff needs a new snapshot when a pending target repeats', () => {
+  const saved: (() => void)[] = []
+  let calls = 0
+  const context = new ContextManager(null, (_, confirm) => {
+    if (++calls === 2) throw Error('B not scheduled')
+    saved.push(confirm)
+  })
+  context.revoke(['A'])
+  context.revoke(['B'])
+  context.revoke(['A'])
+  assert.equal(calls, 2)
+  saved[0]()
+  assert.equal(context.revocationStatus('B'), 'pending')
+  context.revoke(['B'])
+  assert.equal(calls, 3)
+  saved[1]()
+  assert.equal(context.revocationStatus('B'), 'saved')
+})
+
+test('a summary restarted by withdrawal survives a continuing schedule failure', async () => {
+  const old = gate()
+  let batches = 0, attempts = 0
+  const context = new ContextManager(async () => {
+    if (++batches === 1) await old.promise
+    return 'updated'
+  }, (_, confirm) => {
+    if (++attempts <= 2) throw Error('schedule unavailable')
+    confirm()
+  })
+  const clean = Array.from({ length: initial.summaryBatch }, (_, i) => pair(String(i)))
+  context.importState({ ...emptyMemory, pendingSummary: [pair('removed'), ...clean] })
+  context.revoke(['removed'])
+  old.release()
+  await setImmediate()
+  assert.equal(attempts, 2)
+  assert.equal(context.revocationStatus('removed'), 'pending')
+  context.revoke(['removed'])
+  assert.equal(context.revocationStatus('removed'), 'saved')
+  assert.deepEqual(context.exportState().summarizedEventIds, clean.map(p => p.id))
+})
+
+test('only a successful snapshot containing a revocation can release its slot', async t => {
+  const { dir } = await memoryDirectory(t)
+  const hold = gate()
+  let writes = 0
+  const writer = new MemoryWriter(async state => {
+    if (++writes === 1) await hold.promise
+    if (writes === 2) throw new Error('injected write failure')
+    await saveMemory(state, dir)
+  }, new Metrics())
+  writer.beginShutdown()
+  const context = new ContextManager(null, writer.schedule)
+  writer.schedule(emptyMemory)
+  const old = writer.force()
+  context.revoke(['B'])
+  context.revoke(Array.from({ length: 2047 }, (_, i) => String(i)))
+  hold.release()
+  assert.equal(await old, true)
+  assert.equal(context.revocationStatus('B'), 'pending')
+  assert.equal(await writer.force(), false)
+  assert.deepEqual([...context.revoke(['extra']).rejected], ['extra'])
+  assert.equal(context.revoke(['B']).needsSave, true)
+  assert.equal(await writer.force(), true)
+  assert.equal(context.revoke(['B']).needsSave, false)
+  const restored = new ContextManager(null)
+  restored.importState((await loadMemory(dir)).state)
+  assert.equal(restored.revocationStatus('B'), 'saved')
+  // The duplicate touched B in memory but did not schedule a new snapshot.
+  assert.deepEqual([...restored.revoke(['extra', 'B']).added], ['extra'])
+  assert.equal(restored.isEventRevoked('B'), true)
+  assert.equal(restored.isEventRevoked('0'), false)
+})
+
+test('a nested withdrawal on summary abort cannot restore the old batch', async () => {
+  const batches: string[][] = []
+  const context = new ContextManager(async (_, batch, signal) => {
+    batches.push(batch.map(p => p.id))
+    signal.addEventListener('abort', () => context.revoke(['B']), { once: true })
+    return '摘要'
+  }, undefined, contextOptions)
+  const clean = Array.from({ length: initial.summaryBatch }, (_, i) => pair(String(i)))
+  context.importState({ ...emptyMemory, pendingSummary: [pair('A'), pair('B'), ...clean] })
+  context.revoke(['A'])
+  await setImmediate()
+  assert.equal(batches.length, 2)
+  assert.deepEqual(batches[1], clean.map(p => p.id))
+  assert.deepEqual(context.exportState().summarizedEventIds, batches[1])
+})
+
+test('duplicate revocation preserves subsequent manual edits and blocks late commits', () => {
+  const context = new ContextManager(null, undefined, contextOptions)
+  context.revoke(['A'])
+  context.applyMemoryOp({ op: 'set_summary', baseSummary: '', summary: '新摘要' })
+  const version = context.getDirtyPayload().version
+  context.revoke(['A'])
+  context.commit(pair('A'), '42')
+  assert.equal(context.getDirtyPayload().version, version)
+  assert.equal(context.exportState().summary, '新摘要')
+  assert.deepEqual(context.exportState().history, [])
 })
 
 test('revoked IDs are limited to 2048 with LRU refresh on import and repeated revocation', () => {
@@ -1092,13 +1463,13 @@ async function memoryDirectory(t: TestContext) {
 }
 
 for (const persistHistory of [false, true]) {
-  test(`memory round-trips and rejects SC replay after restart with persistHistory=${persistHistory}`, async t => {
+  test(`memory rejects revoked SC, chat and gift replay before filtering after restart with persistHistory=${persistHistory}`, async t => {
     const { dir, path } = await memoryDirectory(t)
     const options = { ...contextOptions, persistHistory }
     const context = new ContextManager(async () => '', undefined, options)
     context.importState({ ...emptyMemory, summary: '独立摘要', summarizedEventIds: ['clean-summary'] })
     context.commit(pair('history-keep'), '51')
-    context.revoke(new Set([longIdPrefix + '-persisted']))
+    context.revoke([longIdPrefix + '-persisted', 'alpha:7', 'alpha:8'])
     const state = context.exportState()
     assert.deepEqual(state.history, persistHistory ? [pair('history-keep')] : undefined)
     await saveMemory(state, dir)
@@ -1111,14 +1482,22 @@ for (const persistHistory of [false, true]) {
     assert.deepEqual(restarted.exportState(), state)
     const metrics = new Metrics()
     const selected: string[] = []
-    const window = new Window(metrics, decision => selected.push(decision.selected.id), () => false, restarted.isEventRevoked)
+    const filter = t.mock.fn(() => undefined)
+    const window = observedWindow(metrics, decision => selected.push(decision.selected.id), () => false, restarted.isEventRevoked, filter)
     t.after(() => window.close())
     window.accept(sc(longIdPrefix + '-replay', '52'))
+    window.accept(makeEvent({ source: 'alpha', id: 'alpha:7' }))
+    window.accept(makeEvent({ source: 'alpha', id: 'alpha:8', tags: ['gift'] }))
     assert.equal(window.hasCandidates, false)
-    assert.equal(metrics.counters.get('drop.revoked'), 1)
-    window.accept(makeEvent({ id: 'new-chat' }))
+    assert.equal(metrics.counters.get('drop.revoked'), 3)
+    assert.equal(filter.mock.callCount(), 0)
+
+    window.accept(makeEvent({ source: 'beta', id: 'beta:7' }))
     window.flush()
-    assert.deepEqual(selected, ['new-chat'])
+    window.accept(makeEvent({ source: 'beta', id: 'beta:8', tags: ['gift'] }))
+    window.flush()
+    assert.equal(filter.mock.callCount(), 2)
+    assert.deepEqual(selected, ['beta:7', 'beta:8'])
   })
 }
 

@@ -1,30 +1,185 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { EventEmitter, once } from 'node:events'
+import { EventEmitter, getEventListeners, once } from 'node:events'
+import { ContextManager } from '../server/ContextManager'
+import { TurnCoordinator } from '../server/TurnCoordinator'
+import { silentDiagnostics } from '../server/turn/diagnostics'
 import { type ServerResponse } from 'node:http'
 import { audioFormat } from '../contracts/index'
 import { Metrics } from '../server/Metrics'
 import { DeviceSink } from '../server/DeviceSink'
+import { WorkerProcess } from '../server/WorkerProcess'
+import { TurnTextStream } from '../server/TurnTextStream'
 import { baseSettings, makeDummyConfig, makeEvent } from './fixtures'
 import { writeDelta, finishStream } from './fixtures/sse'
-import { firstSentence, secondSentence, longSentence, samples, deferred, setupTurn } from './fixtures/turn'
+import { failFirstSpeechSetup, firstSentence, secondSentence, longSentence, samples, deferred, setupTurn } from './fixtures/turn'
 
-for (const preempt of [false, true]) test('failed initial control releases the paid turn, preempt=' + preempt, async t => {
+test('isolated core rebinds filters, revocations and playback on a fresh instance', async () => {
+  for (let pass = 0; pass < 2; pass++) {
+    const shutdown = new AbortController()
+    const context = new ContextManager(null, (_, saved) => saved(), undefined, shutdown.signal)
+    context.importState({ schemaVersion: 1, revokedEventIds: ['revoked'] })
+    const calls: string[] = []
+    let played!: (id: string, at: number, index?: number) => void
+    const coordinator = new TurnCoordinator({
+      metrics: silentDiagnostics(new Set()), context, shutdownSignal: shutdown.signal, observe() {},
+      config: { ttsPlaybackMode: 'stream', ttsBufferMarginMs: 0, blockedWords: [], blockedReply: '', idleTopics: [] },
+      voices: ['bench'],
+      async beforeEvent(e) { calls.push('filter:' + e.id); return e.id === 'blocked' ? null : e },
+      completion: { ready: true, open: () => ({
+        async *stream(_, tail) {
+          calls.push('model')
+          yield { type: 'text', delta: firstSentence }
+          tail('stop')
+          yield { type: 'done', finishReason: 'stop' }
+        },
+      }) },
+      tts: { ready: true, productionRtf: 1, async *synthesize() { yield { samples, sampleRate: audioFormat.sampleRate } } },
+      device: {
+        ready: true, bindPlayback(cb) { played = cb },
+        filler() { calls.push('filler'); return true },
+        async submit(_, sentence, __, accepted) {
+          accepted?.()
+          played(sentence.id, Date.now(), sentence.index)
+          calls.push('played')
+        },
+        async end(_, done) { done() },
+        async cutoff() { calls.push('cutoff') },
+      },
+    }, { settings: baseSettings, discussionStartedAt: 0 })
+    const window = coordinator.attach({ publish(e) { if (e.type === 'speak_done') calls.push('done') } })
+    try {
+      for (const id of ['revoked', 'blocked', 'valid']) {
+        window.accept(makeEvent({ id, uid: id, tags: ['sc'] }))
+        await Promise.resolve()
+        window.flush()
+      }
+      await coordinator.waitForActiveTurn()
+      assert.deepEqual(calls, ['filter:blocked', 'filter:valid', 'filler', 'model', 'played', 'done'])
+      assert.deepEqual(context.getMemorySnapshot().pairs.map(p => p.eventId), ['valid'])
+      assert.deepEqual(coordinator.operatorStatus.recentPaid.map(r => r.outcome).sort(), ['filtered', 'replied'])
+    } finally {
+      shutdown.abort()
+      coordinator.close()
+    }
+    assert.equal(getEventListeners(shutdown.signal, 'abort').length, 0)
+    assert.equal(window.hasCandidates, false)
+  }
+})
+
+for (const fault of ['disabled', 'throw', 'reject', 'pending']) test('paid settlement survives diagnostics: ' + fault, async t => {
+  const logs = t.mock.method(console, 'error', () => {})
+  const { start, coordinator, metrics, context, events } = await setupTurn(t, (req, res) => {
+    req.resume()
+    writeDelta(res, firstSentence)
+    finishStream(res)
+  }, { diagnostics: fault !== 'disabled' })
+  const fail = () => {
+    if (fault === 'pending') return new Promise<never>(() => {})
+    if (fault === 'reject') return Promise.reject(Error('diagnostic'))
+    throw Error('diagnostic')
+  }
+  t.mock.method(metrics.traces, 'start', fail)
+  t.mock.method(metrics, 'recordTurn', fail)
+  t.mock.method(metrics.recap, 'turn', fail)
+  t.mock.method(metrics, 'p95', fail)
+  for (const id of ['A', 'B']) {
+    assert.ok((await start(makeEvent({ id, uid: id, tags: ['sc'] }))).ok)
+    await coordinator.waitForActiveTurn()
+  }
+  assert.deepEqual(coordinator.operatorStatus.recentPaid.map(row => row.outcome), ['replied', 'replied'])
+  assert.deepEqual(context.getMemorySnapshot().pairs.map(p => p.eventId), ['A', 'B'])
+  assert.equal(metrics.counters.get('turn.error') ?? 0, 0)
+  const frames = events.filter(e => e.type === 'metrics')
+  assert.equal(frames.length, 2)
+  for (const frame of frames) assert.ok(Object.values(frame.p95Ms).every(value => value === null))
+  assert.equal(logs.mock.callCount() > 0, fault === 'throw' || fault === 'reject')
+})
+
+test('a failed filler cannot strand an asynchronously admitted SC', async t => {
+  const { coordinator, window, notices } = await setupTurn(t, (req, res) => {
+    req.resume()
+    writeDelta(res, firstSentence)
+    finishStream(res)
+  }, {
+    async beforeEvent(event) { return event },
+    device: {
+      ready: true, filler() { throw Error('offline') },
+      async submit() {}, async end() {}, async cutoff() {},
+    },
+  })
+  const done = once(notices, 'speak_done', { signal: AbortSignal.timeout(3500) })
+  window.accept(makeEvent({ tags: ['sc'] }))
+  assert.ok((await done)[0].ok)
+  await coordinator.waitForActiveTurn()
+  assert.equal(window.inputs['inFlight'].size, 0)
+  assert.deepEqual(coordinator.operatorStatus.recentPaid.map(row => row.outcome), ['replied'])
+})
+
+test('an unprintable cutoff rejection still finishes the interrupted attempt once', async t => {
+  const turn = await setupTurn(t, () => assert.fail('cancelled before request'), {
+    device: {
+      ready: true, filler: () => false, async submit() {}, async end() {},
+      async cutoff() { throw Object.create(null) },
+    },
+  })
+  turn.notices.once('STATE_THINKING', () => turn.coordinator.interrupt('operator'))
+  assert.ok((await turn.start(makeEvent({ tags: ['sc'] }))).cancelled)
+  await turn.coordinator.waitForActiveTurn()
+  assert.equal(turn.events.filter(e => e.type === 'speak_done').length, 1)
+  assert.deepEqual(turn.coordinator.operatorStatus.recentPaid.map(row => row.outcome), ['interrupted'])
+})
+
+test('interrupting on STATE_THINKING cannot restore the old gaze after BARGE_IN', async t => {
+  const stop = deferred()
+  const turn = await setupTurn(t, () => assert.fail('cancelled before request'), { cutoffAcknowledged: stop.promise })
+  turn.notices.once('STATE_THINKING', () => turn.coordinator.interrupt('operator'))
+  const done = turn.start(makeEvent({ tags: ['sc'] }))
+  const index = turn.events.findIndex(e => e.type === 'BARGE_IN')
+  stop.resolve()
+  assert.ok((await done).cancelled)
+  assert.ok(index >= 0)
+  assert.equal(turn.events.slice(index + 1).some(e => e.type === 'control'), false)
+  assert.deepEqual(turn.deviceCalls, ['cutoff', 'speak_done'])
+})
+
+for (const failure of ['throw', 'reject', 'pending']) test('stage publication cannot change paid settlement: ' + failure, async t => {
+  const errors = t.mock.method(console, 'error', () => {})
+  const turn = await setupTurn(t, (req, res) => {
+    req.resume()
+    writeDelta(res, firstSentence)
+    finishStream(res)
+  })
+  const hub = turn.coordinator['hub']
+  const publish = hub.publish.bind(hub)
+  hub.publish = (event, audience) => {
+    if (!['STATE_THINKING', 'control', 'segment_start'].includes(event.type)) return publish(event, audience)
+    if (failure === 'throw') throw Error('stage')
+    return failure === 'reject' ? Promise.reject(Error('stage')) : new Promise<void>(() => {})
+  }
+  assert.ok((await turn.start(makeEvent({ tags: ['sc'] }))).ok)
+  await turn.coordinator.waitForActiveTurn()
+  assert.deepEqual(turn.deviceCalls, ['submit', 'end', 'speak_done'])
+  assert.equal(turn.coordinator.operatorStatus.recentPaid[0].outcome, 'replied')
+  assert.equal(turn.context.getMemorySnapshot().pairs[0].said, firstSentence)
+  assert.equal(errors.mock.callCount() > 0, failure !== 'pending')
+})
+
+for (const preempt of [false, true]) test('failed pipeline setup releases the paid turn, preempt=' + preempt, async t => {
   const ack = deferred()
-  let fail = true
+  const faults: unknown[] = []
   const turn = await setupTurn(t, (req, res) => {
     req.resume()
     writeDelta(res, firstSentence)
     finishStream(res)
   }, {
     cutoffAcknowledged: ack.promise,
+    tts: failFirstSpeechSetup(),
     observe(source, event) {
-      if (fail && source === 'hub' && event.type === 'control') {
-        fail = false
-        throw new Error('synthetic initial control failure')
-      }
+      if (source === 'turn' && event.type === 'error') faults.push(event.message)
     },
   })
+  turn.notices.once('speak_done', () => { throw Error('synthetic completion failure') })
   const { window, coordinator, metrics } = turn
   window.accept(makeEvent({ tags: ['gift'] }))
   window.flush()
@@ -43,17 +198,304 @@ for (const preempt of [false, true]) test('failed initial control releases the p
   const { busy, recentPaid } = coordinator.operatorStatus
   assert.equal(busy, false)
   assert.equal(metrics.counters.get('turn.error'), 1)
+  assert.deepEqual(faults, ['Error: setup failure'])
   assert.deepEqual(recentPaid.map(row => [row.kind, row.outcome, metrics.traces.read(row.id)?.outcome]),
     preempt ? [['gift', 'replied', 'replied'], ['sc', 'replied', 'replied']] : [['gift', 'failed', 'failed']])
   assert.deepEqual(turn.events.flatMap(e => e.type === 'speak_done' ? [e.ok] : []), preempt ? [false, true, true] : [false])
   if (!preempt) assert.equal((await turn.start(makeEvent({ uid: '2002' }))).ok, true)
 })
 
-test('a failed final caption cancels synthesis before late PCM can reach the device', async t => {
+for (const split of [false, true]) for (const limited of [false, true]) {
+  test('a trailing marker and a late provider error settle independently, split=' + split + ', 429=' + limited, async t => {
+    const finish = t.mock.method(TurnTextStream.prototype, 'finish')
+    const submitted = deferred()
+    const drained = deferred()
+    const stop = 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+    const tail = (limited ? 'data: {"status":429,"error":{"code":429}}\n\n' : '') + 'data: [DONE]\n\n'
+    const turn = await setupTurn(t, async (req, res) => {
+      req.resume()
+      writeDelta(res, longSentence + '[emotion')
+      await submitted.promise
+      if (!split) return res.end(stop + tail)
+      res.write(stop)
+      await drained.promise
+      res.end(tail)
+    }, { blockedWords: ['emotion'] })
+    turn.notices.once('submit', submitted.resolve)
+    turn.notices.once('end', drained.resolve)
+    turn.notices.once('BARGE_IN', drained.resolve)
+    const done = await turn.start(makeEvent({ tags: ['sc'] }))
+    await turn.coordinator.waitForActiveTurn()
+    assert.deepEqual(finish.mock.calls.map(call => call.arguments), [[true]])
+    assert.equal(done.ok, !limited)
+    assert.deepEqual(turn.context.getMemorySnapshot().pairs.map(p => [p.said, p.ending]),
+      [[longSentence, limited ? 'truncated' : 'done']])
+    assert.equal(turn.events.flatMap(e => e.type === 'control' ? e.text_chunk ?? '' : []).join(''), longSentence)
+    assert.equal(turn.sentences.map(s => s.text).join(''), longSentence)
+    assert.deepEqual(turn.deviceCalls, ['submit', 'end', 'speak_done'])
+    assert.deepEqual(turn.coordinator.operatorStatus.recentPaid.map(p => p.outcome), [limited ? 'failed' : 'replied'])
+    assert.equal(turn.coordinator.llmState === 'cooldown', limited)
+    assert.equal(turn.coordinator.pendingCount, 0)
+  })
+}
+
+for (const fault of ['none', 'observe', 'publish', 'trace', 'reject', 'missing'] as const) {
+  test('a delayed SSE tail cannot change the stop result: ' + fault, async t => {
+    const ack = deferred()
+    const tail = deferred()
+    const stopping = deferred()
+    const errors = t.mock.method(console, 'error', () => {})
+    t.after(() => { ack.resolve(); tail.resolve() })
+    let stops = 0
+    let requests = 0
+    const turn = await setupTurn(t, async (req, res) => {
+      req.resume()
+      if (++requests > 1) {
+        writeDelta(res, firstSentence)
+        return finishStream(res)
+      }
+      res.write('data: {"choices":[{"delta":{"content":"已经说完。"},"finish_reason":"stop"}]}\n\n')
+      await tail.promise
+      res.end('data: [DONE]\n\n')
+    }, {
+      device: {
+        ready: true, pid: 1, filler: () => false, async end() {},
+        async submit() { return requests > 1 },
+        async cutoff() {
+          stops++
+          stopping.resolve()
+          await ack.promise
+          if (fault === 'reject') throw Error('device refused stop')
+          return fault !== 'missing'
+        },
+      },
+      observe(source, event) {
+        if (fault !== 'observe' || source !== 'hub') return
+        if (event.type === 'speech_end') throw Error('stop observer')
+        if (event.type === 'speak_done') return Promise.reject(Error('async completion observer'))
+      },
+    })
+    if (fault === 'trace') {
+      const note = turn.metrics.traces.note.bind(turn.metrics.traces)
+      turn.metrics.traces.note = (key, code, fields) => {
+        if (code === 'audio_error') throw Error('audio diagnostic')
+        return note(key, code, fields)
+      }
+    }
+    if (fault === 'publish') {
+      const hub = turn.coordinator['hub']
+      const publish = hub.publish.bind(hub)
+      hub.publish = (event, audience) => {
+        publish(event, audience)
+        if (requests === 1 && ['speech_end', 'metrics', 'speak_done'].includes(event.type))
+          return Promise.reject(Error('publish ' + event.type))
+      }
+    }
+    const done = turn.start(makeEvent({ tags: ['sc'] }))
+    await Promise.race([stopping.promise, done])
+    assert.equal(stops, 1)
+    assert.equal(turn.events.some(e => e.type === 'speak_done' || e.type === 'speech_end'), false)
+    ack.resolve()
+    // Leave a full event-loop turn before the provider lets LiveReply await the stop.
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(turn.events.filter(e => e.type === 'speech_end').length, fault === 'reject' || fault === 'missing' ? 0 : 1)
+    assert.equal(turn.events.some(e => e.type === 'speak_done'), false)
+    tail.resolve()
+    assert.equal((await done).ok, false)
+    await turn.coordinator.waitForActiveTurn()
+    assert.deepEqual(turn.metrics.timings().turns.map(row => row.outcome), ['incomplete'])
+    assert.deepEqual(turn.coordinator.operatorStatus.recentPaid.map(p => p.outcome), ['failed'])
+    assert.deepEqual(turn.context.getMemorySnapshot().pairs.map(p => [p.ending, p.delivery]), [['truncated', 'caption_only']])
+    assert.deepEqual(turn.deviceCalls, ['speak_done'])
+    assert.equal(stops, 1)
+    assert.equal(requests, 1)
+    const log = errors.mock.calls.map(call => call.arguments.join(' ')).join('\n')
+    if (fault === 'observe') {
+      assert.match(log, /stop observer/)
+      assert.match(log, /async completion observer/)
+    }
+    if (fault === 'publish') {
+      for (const type of ['speech_end', 'metrics', 'speak_done']) assert.match(log, new RegExp('publish ' + type))
+      assert.equal(turn.metrics.counters.get('turn.error') ?? 0, 0)
+    }
+    if (fault === 'trace') assert.match(log, /audio diagnostic/)
+    if (fault === 'reject') assert.match(log, /device refused stop/)
+    if (fault === 'missing') assert.match(log, /cutoff/)
+    assert.ok((await turn.start(makeEvent({ uid: '2002' }))).ok)
+  })
+}
+
+for (const hook of ['ended', 'speech_end']) test('playback ends before priority re-entry from ' + hook, async t => {
+  const tail = deferred()
+  t.after(tail.resolve)
+  let cuts = 0
+  let requests = 0
+  const device = new DeviceSink(makeDummyConfig(), new Metrics(),
+    event => { turn.coordinator.emit(event) },
+    event => { if (event.type === 'ended') turn.notices.emit('ended') })
+  const worker = Object.create(WorkerProcess.prototype)
+  worker.send = async ({ type, id }: { type: string; id: string }) => {
+    if (type === 'end') await device['receive'](worker, { type: 'ended', id, ts: Date.now() })
+    if (type === 'cutoff') {
+      cuts++
+      await device['receive'](worker, { type: 'cutoff_done', id })
+    }
+  }
+  device['worker'] = worker
+  await device['receive'](worker, { type: 'ready' })
+  await device['receive'](worker, { type: 'capacity', samples: 960 })
+  const turn = await setupTurn(t, async (req, res) => {
+    req.resume()
+    if (++requests > 1) {
+      writeDelta(res, secondSentence)
+      return finishStream(res)
+    }
+    res.write('data: {"choices":[{"delta":{"content":"已播完。"},"finish_reason":"stop"}]}\n\n')
+    await tail.promise
+    res.end('data: [DONE]\n\n')
+  }, { device })
+  turn.notices.once(hook, () => {
+    turn.window.accept(makeEvent({ id: 'paid', uid: '2002', tags: ['sc'] }))
+    turn.window.flush()
+    tail.resolve()
+  })
+  const first = await turn.start()
+  assert.equal(cuts, 0)
+  assert.equal(first.ok, true)
+  await once(turn.notices, 'speak_done', { signal: AbortSignal.timeout(2000) })
+  await turn.coordinator.waitForActiveTurn()
+  assert.equal(requests, 2)
+  assert.deepEqual(turn.context.getMemorySnapshot().pairs.map(p => p.said), ['已播完。', secondSentence])
+  assert.deepEqual(turn.coordinator.operatorStatus.recentPaid.map(p => p.outcome), ['replied'])
+})
+
+for (const loss of ['before', 'delayed', 'after']) test('device loss freezes the receipt before settlement: ' + loss, async t => {
+  const confirmed = loss === 'after'
+  let starts: number | undefined
+  const worker = Object.create(WorkerProcess.prototype)
+  worker.close = async () => {}
+  let now = 10_000
+  t.mock.method(performance, 'now', () => now)
+  t.mock.method(Date, 'now', () => 1_700_000_000_000 + now)
+  const sink = new DeviceSink(makeDummyConfig(), new Metrics(), () => {}, event => {
+    if (event.type === 'ended') void sink.close()
+  })
+  sink['worker'] = worker
+  await sink['receive'](worker, { type: 'ready' })
+  await sink['receive'](worker, { type: 'capacity', samples: 960 })
+  worker.send = async ({ type, id, index }: { type: string; id: string; index: number }) => {
+    if (type === 'submit')
+      await sink['receive'](worker, { type: 'played', id, index, ts: Date.now() + 200, latencyMs: 200 })
+    if (type === 'end') {
+      if (confirmed) {
+        now += 300
+        await sink['receive'](worker, { type: 'ended', id, ts: Date.now() })
+      } else if (loss === 'delayed') {
+        now += 500
+        await sink['receive'](worker, { type: 'error', message: 'disconnected', ts: Date.now() - 500 })
+      } else await sink.close()
+      now += 500
+      starts = turn.coordinator.replyPlayback?.starts.size
+    }
+  }
+  const turn = await setupTurn(t, (_, res) => {
+    writeDelta(res, firstSentence + '[emotion:sad]' + secondSentence)
+    finishStream(res)
+  }, { device: sink })
+  t.after(() => sink.close())
+  assert.equal((await turn.start(makeEvent({ tags: ['sc'] }))).ok, confirmed)
+  assert.equal(starts, confirmed ? 2 : 0)
+  assert.equal(turn.sentences.length, 2)
+  assert.deepEqual(turn.context.getMemorySnapshot().pairs.map(p => [p.said, p.delivery]),
+    confirmed ? [[firstSentence + secondSentence, 'spoken']] : [['', 'unconfirmed']])
+  assert.equal(turn.coordinator.operatorStatus.recentPaid[0].outcome, confirmed ? 'replied' : 'failed')
+})
+
+test('an end reply after cutoff cannot confirm the tail sentence', async t => {
+  const ending = deferred()
+  const release = deferred()
+  let cuts = 0
+  const turn = await setupTurn(t, (req, res) => {
+    req.resume()
+    writeDelta(res, firstSentence)
+    finishStream(res)
+  }, {
+    device: {
+      ready: true, pid: 1, filler: () => false, async submit() {},
+      async end() { ending.resolve(); await release.promise; return true },
+      async cutoff() { cuts++ },
+    },
+  })
+  const done = turn.start()
+  await Promise.race([ending.promise, done])
+  turn.coordinator.interrupt('operator')
+  release.resolve()
+  assert.equal((await done).cancelled, true)
+  assert.equal(cuts, 1)
+  assert.deepEqual(turn.context.getMemorySnapshot().pairs.map(p => [p.said, p.delivery]), [['', 'unconfirmed']])
+})
+
+for (const split of [false, true]) for (const future of [false, true]) {
+  test('drain failure settles the SC once, split=' + split + ', future=' + future, async t => {
+    const second = deferred()
+    const cutoff = deferred()
+    const ack = deferred()
+    t.after(ack.resolve)
+    const finish = t.mock.method(TurnTextStream.prototype, 'finish', () => {
+      throw new Error('synthetic drain failure')
+    }, { times: 1 })
+    let requests = 0
+    let stops = 0
+    let played!: (id: string, ts: number, index?: number) => void
+    const turn = await setupTurn(t, async (req, res) => {
+      req.resume()
+      if (++requests > 1) {
+        writeDelta(res, firstSentence)
+        return finishStream(res)
+      }
+      writeDelta(res, '[emotion:happy]' + firstSentence + '[emotion:sad]' + secondSentence + '[emotion:happy]尾段')
+      await second.promise
+      if (!split) return finishStream(res)
+      res.write('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n')
+      await cutoff.promise
+      res.end('data: [DONE]\n\n')
+    }, {
+      device: {
+        bindPlayback(callback) { played = callback },
+        ready: true, pid: 0, filler: () => false, async end() {},
+        async cutoff() { stops++; cutoff.resolve(); await ack.promise },
+        async submit(_, { id, index }) {
+          const ts = Date.now() + (index === 1 && future ? 10000 : -10)
+          played(id, ts, index)
+          if (index === 1) second.resolve()
+        },
+      },
+    })
+    const done = turn.start(makeEvent({ tags: ['sc'] }))
+    await Promise.race([cutoff.promise, done])
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.ok(!turn.events.some(e => e.type === 'speak_done'))
+    ack.resolve()
+    assert.equal((await done).ok, false)
+    await turn.coordinator.waitForActiveTurn()
+    assert.equal(finish.mock.callCount(), 1)
+    assert.equal(stops, 1)
+    assert.deepEqual(turn.context.getMemorySnapshot().pairs.map(p => [p.ending, p.delivery, p.said]),
+      [['truncated', future ? 'unconfirmed' : 'partial', future ? '' : firstSentence]])
+    assert.deepEqual(turn.events.filter(e => e.type === 'metrics' || e.type === 'speak_done').map(e => e.type),
+      ['metrics', 'speak_done'])
+    assert.deepEqual(turn.metrics.timings().turns.map(row => row.outcome), ['incomplete'])
+    assert.deepEqual(turn.coordinator.operatorStatus.recentPaid.map(row => row.outcome), ['failed'])
+    assert.equal(turn.coordinator.pendingCount, 0)
+    assert.equal(requests, 1)
+    assert.ok((await turn.start(makeEvent({ uid: '2002' }))).ok)
+  })
+}
+
+test('a failed text flush cancels synthesis before late PCM can reach the device', async t => {
   const started = deferred()
   const release = deferred()
   let signal!: AbortSignal
-  let captions = 0
   const turn = await setupTurn(t, async (req, res) => {
     req.resume()
     writeDelta(res, firstSentence + secondSentence + '留在安全过滤器里的尾段')
@@ -61,10 +503,6 @@ test('a failed final caption cancels synthesis before late PCM can reach the dev
     finishStream(res)
   }, {
     blockedWords: ['不会匹配'],
-    observe(source, event) {
-      if (source === 'hub' && event.type === 'control' && event.text_chunk && ++captions === 2)
-        throw new Error('synthetic final caption failure')
-    },
     async *synthesize(_, abort) {
       signal = abort
       started.resolve()
@@ -72,14 +510,33 @@ test('a failed final caption cancels synthesis before late PCM can reach the dev
       yield { samples, sampleRate: audioFormat.sampleRate }
     },
   })
-  const done = await turn.start().finally(release.resolve)
-  assert.equal(done.ok, false)
-  assert.equal(signal.aborted, true)
+  t.mock.method(TurnTextStream.prototype, 'finish', () => { throw Error('synthetic flush failure') })
+  const completion = turn.start()
+  await Promise.race([started.promise, completion])
+  if (!signal.aborted) await once(signal, 'abort', { signal: AbortSignal.timeout(2000) })
   await new Promise<void>(resolve => setImmediate(resolve))
+  const beforeRelease = { busy: turn.coordinator.operatorStatus.busy, calls: turn.deviceCalls.slice() }
+  release.resolve()
+  assert.equal((await completion).ok, false)
+  assert.equal(signal.aborted, true)
+  assert.deepEqual(beforeRelease, { busy: true, calls: [] })
   assert.deepEqual(turn.deviceCalls, ['speak_done'])
 })
 
+test('a synchronous stop at first PCM prevents the first device write', async t => {
+  const turn = await setupTurn(t, (_, res) => {
+    writeDelta(res, firstSentence)
+    finishStream(res)
+  })
+  turn.metrics.traces.note = (_, code) => {
+    if (code === 'submit') turn.coordinator.interrupt('operator')
+  }
+  assert.ok((await turn.start()).cancelled)
+  assert.deepEqual(turn.deviceCalls, ['cutoff', 'speak_done'])
+})
+
 test('operator latency distinguishes reasoning, first PCM, acceptance and the first scheduled playout', async t => {
+  let played!: (id: string, ts: number, index?: number) => void
   const turn = await setupTurn(t, (_, response) => {
     response.write('data: {"choices":[{"delta":{"reasoning_content":"thinking"}}]}\n\n')
     writeDelta(response, '[emotion:happy] ')
@@ -87,11 +544,12 @@ test('operator latency distinguishes reasoning, first PCM, acceptance and the fi
     finishStream(response)
   }, {
     device: {
+      bindPlayback(callback) { played = callback },
       ready: true, pid: 0, filler: () => false,
       async submit(_, sentence, _signal, written) {
         written!()
         for (const latencyMs of [50, 500]) {
-          turn.coordinator.emit({ type: 'playback_start', id: sentence.id, ts: Date.now() + latencyMs, latencyMs })
+          played(sentence.id, Date.now() + latencyMs)
         }
         return true
       },
@@ -167,6 +625,28 @@ test('TurnCoordinator zero PCM fails the turn without consuming the viewer reply
   assert.ok(!JSON.stringify(prompt).includes(firstSentence))
 })
 
+test('English gaps and numbers survive split deltas, merged sentences and word breaks through playback', async t => {
+  for (const [reply, count] of [
+    ['I have 12 coins. I saved 25%.', 1],
+    ['I remember the first sentence. Can you stop the second one?', 2],
+    ['That trophy belongs to whoever can find the biggest pile of 12 coins. Save 25% for later.', 2],
+    ['Find the [emotion:happy]biggest prize.', 2],
+    ['One[emotion:sad]word.', 2],
+  ] as const) {
+    const turn = await setupTurn(t, (_, res) => {
+      for (const ch of reply) writeDelta(res, ch)
+      finishStream(res)
+    }, { ttsPlaybackMode: 'adaptive', blockedWords: ['unrelated'] })
+    assert.ok((await turn.start()).ok)
+    const visible = reply.replace(/\[emotion:\w+\]/gu, '')
+    assert.equal(turn.events.flatMap(e => e.type === 'control' ? e.text_chunk ?? '' : []).join(''), visible)
+    assert.equal(turn.sentences.length, count)
+    assert.equal(turn.sentences.map(s => s.text).join(''), visible)
+    assert.equal(turn.submissions.map(s => s.sentence.text).join(''), visible)
+    assert.equal(turn.context.getMemorySnapshot().pairs[0].said, visible)
+  }
+})
+
 test('device end confirms only successful TTS segments when one has no PCM', async t => {
   const turn = await setupTurn(t, (req, res) => {
     req.resume()
@@ -186,27 +666,45 @@ test('device end confirms only successful TTS segments when one has no PCM', asy
   assert.ok(!JSON.stringify(turn.context.assemble(makeEvent(), [], baseSettings)).includes(secondSentence))
 })
 
-for (const future of [false, true]) test('interrupt only credits a preceding segment after playout, future=' + future, async t => {
+for (const traceFault of [false, true]) for (const future of [false, true])
+test(`interrupt only credits a preceding segment after playout, future=${future}, traceFault=${traceFault}`, async t => {
   const second = deferred()
+  let played!: (id: string, ts: number, index?: number) => void
   const turn = await setupTurn(t, (req, res) => {
     req.resume()
     writeDelta(res, '[emotion:happy]' + firstSentence + '[emotion:sad]' + secondSentence)
     finishStream(res)
   }, {
     device: {
+      bindPlayback(callback) { played = callback },
       ready: true, pid: 0, filler: () => false, async end() {}, async cutoff() {},
       async submit(_, { id, index }, signal) {
         const ts = Date.now() + (index === 1 && future ? 10000 : -10)
-        turn.coordinator.emit({ type: 'playback_start', id, index, ts, latencyMs: 0 })
+        played(id, ts, index)
         if (index === 1) {
+          // A stage-only projection must not confirm another sentence.
+          turn.coordinator.emit({ type: 'playback_start', id, index: 2, ts: Date.now() - 10, latencyMs: 0 })
           second.resolve()
           await once(signal, 'abort')
         }
       },
     },
   })
+  const errors = t.mock.method(console, 'error', () => {})
+  if (traceFault) {
+    const note = turn.metrics.traces.note.bind(turn.metrics.traces)
+    turn.metrics.traces.note = (key, code, fields) => {
+      if (code === 'playout' && fields?.segmentIndex === 1) throw Error('second playout')
+      return note(key, code, fields)
+    }
+  }
   const done = turn.start()
   await Promise.race([second.promise, done.then(() => assert.fail('expected second segment'))])
+  assert.equal(errors.mock.calls.some(call => call.arguments.join(' ').includes('second playout')), traceFault)
+  const playback = turn.coordinator.replyPlayback!
+  assert.equal(playback.accepted, true)
+  assert.deepEqual([...playback.starts.keys()], future ? [0] : [0, 1])
+  playback.starts.clear() // A reader only owns a copy.
   await turn.coordinator.handleCommand({ type: 'BARGE_IN', scope: 'current', requestId: 'stop' })
   assert.ok((await done).cancelled)
   const pair = turn.context.getMemorySnapshot().pairs[0]

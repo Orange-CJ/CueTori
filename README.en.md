@@ -4,11 +4,23 @@
 
 CueTori is an open-source virtual host for Bilibili live streams. Pin a chat message, let your language model draft a reply and hear CosyVoice3 speak it locally. You can interrupt a reply mid-sentence. CueTori tracks playback so the next turn can account for how much the audience heard.
 
+[Write your first plugin](docs/PLUGIN-HOOKS.en.md) · **Source checkout only.** Give one reply a custom topic and check what happens when you remove permission. No live account or model required.
+
 [![The built-in bird reacting to a simulated chat message during an offline rehearsal](docs/brand/rehearsal.webp)](docs/REHEARSAL.zh-CN.md#试播操作)
 
-## Try it offline
+## Interactive test in the current source
 
-The interface and full guides are in Chinese. Look for the button labels below.
+The download above is beta.5 and predates this feature. In a build that includes **Interactive test**, open CueTori, choose **English** → **Interactive test**, type a chat and click **Send**. When segment 2 says **Started**, choose **Stop current**. Check **Session memory**, then **Preview feedback**. The default test is silent and works without a GPU, API key or live account. Use `Interactive-Test.cmd` in new portable builds to enter directly, even after configuring the live console.
+
+[Walkthrough and timeout exercise](docs/INTERACTIVE.en.md) · [English bug reports and hardware results](https://github.com/Orange-CJ/CueTori/issues/new?template=feedback-en.yml)
+
+From a source checkout with dependencies installed, run `npm run build:rehearsal`, then `npm run desktop -- --playground`. Use `npm run rehearsal` to try the scripted rehearsal first.
+
+For an authorized channel, see the experimental [Twitch chat reader](docs/TWITCH.md) in the source tree. Only synthetic chat has been tested so far.
+
+## Try the published beta.5 offline
+
+This older package uses Chinese controls.
 
 1. Download `CueTori-v0.1.0-beta.5-win-x64.zip` (about 228 MiB). This pre-release is unsigned. You can check its SHA-256 against the linked manifest. Skip the FFmpeg source archive and GitHub’s source downloads.
 2. Extract the entire ZIP into a new writable local folder. Open `CueTori` and double-click `CueTori.exe`. The app includes Python and runs without a separate Node.js installation.

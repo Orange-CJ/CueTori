@@ -1,4 +1,4 @@
-import { basicReplyWords } from '../contracts/wire'
+import { basicReplyWords } from '../contracts/replyWords'
 
 const HARD_BOUNDARY = /[。｡.．！？!?，,、；;：:\r\n\u2028\u2029]/u
 // Keep clause boundaries literal on both sides of the match. Fold other separators as before.

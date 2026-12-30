@@ -2,9 +2,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { type ServerResponse } from 'node:http'
-import { initial, type Payload, type Sentence, type ServerPayloads } from '../contracts/index'
+import { initial, timing, type Payload, type Sentence, type ServerPayloads } from '../contracts/index'
 import { Metrics } from '../server/Metrics'
 import { CosyEngine } from '../server/CosyEngine'
+import { cosySegments } from '../server/CosySegments'
 import { WorkerProcess } from '../server/WorkerProcess'
 import { DeviceSink } from '../server/DeviceSink'
 import { makeDummyConfig, makeEvent } from './fixtures'
@@ -53,6 +54,49 @@ test('basic reply filter is opt-in, switches between turns and preserves custom 
   assert.equal(calls, 4)
   assert.deepEqual(turn.spokenSentences.map(s => s.text), ['开盒他。', '换个话题吧。', '换个话题吧。', '开盒他。'])
 })
+
+for (const beforeRetry of [true, false]) {
+  test('gift retry uses the filter at launch, switch before retry=' + beforeRetry, { timeout: 5000 }, async t => {
+    const started = deferred(), sc = deferred(), retry = deferred()
+    let requests = 0
+    let response!: ServerResponse
+    const turn = await setupCoordinator(t, (req, res) => {
+      req.resume()
+      response = res
+      if (++requests === 1) started.resolve()
+      else if (requests === 2) sc.resolve()
+      else retry.resolve()
+    }, { configOverrides: { blockedWords: [], blockedReply: '' } })
+    const { coordinator, window } = turn
+    const enable = () => coordinator.handleCommand({ type: 'SETTINGS_SET', requestId: 'filter',
+      revision: coordinator.currentSettings.revision, patch: { basicReplyFilter: true } })
+    window.accept(makeEvent({ id: 'gift', uid: 'A', tags: ['gift'] }))
+    window.flush()
+    await started.promise
+    window.accept(makeEvent({ id: 'sc', uid: 'B', tags: ['sc'] }))
+    window.flush()
+    await sc.promise
+    assert.equal(coordinator.operatorStatus.recentPaid.length, 0)
+    if (beforeRetry) await enable()
+    writeDelta(response, secondSentence)
+    finishStream(response)
+    await retry.promise
+    if (!beforeRetry) await enable()
+    writeDelta(response, '开盒')
+    writeDelta(response, '他。')
+    finishStream(response)
+    await coordinator.waitForActiveTurn()
+    const done = turn.events.filter(e => e.type === 'speak_done')
+    assert.equal(done.length, 3)
+    assert.equal(new Set(done.map(e => e.id)).size, 3)
+    assert.equal(requests, 3)
+    assert.equal(coordinator.pendingCount, 0)
+    assert.deepEqual(coordinator.operatorStatus.recentPaid.map(row => [row.kind, row.outcome]),
+      [['gift', beforeRetry ? 'filtered' : 'replied'], ['sc', 'replied']])
+    assert.deepEqual(turn.spokenSentences.map(s => s.text), beforeRetry ? [secondSentence] : [secondSentence, '开盒他。'])
+    assert.deepEqual(turn.context.getMemorySnapshot().pairs.map(p => p.eventId), beforeRetry ? ['sc'] : ['sc', 'gift'])
+  })
+}
 
 test('TurnCoordinator safety gate deflects blocked start with pout fallback and cuts off mid-turn blocks', async t => {
   const startTurn = await setupCoordinator(
@@ -394,6 +438,38 @@ test('TurnCoordinator caps visible replies by Unicode character count', async t 
   assert.equal(text, '鲸😀'.repeat(initial.maxReplyChars / 2))
 })
 
+for (const segmented of [false, true]) test('filtered partial speech stops synthesis but drains captions, segmented=' + segmented, async t => {
+  const spoken: number[] = []
+  const rest = '[emotion:happy]后句。[emotion:sad]续句。'.repeat(22)
+  const turn = await setupTurn(t, (_, res) => {
+    writeDelta(res, '本轮1[emotion:sad]空音频[emotion:happy]2号选手。')
+    writeDelta(res, rest)
+    finishStream(res)
+  }, {
+    ttsPlaybackMode: segmented ? 'adaptive' : 'stream',
+    blockedWords: ['一二号选手'],
+    tts: {
+      ready: true, productionRtf: 1, segments: segmented ? cosySegments : undefined,
+      speechText: text => text.replace('1', '一').replace('2', '二'),
+      async *synthesize(job, _signal, fail) {
+        spoken.push(job.index)
+        yield { samples: new Float32Array(960).fill(job.index ? 0 : 0.1), sampleRate: 48000 }
+        if (job.index === 1) fail!('partial')
+      },
+    },
+  })
+  const done = await turn.start(makeEvent({ tags: ['sc'] }))
+  assert.equal(done.ok, false)
+  assert.equal(done.cancelled, false)
+  assert.deepEqual(spoken, [0, 1])
+  assert.deepEqual(turn.deviceCalls, ['submit', 'submit', 'end', 'speak_done'])
+  assert.equal(turn.events.flatMap(e => e.type === 'control' ? e.text_chunk ?? '' : []).join(''),
+    '本轮1空音频2号选手。' + '后句。续句。'.repeat(22))
+  assert.deepEqual(turn.context.getMemorySnapshot().pairs.map(p => [p.said, p.delivery]), [['本轮1', 'partial']])
+  assert.equal(turn.coordinator.operatorStatus.recentPaid[0].outcome, 'failed')
+  assert.equal(turn.metrics.counters.get('safety.blocked') ?? 0, 0)
+})
+
 for (const [name, mode, chunks, word, blockedReply, expected, allowed = false] of [
   ['keycap split in SSE', 'stream', ['这段台词出现了违1', '\uFE0F', '\u20E3禁词哦。' + secondSentence.repeat(36)], '违禁词', '', []],
   ['first job', 'adaptive', ['本轮是3号选手。'], '三号选手', '换个话题。', []],
@@ -442,6 +518,86 @@ for (const [name, mode, chunks, word, blockedReply, expected, allowed = false] o
     assert.deepEqual(turn.events.filter(e => e.type === 'BARGE_IN').map(e => e.reason), !allowed && caption ? ['safety'] : [])
   })
 }
+
+for (const status of [401, 429]) test('safety keeps the next SSE finish and error frames: ' + status, async t => {
+  const turn = await setupTurn(t, (req, res) => {
+    req.resume()
+    writeDelta(res, '违禁词')
+    writeDelta(res, '后续文字不能再输出。')
+    res.end('data: {"choices":[{"finish_reason":"stop"}]}\n\ndata: ' +
+      JSON.stringify({ error: { code: status } }) + '\n\ndata: [DONE]\n\n')
+  }, { blockedWords: ['违禁词'], blockedReply: '' })
+  await turn.start(makeEvent({ tags: ['sc'] }))
+  assert.equal(turn.coordinator.llmState, status === 401 ? 'auth_failed' : 'cooldown')
+  assert.deepEqual(turn.deviceCalls, ['speak_done'])
+  assert.deepEqual(turn.coordinator.operatorStatus.recentPaid.map(p => p.outcome), ['filtered'])
+  assert.equal(turn.coordinator.pendingCount, 0)
+  assert.equal(turn.context.getMemorySnapshot().pairs.length, 0)
+  assert.ok(!turn.events.some(e => e.type === 'control' && e.text_chunk))
+})
+
+test('a failed safety counter cannot prevent cutoff or hide the final SSE error', async t => {
+  let response!: ServerResponse
+  const turn = await setupTurn(t, (req, res) => {
+    req.resume()
+    response = res
+    writeDelta(res, secondSentence.repeat(4))
+  }, { blockedWords: ['违禁词'] })
+  const errors = t.mock.method(console, 'error', () => {})
+  const count = turn.metrics.count.bind(turn.metrics)
+  turn.metrics.count = (name, amount) => {
+    if (name === 'safety.blocked') throw new Error('counter failed')
+    count(name, amount)
+  }
+  turn.metrics.traces.requestObserver = () => event => {
+    if (event.type === 'content_finished') throw new Error('observer failed')
+  }
+  const submitted = once(turn.notices, 'submit', { signal: AbortSignal.timeout(2500) })
+  const done = turn.start(makeEvent({ tags: ['sc'] }))
+  await submitted
+  response.end('data: {"choices":[{"delta":{"content":"违禁词"},"finish_reason":"stop"}]}\n\n' +
+    'data: {"error":{"code":401}}\n\ndata: [DONE]\n\n')
+  await done
+  assert.equal(turn.deviceCalls.filter(call => call === 'cutoff').length, 1)
+  assert.deepEqual(turn.events.filter(e => e.type === 'BARGE_IN').map(e => e.reason), ['safety'])
+  assert.equal(turn.coordinator.llmState, 'auth_failed')
+  assert.deepEqual(turn.coordinator.operatorStatus.recentPaid.map(p => p.outcome), ['filtered'])
+  assert.equal(turn.context.getMemorySnapshot().pairs.length, 0)
+  for (const message of ['counter failed', 'observer failed'])
+    assert.ok(errors.mock.calls.some(call => call.arguments.join(' ').includes(message)))
+})
+
+test('speech safety takes over from the idle clock while waiting for the provider tail', async t => {
+  let now = 1000
+  t.mock.method(performance, 'now', () => now)
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] })
+  let response!: ServerResponse
+  const turn = await setupTurn(t, (req, res) => {
+    req.resume()
+    response = res
+    writeDelta(res, '本轮是3号选手。'.repeat(4))
+  }, {
+    blockedWords: ['三号选手'],
+    tts: {
+      ready: true, productionRtf: 1,
+      speechText(text) {
+        now += timing.llmAbortMs - 200
+        return text.replaceAll('3', '三')
+      },
+      async *synthesize() { assert.fail('unapproved job reached the engine') },
+    },
+  })
+  const cutoff = once(turn.notices, 'BARGE_IN', { signal: AbortSignal.timeout(2500) })
+  const done = turn.start(makeEvent({ tags: ['sc'] }))
+  await cutoff
+  now += 300
+  t.mock.timers.tick(300)
+  response.end('data: {"choices":[{"finish_reason":"stop"}]}\n\ndata: {"error":{"code":429}}\n\ndata: [DONE]\n\n')
+  await done
+  assert.equal(turn.coordinator.llmState, 'cooldown')
+  assert.equal(turn.metrics.faults.has('llm_cut'), false)
+  assert.deepEqual(turn.coordinator.operatorStatus.recentPaid.map(p => p.outcome), ['filtered'])
+})
 
 for (const tail of [401, 429, 'usage', 'interrupt', 'shutdown'] as const) {
   test('speech safety cuts audio but keeps the bounded SSE tail for ' + tail, async t => {
@@ -522,6 +678,79 @@ for (const blockedReply of ['', '也包含违禁词']) {
   })
 }
 
+for (const tail of [401, 429, 'usage', 'content_filter'] as const) for (const split of [false, true]) {
+  for (const filter of [false, true]) test(`local cap retains ${tail} with split=${split}, filter=${filter}`, async t => {
+    const ended = deferred()
+    const turn = await setupTurn(t, async (req, res) => {
+      req.resume()
+      writeDelta(res, '甲'.repeat(initial.maxReplyChars + 1))
+      const reason = tail === 'content_filter' ? tail : 'stop'
+      const stop = 'data: ' + JSON.stringify({ choices: [{ finish_reason: reason }] }) + '\n\n'
+      const last = typeof tail === 'string' ? { choices: [], usage: { completion_tokens: 5 } } : { status: tail, error: { code: tail } }
+      if (split) {
+        res.write(stop)
+        await ended.promise
+      }
+      res.end((split ? '' : stop) + 'data: ' + JSON.stringify(last) + '\n\ndata: [DONE]\n\n')
+    }, { blockedWords: filter ? ['不会匹配的词'] : [] })
+    turn.notices.once('end', ended.resolve)
+    const done = await turn.start(makeEvent({ uid: 'cap', tags: ['sc'] }))
+    const ok = tail === 'usage'
+    const { llm, failures, recentPaid } = turn.coordinator.operatorStatus
+    assert.equal(llm, tail === 401 ? 'auth_failed' : tail === 429 ? 'cooldown' : ok ? 'idle' : 'error')
+    assert.equal(done.ok, ok)
+    assert.equal(failures, ok ? 0 : 1)
+    assert.equal(turn.window.isCoolingDown('cap'), ok)
+    assert.deepEqual(recentPaid.map(row => row.outcome), [ok ? 'replied' : 'failed'])
+    if (tail === 'usage') assert.deepEqual(turn.events.find(e => e.type === 'metrics')?.usage, { completion_tokens: 5 })
+    const pair = turn.context.getMemorySnapshot().pairs[0]
+    assert.equal(pair.ending, 'truncated')
+    assert.equal(pair.delivery, 'spoken')
+    assert.equal(turn.deviceCalls.filter(call => call === 'speak_done').length, 1)
+  })
+}
+
+for (const [stopAt, errorAt] of [[50, 50], [0, 700], [700, 700]] as const) {
+  test('local cap near the turn deadline, stop/error at ' + stopAt + '/' + errorAt + ' ms', async t => {
+    let now = 1000
+    t.mock.method(performance, 'now', () => now)
+    t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] })
+    const tick = (ms: number) => { now += ms; t.mock.timers.tick(ms) }
+    const finished = deferred()
+    let response!: ServerResponse
+    const turn = await setupTurn(t, (req, res) => {
+      req.resume()
+      response = res
+      now += timing.llmTurnDeadlineMs - 200
+      writeDelta(res, '甲'.repeat(initial.maxReplyChars + 1))
+    }, { observe(source, event) { if (source === 'llm' && event.type === 'content_finished') finished.resolve() } })
+    const ended = once(turn.notices, 'end', { signal: AbortSignal.timeout(2500) })
+    const done = turn.start(makeEvent({ tags: ['sc'] }))
+    await ended
+    const local = stopAt > 500
+    if (local) {
+      const closed = once(response, 'close', { signal: AbortSignal.timeout(2500) })
+      tick(499)
+      await new Promise<void>(resolve => setImmediate(resolve))
+      assert.equal(turn.coordinator.operatorStatus.busy, true)
+      tick(1)
+      await closed
+      tick(stopAt - 500)
+    } else {
+      tick(stopAt)
+      response.write('data: {"choices":[{"finish_reason":"stop"}]}\n\n')
+      await Promise.race([finished.promise, done])
+      tick(errorAt - stopAt)
+      response.end('data: {"error":{"code":429}}\n\ndata: [DONE]\n\n')
+    }
+    assert.equal((await done).ok, local)
+    assert.equal(turn.coordinator.llmState, local ? 'idle' : 'cooldown')
+    assert.equal(turn.coordinator.operatorStatus.recentPaid[0].outcome, local ? 'replied' : 'failed')
+    assert.equal(turn.context.getMemorySnapshot().pairs[0].ending, 'truncated')
+    assert.equal(turn.metrics.faults.has('llm_cut'), false)
+  })
+}
+
 test('M25 safety tail clamped after stop remains truncated in memory', async t => {
   const turn = await setupTurn(t, (request, response) => {
     request.resume()
@@ -533,6 +762,21 @@ test('M25 safety tail clamped after stop remains truncated in memory', async t =
   assert.equal(turn.events.flatMap(e => e.type === 'control' ? e.text_chunk ?? '' : []).join('').length, initial.maxReplyChars)
   assert.equal(turn.context.getMemorySnapshot().pairs[0].ending, 'truncated')
   assert.deepEqual(turn.context.exportState().profiles, {})
+})
+
+test('a successful local cap clears the previous model error without claiming a provider stop', async t => {
+  let requests = 0
+  const turn = await setupTurn(t, (req, res) => {
+    req.resume()
+    if (++requests === 1) res.writeHead(500).end()
+    else writeDelta(res, '甲'.repeat(initial.maxReplyChars + 1))
+  })
+  assert.equal((await turn.start()).ok, false)
+  assert.equal(turn.coordinator.llmState, 'error')
+  assert.equal((await turn.start(makeEvent({ uid: 'cap' }))).ok, true)
+  assert.equal(turn.coordinator.llmState, 'idle')
+  assert.equal(turn.metrics.faults.has('llm_http'), false)
+  assert.equal(turn.context.getMemorySnapshot().pairs[0].ending, 'truncated')
 })
 
 test('TurnCoordinator maxReplyChars clamp finishes with ok=true and marks viewer replied', async t => {

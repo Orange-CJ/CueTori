@@ -3,6 +3,7 @@ import { parseArgs } from 'node:util'
 import { writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { resolveBlivechatPort } from '../server/config-source.mjs'
+import { acceptanceVoices } from '../server/voice-config.mjs'
 
 const [command = '', ...args] = process.argv.slice(2)
 
@@ -57,8 +58,9 @@ if (command === 'inspect' && args.includes('--extensions')) {
     throw new Error('测试配置不复制带凭据、查询参数或片段的模型地址')
   // Keep the candidate executable relative. Only the shared read-only inputs point outside it.
   const { ttsEngine, ttsSha256, ttsPlaybackMode, ttsBufferMarginMs, ttsLoudnessNormalize, ttsTargetRmsDbfs,
-    ttsEmotionGainDb, cosyVoices, cosyBufferSeconds, cosyFirstBufferSeconds, cosyBackend, cosyDiffusionSteps,
+    ttsEmotionGainDb, cosyBufferSeconds, cosyFirstBufferSeconds, cosyBackend, cosyDiffusionSteps,
     cosyThreads, cosyChunkTokens, voiceId, modelUrl, llmUrl, llmModel, llmDialect, llmProfile, llmKeyEnv } = source
+  const cosyVoices = acceptanceVoices(source.cosyVoices)
   for (const voice of cosyVoices ?? [])
     for (const ref of [voice, ...Object.values(voice.emotions ?? {})]) ref.prompt = resolve(ref.prompt)
   const config = {
@@ -66,7 +68,7 @@ if (command === 'inspect' && args.includes('--extensions')) {
     ttsEngine, ttsSha256, ttsPlaybackMode, ttsBufferMarginMs, ttsLoudnessNormalize, ttsTargetRmsDbfs,
     ttsEmotionGainDb, cosyVoices, cosyBufferSeconds, cosyFirstBufferSeconds, cosyBackend, cosyDiffusionSteps,
     cosyThreads, cosyChunkTokens, voiceId, modelUrl, llmUrl, llmModel, llmDialect, llmProfile, llmKeyEnv,
-    ttsModel: resolve(source.ttsModel), cosyPrompt: resolve(source.cosyPrompt),
+    ttsModel: resolve(source.ttsModel), cosyPrompt: resolve(source.cosyPrompt), cosyPromptMode: source.cosyPromptMode,
     python: /[\\/]/u.test(source.python) ? resolve(source.python) : source.python,
     cudaBin: resolve(source.cudaBin || 'dependencies/cuda-12.8/bin'),
   }

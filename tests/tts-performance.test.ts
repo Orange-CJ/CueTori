@@ -1,3 +1,4 @@
+import { cosySegments } from '../server/CosySegments'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter, once } from 'node:events'
@@ -53,7 +54,7 @@ test('P3-1: First-clause weak pause splits long opener early while short interje
     onChunkProduced?: (count: number) => void
   ): SentenceEngine => ({
     productionRtf,
-    segmentText: true,
+    segments: cosySegments,
     firstBufferSec: 3,
     initialFirstBufferSec: 0.5,
     async *synthesize(): AsyncGenerator<AudioChunk> {
@@ -95,7 +96,7 @@ test('P3-1: First-clause weak pause splits long opener early while short interje
     }),
     new AbortController().signal,
     () => {},
-    { ttsPlaybackMode: 'adaptive', ttsBufferMarginMs: 0, cosyFirstBufferSeconds: 0.5 },
+    { ttsPlaybackMode: 'adaptive', ttsBufferMarginMs: 0 },
     e => {
       if (e.type === 'buffer_open') {
         chunksAtOpen = producedFast
@@ -126,7 +127,7 @@ test('P3-1: First-clause weak pause splits long opener early while short interje
     makeStreamEngine(1.6, 16, 0),
     new AbortController().signal,
     () => {},
-    { ttsPlaybackMode: 'adaptive', ttsBufferMarginMs: 0, cosyFirstBufferSeconds: 0.5 },
+    { ttsPlaybackMode: 'adaptive', ttsBufferMarginMs: 0 },
     e => {
       if (e.type === 'buffer_open') slowReasons.push(e)
     }
@@ -163,7 +164,7 @@ test('P3-1: First-clause weak pause splits long opener early while short interje
   }
   const twoSentenceEngine: SentenceEngine = {
     productionRtf: 0.35,
-    segmentText: true,
+    segments: cosySegments,
     firstBufferSec: 3,
     initialFirstBufferSec: 0.5,
     async *synthesize(sentence): AsyncGenerator<AudioChunk> {
@@ -181,7 +182,6 @@ test('P3-1: First-clause weak pause splits long opener early while short interje
   const onsetPipeline = new TTSPipeline(twoSentenceEngine, new AbortController().signal, () => {}, {
     ttsPlaybackMode: 'adaptive',
     ttsBufferMarginMs: 0,
-    cosyFirstBufferSeconds: 0.5,
   })
   for await (const chunk of onsetPipeline.run(
     (async function* (): AsyncGenerator<Sentence> {
@@ -458,7 +458,7 @@ test('R2-PcmToAudible-Once-Per-Turn: DeviceSink records pcmToAudible once on fir
   const metrics = new Metrics()
   const events: Payload<ServerPayloads>[] = []
   const playedEvents = new EventEmitter()
-  const repeated: [string, number][] = []
+  const played: [string, number | undefined][] = []
   const device = new DeviceSink(
     makeDummyConfig({ python: process.execPath }),
     metrics,
@@ -468,9 +468,9 @@ test('R2-PcmToAudible-Once-Per-Turn: DeviceSink records pcmToAudible once on fir
     },
     () => {},
     null,
-    { workerArgs: ['-e', mockWorker], onWorkerReady: () => readyResolve(),
-      onSameEmotionStart: (id, index) => repeated.push([id, index]) }
+    { workerArgs: ['-e', mockWorker], onWorkerReady: () => readyResolve() }
   )
+  device.bindPlayback((id, _ts, index) => played.push([id, index]))
   device.start()
   t.after(() => device.close())
   await workerReady
@@ -492,7 +492,7 @@ test('R2-PcmToAudible-Once-Per-Turn: DeviceSink records pcmToAudible once on fir
   assert.equal(await device.submit({ samples: samplePcm, sampleRate: audioFormat.sampleRate },
     { id: 'turn-a', index: 2, text: '第三句', emotion: 'sad' }, signal), true)
   assert.equal(await device.end('turn-a'), true)
-  assert.deepEqual(repeated, [['turn-a', 2]])
+  assert.deepEqual(played, [['turn-a', 0], ['turn-a', 1], ['turn-a', 2]])
 
   assert.equal(events.filter(e => e.type === 'playback_start' && e.id === 'turn-a').length, 2)
   assert.equal(metrics.snapshot().samples.pcmToAudible?.n, 1)

@@ -1,0 +1,6 @@
+{
+  "id": "chat-rewrite",
+  "apiVersion": 1,
+  "entry": "index.mjs",
+  "permissions": ["event.filter"]
+}

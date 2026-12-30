@@ -5,13 +5,189 @@ import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { initial, type Payload, type ServerPayloads } from '../contracts/index'
-import { normalizeWorld, normalizeRevocations, ReplayInput } from '../server/DanmakuClient'
+import { ReplayInput } from '../server/DanmakuClient'
+import { normalizeWorld, normalizeRevocations } from '../server/input/bilibili'
 import { ContextManager, type PersistedMemory } from '../server/ContextManager'
 import { baseSettings, makeDummyConfig, makeEvent } from './fixtures'
 import { saveMemory } from '../server/config'
 import { writeDelta, finishStream } from './fixtures/sse'
 import { setupCoordinator } from './fixtures/coordinator'
-import { firstSentence, setupTurn } from './fixtures/turn'
+import { deferred, firstSentence, setupTurn } from './fixtures/turn'
+
+test('capacity rejection leaves the waiting SC and its receipt untouched', async t => {
+  const { context, window, coordinator, metrics } = await setupTurn(t, () => assert.fail())
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'pause' })
+  window.accept(makeEvent({ id: 'target', tags: ['sc'] }))
+  window.flush()
+  context.revoke(Array.from({ length: context.getCounts().revokedLimit }, (_, i) => String(i)))
+  const { rejected, needsSave } = coordinator.revokeEvents(['target', 'target'])
+  assert.deepEqual([...rejected], ['target'])
+  assert.equal(needsSave, false)
+  assert.equal(coordinator.pendingCount, 1)
+  assert.deepEqual(coordinator.operatorStatus.recentPaid, [])
+  assert.equal(metrics.counters.has('sc.deleted'), false)
+  assert.equal(coordinator.revokeEvents(['other'], 'message').rejected.size, 1)
+  assert.equal(metrics.counters.has('message.revoked'), false)
+})
+
+test('message revocations count newly accepted targets independently of SC deletions', async t => {
+  const audit: unknown[] = []
+  const { window, coordinator, metrics } = await setupTurn(t, () => assert.fail(), {
+    observe(source, event) { if (source === 'danmaku' && event.type === 'revoked') audit.push(event) },
+  })
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'pause' })
+  window.accept(makeEvent({ id: 'sc', uid: '1', tags: ['sc'] }))
+  for (const id of ['A', 'B']) window.accept(makeEvent({ id, uid: id, text: '同问？' }))
+  window.flush()
+  coordinator.revokeEvents(['A', 'B', 'A'], 'message')
+  assert.equal(metrics.counters.get('message.revoked'), 2)
+  assert.equal(metrics.counters.has('sc.deleted'), false)
+  assert.equal(coordinator.pendingCount, 1)
+
+  coordinator.revokeEvents(['B', 'late'], 'message')
+  coordinator.revokeEvents(['late'], 'message')
+  window.accept(makeEvent({ id: 'late' }))
+  assert.equal(metrics.counters.get('drop.revoked'), 1)
+  coordinator.revokeEvents(['sc'])
+  coordinator.revokeEvents(['sc'])
+  assert.equal(metrics.counters.get('message.revoked'), 3)
+  assert.equal(metrics.counters.get('sc.deleted'), 1)
+  assert.deepEqual(audit, [
+    { type: 'revoked', ids: ['A', 'B'], removed: 2 },
+    { type: 'revoked', ids: ['late'], removed: 1 },
+    { type: 'revoked', ids: ['sc'], removed: 1 },
+  ])
+})
+
+test('SC withdrawal stops the live reply even when provider and trace notifications fail', async t => {
+  const started = deferred(), finish = deferred()
+  const turn = await setupTurn(t, () => assert.fail('unexpected HTTP'), {
+    replyProvider: {
+      ready: true, firstClauseChars: 7, recover: () => Infinity,
+      invalidate() { throw Error('cache unavailable') },
+      async *stream() {
+        started.resolve()
+        await finish.promise
+        yield { type: 'text', delta: firstSentence }
+        yield { type: 'done', finishReason: 'stop' }
+      },
+    },
+  })
+  const done = turn.start(makeEvent({ id: 'active', tags: ['sc'] }))
+  await Promise.race([started.promise, done])
+  t.mock.method(turn.metrics.traces, 'link', () => { throw Error('trace unavailable') })
+  try {
+    assert.equal(turn.coordinator.revokeEvents(['active']).needsSave, true)
+    assert.equal(turn.coordinator.revokeEvents(['active']).added.size, 0)
+  } finally { finish.resolve() }
+  assert.equal((await done).cancelled, true)
+  assert.equal(turn.submissions.length, 0)
+  assert.deepEqual(turn.coordinator.operatorStatus.recentPaid.map(p => [p.outcome, p.nickname, p.text]), [['revoked', '', '']])
+})
+
+test('first SC deletion while an operator stop is pending is audited exactly once', async t => {
+  const started = deferred()
+  const stop = deferred()
+  const audit: unknown[] = []
+  const turn = await setupTurn(t, (req, res) => {
+    req.resume(); res.writeHead(200); res.flushHeaders(); started.resolve()
+  }, {
+    cutoffAcknowledged: stop.promise,
+    observe(source, event) { if (source === 'danmaku' && event.type === 'revoked') audit.push(event) },
+  })
+  const { coordinator, metrics } = turn
+  const done = turn.start(makeEvent({ id: 'removed', tags: ['sc'] }))
+  await Promise.race([started.promise, done])
+  await coordinator.handleCommand({ type: 'BARGE_IN', scope: 'current', requestId: 'stop' })
+  coordinator.revokeEvents(['removed'])
+  coordinator.revokeEvents(['removed'])
+  stop.resolve()
+  await done
+  coordinator.revokeEvents(['removed'])
+  assert.equal(metrics.counters.get('sc.deleted'), 1)
+  assert.equal(audit.length, 1)
+  assert.deepEqual(coordinator.operatorStatus.recentPaid.map(p => [p.outcome, p.nickname, p.text]), [['revoked', '', '']])
+  assert.deepEqual(turn.deviceCalls, ['cutoff', 'speak_done'])
+})
+
+for (const phase of ['queued', 'references', 'references with eviction', 'retry', 'unchanged',
+  'memory only', 'memory only with plugins']) {
+  test('SC prompt and retry retain only live peers: ' + phase, async t => {
+    const memoryOnly = phase.startsWith('memory')
+    const prompts: { selected: { nickname: string }; otherViewers: { nickname: string; text: string }[] }[] = []
+    const revoke = () => turn.coordinator.revokeEvents(['A', phase === 'retry' ? 'Y' : 'X'])
+    const unrelatedIds = () => Array.from({ length: turn.context.getCounts().revokedLimit }, (_, i) => 'other-' + i)
+    const turn = await setupTurn(t, async (req, res) => {
+      let body = ''
+      for await (const chunk of req) body += chunk
+      prompts.push(JSON.parse(JSON.parse(body).messages.at(-1).content))
+      if (prompts.length === 1) {
+        // Bypass coordinator notifications to isolate the checks at requeue and prompt assembly.
+        if (memoryOnly) turn.context.revoke(new Set(['A']))
+        res.writeHead(429, { 'Retry-After': '1' }).end()
+        return
+      }
+      writeDelta(res, firstSentence)
+      finishStream(res)
+    }, {
+      // Eviction is legal only after the snapshot containing the old keys was saved.
+      onDirty: memoryOnly || phase === 'references with eviction' ? (_, saved) => saved() : undefined,
+      plugins: phase.startsWith('references') || phase === 'memory only with plugins' ? {
+        async references() {
+          await Promise.resolve()
+          if (memoryOnly || prompts.length) return []
+          if (phase === 'references with eviction') {
+            // A was already revoked at admission. Revoke X in flight, then evict both markers.
+            turn.coordinator.revokeEvents(['X'])
+            turn.coordinator.revokeEvents(unrelatedIds())
+          } else revoke()
+          return []
+        },
+        modelTools: () => [],
+      } : undefined,
+    })
+    const { coordinator, window } = turn
+    if (phase === 'references with eviction') turn.context.importState({ schemaVersion: 1, revokedEventIds: ['A'] })
+    let now = 100_000
+    t.mock.method(performance, 'now', () => now)
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const done = () => once(turn.notices, 'speak_done', { signal: AbortSignal.timeout(2500) })
+    await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'pause' })
+    for (const [id, text] of [['A', '独有问题？'], ['Y', '同问？'], ['X', '同问？'], ['C', '路过']]) {
+      window.accept(makeEvent({ id, uid: id, nickname: id, text }))
+    }
+    window.accept(makeEvent({ id: 'B', uid: 'B', nickname: 'B', tags: ['sc'] }))
+    window.flush()
+    if (phase === 'queued') revoke()
+    const first = done()
+    await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'resume', requestId: 'resume' })
+    const [failed] = await first
+    assert.equal(failed.ok, false)
+    if (phase === 'retry') revoke()
+    if (memoryOnly) {
+      // Requeue must already have dropped A. Only the next prompt check can see X's revocation.
+      turn.context.revoke(unrelatedIds())
+      turn.context.revoke(['X'])
+      assert.equal(turn.context.isEventRevoked('A'), false)
+    }
+    const retry = done()
+    now += 1000
+    t.mock.timers.tick(1000)
+    const [success] = await retry
+    assert.ok(success.ok)
+    assert.notEqual(success.id, failed.id)
+    assert.deepEqual(prompts.map(p => p.selected.nickname), ['B', 'B'])
+    const all = [['A', '独有问题？'], ['X', '同问？'], ['C', '路过']]
+    const live = [[phase === 'retry' ? 'X' : 'Y', '同问？'], ['C', '路过']]
+    const firstPeers = memoryOnly || phase === 'retry' || phase === 'unchanged' ? all : live
+    assert.deepEqual(prompts.map(p => p.otherViewers.map(e => [e.nickname, e.text])),
+      [firstPeers, phase === 'unchanged' ? all : live])
+    const idle = turn.context.assemble(makeEvent(), [], coordinator.currentSettings, { proactiveTopic: '暖场' })
+    assert.deepEqual(JSON.parse(idle.at(-1)!.content).unselectedQuestions, phase === 'unchanged'
+      ? [{ text: '同问？', occurrences: 2 }, { text: '独有问题？', occurrences: 1 }]
+      : [{ text: '同问？', occurrences: 1 }])
+  })
+}
 
 for (const phase of ['headers', 'first text', 'device end', 'unrelated']) {
   test('revocation tracks SC prompt sources through ' + phase, async t => {
@@ -55,6 +231,32 @@ for (const phase of ['headers', 'first text', 'device end', 'unrelated']) {
       phase === 'unrelated' ? ['old-sc', 'current'] : [])
   })
 }
+
+test('provider invalidation can revoke a prompt source before memory commit', async t => {
+  let revoked = false
+  const turn = await setupTurn(t, () => assert.fail('no backup'), {
+    replyProvider: {
+      ready: true, firstClauseChars: 7, recover: () => Infinity,
+      invalidate() {
+        if (revoked) return
+        revoked = true
+        turn.coordinator.revokeEvents(['old-sc'])
+      },
+      async *stream(prompt) {
+        assert.match(JSON.stringify(prompt), /old-marker/)
+        yield { type: 'text', delta: firstSentence }
+        yield { type: 'error', code: 'llm_cut', status: 500 }
+      },
+    },
+  })
+  turn.context.commit({ id: 'old', eventId: 'old-sc', ask: 'old-marker', said: 'reply', ending: 'done' })
+  const result = await turn.start(makeEvent({ id: 'current' }))
+  await turn.coordinator.waitForActiveTurn()
+  assert.equal(result.ok, false)
+  assert.ok(revoked && turn.context.isEventRevoked('old-sc'))
+  assert.deepEqual(turn.deviceCalls, ['submit', 'end', 'speak_done'])
+  assert.deepEqual(turn.context.getMemorySnapshot().pairs, [])
+})
 
 test('ContextManager persists recent history and the failed summary batch separately', async () => {
   let summaryCalls = 0
@@ -203,7 +405,7 @@ test('P2-4: SuperChat deletion revokes queued and in-window events across Web, B
     await once(turn.notices, 'speak_done', { signal: AbortSignal.timeout(3000) })
   }
   await new Promise(resolve => setTimeout(resolve, 30))
-  assert.deepEqual(seenPrompts, ['正在播的弹幕', '醒目留言(¥100):正常保留的SC'])
+  assert.deepEqual(seenPrompts, ['正在播的弹幕', '正常保留的SC'])
   assert.equal(turn.metrics.counters.get('sc.deleted'), 2)
 
   // ReplayInput triggers onRevoke for recorded delete frames
@@ -421,7 +623,7 @@ test('R3-P2: Revoked SC cannot poison in-flight or persisted ContextManager summ
     { enabled: true, ttlDays: 30, persistHistory: true }
   )
   restarted.importState(JSON.parse(JSON.stringify(ctx2.exportState())))
-  const removed = restarted.revoke(new Set(['sc-done-revoke']))
+  const { removed } = restarted.revoke(new Set(['sc-done-revoke']))
   assert.ok(removed > 0)
   assert.equal(restarted.exportState().summary, '')
   assert.equal(restarted.exportState().summarizedEventIds, undefined)
@@ -456,7 +658,7 @@ test('R4-P2: Revoking an SC clears legacy or unattributed persisted memory.json 
   )
   ctx.importState(JSON.parse(await readFile(memoryPath, 'utf8')))
 
-  const removed = ctx.revoke(new Set(['sc-legacy-1']))
+  const { removed } = ctx.revoke(new Set(['sc-legacy-1']))
   assert.ok(removed > 0)
   await diskWrites
 
@@ -495,6 +697,6 @@ test('R4-P2: Revoking an SC clears legacy or unattributed persisted memory.json 
   await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(chained.exportState().summary, '合并了 SECRET_LEGACY_SC 与新对话')
   assert.equal(chained.exportState().summarizedEventIds, undefined)
-  assert.ok(chained.revoke(new Set(['sc-legacy-2'])) > 0)
+  assert.ok(chained.revoke(new Set(['sc-legacy-2'])).removed > 0)
   assert.equal(chained.exportState().summary, '')
 })

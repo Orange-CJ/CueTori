@@ -1,41 +1,47 @@
-import type { Mood, OperatorStatus, PaidOutcome, ServerPayloads, Settings, StreamEvent } from '../../contracts/index'
-import type { Config } from '../config'
+import type { Mood, PaidOutcome, ServerPayloads, Settings, WorldEvent } from '../../contracts/index'
+import type { PlaybackConfig } from '../TTSPipeline'
 import type { ContextManager, PromptSources } from '../ContextManager'
-import type { LlmEndpoint, RequestTrace } from '../LLMStreamWorker'
-import type { Metrics } from '../Metrics'
-import type { OperatorDeps } from '../OperatorCommands'
+import type { TraceCode } from '../../contracts/trace'
+import type { TurnDiagnostics } from './diagnostics'
 import type { PlaybackDevice, PlaybackSession } from '../PlaybackSession'
-import type { PluginHost } from '../PluginHost'
-import type { Prompt, SentenceEngine, StreamEngine, Submit } from '../types'
-import type { Decision } from '../Window'
+import type { CompletionSource, ModelEvent, ModelTool } from './ModelCompletion'
+import type { AttachProviderSession, BeforeEvent, Prompt, RequestProgress, SentenceEngine, Submit } from '../types'
+import type { Decision } from '../ReplyCandidates'
 
-type TtsWorker = SentenceEngine & { ready: boolean; voice: string }
+type TtsWorker = SentenceEngine & { ready: boolean }
 
-// External reply providers get text-only fallback, without model tool grants.
+// A session can decline an input. It never receives credentials or a callable fallback.
 interface ReplyProvider {
+  readonly trace?: TraceCode
   readonly firstClauseChars: number
   readonly ready: boolean
   recover(persona: string): number
   invalidate(): void
   stream(prompt: Prompt, selectedText: string | undefined, signal: AbortSignal,
-    trace: (event: RequestTrace) => void, fallback: StreamEngine, tail: (reason: string) => void): AsyncIterable<StreamEvent>
+    progress: (event: RequestProgress) => void, tail: (reason: string) => void,
+    attach: AttachProviderSession): AsyncIterable<ModelEvent | { type: 'unavailable' }>
 }
 
-export interface CoordinatorDeps extends OperatorDeps {
-  getAstraStatus?: () => OperatorStatus['astra']
-  replyProvider?: ReplyProvider
-  config: Config
-  metrics: Metrics
+export interface TurnSettings {
+  readonly settings: Settings
+  readonly discussionStartedAt: number
+}
+
+export interface TurnDeps {
+  config: PlaybackConfig & { blockedWords: string[]; blockedReply: string; idleTopics: string[] }
+  metrics: TurnDiagnostics
   context: ContextManager
-  plugins?: Pick<PluginHost, 'references' | 'modelTools'> | null
+  references?: (input: WorldEvent, signal: AbortSignal) => Promise<string[] | undefined>
+  modelTools?: () => ModelTool[]
   tts: TtsWorker
   device: PlaybackDevice
+  onUnconfirmedStop?: () => void
+  voices: readonly string[]
+  beforeEvent?: BeforeEvent
   shutdownSignal: AbortSignal
   observe: (source: string, raw: Record<string, unknown>) => void
-  auditDirectory: string | null
-  getLlmKey?: () => string | undefined
-  onProviderUsage?: LlmEndpoint['onProviderUsage']
-  requestBudget?: LlmEndpoint['budget']
+  completion: CompletionSource
+  replyProvider?: ReplyProvider
   idleIntervalOverrideMs?: number
 }
 
@@ -43,13 +49,12 @@ export interface PlaybackHost {
   emit: Submit
   emitSpeakDone(result: ServerPayloads['speak_done']): void
   getMood(priority?: number): Mood
-  pendingCutoff(): Promise<void> | null
 }
 
 export interface ActiveTurn {
   decision: Decision
   abort: AbortController
-  tailAbort?: AbortController
+  modelAbort: AbortController
   started: number
   playback: PlaybackSession
   filteredWithoutReply?: boolean
@@ -58,23 +63,24 @@ export interface ActiveTurn {
   promptSources?: PromptSources
   promptSealed?: boolean
   sourceRevoked?: boolean
-  retryUnplayedPaid?: boolean
+  interruptedBy?: 'priority' | 'operator'
 }
 
 export interface ReplyHost extends PlaybackHost {
-  requestKey(): string | undefined
-  authFailed(turn: ActiveTurn): Promise<void> | null
+  openCompletion: CompletionSource['open']
+  refreshInputs(turn: ActiveTurn): readonly WorldEvent[]
+  authFailed(): void
   backoff(until: number): void
   canRetryPaid(): boolean
   hasFiller(id: string): boolean
-  settled(turn: ActiveTurn, outcome: PaidOutcome, requeue: boolean): void
+  settled(turn: ActiveTurn, outcome: PaidOutcome | 'retry'): void
 }
 
-export type ReplyDeps = Pick<CoordinatorDeps, 'config' | 'tts' | 'context' | 'plugins' | 'metrics' | 'observe'
-  | 'replyProvider' | 'onProviderUsage' | 'requestBudget'>
+export type ReplyDeps = Pick<TurnDeps, 'config' | 'tts' | 'context' | 'references' | 'modelTools' | 'metrics' | 'observe'
+  | 'replyProvider'>
 
 export interface ReplyContext {
   session: string | undefined
   settings: Settings
-  others: Decision['others'] | undefined
+  selectedInDiscussion: boolean
 }

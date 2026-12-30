@@ -1,4 +1,6 @@
 import { astraLoginStates, astraStates, llmStates, paidOutcomes, replyFilterModes, replyLimits, timingStages, type OperatorDiagnostics, type OperatorStatus } from '../../../contracts/diagnostics'
+import { pluginIdPattern } from '../../../contracts/chatIdentity'
+import { externalRejections, maxExternalSources, type HttpDiagnostics } from '../../../contracts/externalSources'
 import { astraModelPattern } from '../../../contracts/wire'
 import { decodeStageModelPath } from '../../../contracts/modelAssets.mjs'
 import { watchOperatorResource, type OperatorContext, type ReadStatus } from './operatorPolling'
@@ -48,7 +50,22 @@ export function isOperatorStatus(v: unknown): v is OperatorStatus {
     (v.lastReplyAt === null || timestamp(v.lastReplyAt))
 }
 
-export function isOperatorDiagnostics(value: unknown): value is OperatorDiagnostics {
+function validExternalSources(rows: unknown) {
+  if (!Array.isArray(rows) || rows.length > maxExternalSources) return false
+  const ids = new Set<string>()
+  for (const row of rows) {
+    if (!record(row) || typeof row.source !== 'string' || !pluginIdPattern.test(row.source) || ids.has(row.source))
+      return false
+    ids.add(row.source)
+    const { lastAcceptedAt, lastRejected } = row
+    if (lastAcceptedAt !== null && !timestamp(lastAcceptedAt)) return false
+    if (lastRejected !== null && (!record(lastRejected) || !timestamp(lastRejected.at) ||
+        !externalRejections.some(status => status === lastRejected.status))) return false
+  }
+  return true
+}
+
+export function isOperatorDiagnostics(value: unknown): value is HttpDiagnostics {
   if (!record(value)) return false
   const { timing, llm, tts, device, input, memory, obsConnections, modelUrl } = value
   if (!record(timing) || !Array.isArray(timing.turns) || timing.turns.length > 100 || !record(timing.percentiles))
@@ -74,6 +91,7 @@ export function isOperatorDiagnostics(value: unknown): value is OperatorDiagnost
     (device.bufferedMs === null || duration(device.bufferedMs)) &&
     record(input) && typeof input.source === 'string' && ['web', 'blivechat', 'replay'].includes(input.source) &&
     isInputState(input.state) &&
+    (value.externalSources === undefined || validExternalSources(value.externalSources)) &&
     count(input.pending) && record(input.drops) &&
     Object.entries(input.drops).every(([key, n]) => key.length > 0 && key.length <= 100 && count(n)) &&
     record(memory) && typeof memory.pending === 'boolean' && count(memory.failures) &&
@@ -81,7 +99,7 @@ export function isOperatorDiagnostics(value: unknown): value is OperatorDiagnost
     count(obsConnections) && typeof modelUrl === 'string' && (!modelUrl || decodeStageModelPath(modelUrl) !== null)
 }
 
-export type DiagnosticsState = OperatorDiagnostics | ReadStatus
+export type DiagnosticsState = HttpDiagnostics | ReadStatus
 
 export function watchDiagnostics(ctx: OperatorContext, publish: (state: DiagnosticsState) => void): () => void {
   return watchOperatorResource(ctx, '/metrics?diagnostics=1', isOperatorDiagnostics, publish).dispose

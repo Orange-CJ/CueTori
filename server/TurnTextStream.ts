@@ -12,7 +12,8 @@ interface PendingEmotionMarker {
 interface TextOutput {
   sentences: Pick<SentenceStream, 'setEmotion' | 'switchEmotion' | 'append'>
   signal: AbortSignal
-  modelAbort: AbortController
+  modelSignal: AbortSignal
+  onBufferOverflow: () => void
   safety: ContentSafetyFilter
   blockedReply: string
   emitText: (text: string) => void
@@ -42,8 +43,9 @@ export class TurnTextStream {
   }
 
   finish(complete: boolean): Promise<void> {
-    // A cut can split a marker or a UTF-16 pair. Still flush the safety filter's held prefix.
-    if (this.output.modelAbort.signal.aborted || !complete) this.tagBuffer = ''
+    // Even a normal stop may leave an unfinished control marker. Keep literal
+    // brackets on a clean stop and always flush the filter's held prefix.
+    if (!complete || this.output.modelSignal.aborted || this.tagBuffer.includes('[emotion')) this.tagBuffer = ''
     return this.write('', true)
   }
 
@@ -119,7 +121,7 @@ export class TurnTextStream {
   }
 
   private safePrefix(visible: string, flush: boolean): string | null {
-    const { safety, modelAbort } = this.output
+    const { safety } = this.output
     if (!safety.active) return visible
     const candidate = this.safetyBuffer + visible
     this.safetyBuffer = ''
@@ -128,7 +130,7 @@ export class TurnTextStream {
     if (checked.matched !== null) return null
     this.safetyBuffer = checked.hold
     if (Array.from(this.safetyBuffer).length + this.captionChars > initial.maxReplyChars + 512) {
-      modelAbort.abort()
+      this.output.onBufferOverflow()
     }
     return checked.safe
   }
@@ -142,7 +144,6 @@ export class TurnTextStream {
       clampedVisible = visibleChars.slice(0, clamped).join('')
       this.captionChars += clamped
       this.clamped = true
-      this.output.modelAbort.abort()
     } else {
       this.captionChars += visibleChars.length
     }

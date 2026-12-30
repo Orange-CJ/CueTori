@@ -108,9 +108,14 @@ function trace(type: string, data: object) {
 // ExpressionState has no owner ID. Carry only an acknowledged activation across
 // a short outage in this process, never across a model reload or a cold start.
 const recoveryMs = 15_000
-type Activation = { file: string; activatedAt: number }
+type Activation = { file: string; turn: string; activatedAt: number; expiresAt?: number }
 type SessionSetup = { modelName: string; modelID: string; available: Set<string>; resume?: Activation }
 let interrupted: (Activation & { modelID: string; expiresAt: number }) | undefined
+
+function requireOwnership(activation: Activation) {
+  if (activation.expiresAt !== undefined && performance.now() >= activation.expiresAt)
+    throw Error('Expression recovery expired')
+}
 
 async function prepare(vts: Vts): Promise<SessionSetup | undefined> {
   phase = 'auth'
@@ -151,8 +156,9 @@ async function prepare(vts: Vts): Promise<SessionSetup | undefined> {
     for (const f of bindings.values()) {
       const entry = state.expressions.find(e => e?.file === f)
       if (entry?.active === false) continue
-      if (entry?.active === true && prior?.file === f && performance.now() < prior.expiresAt &&
+      if (entry?.active === true && prior?.file === f &&
           !entry.deactivateWhenKeyIsLetGo && !entry.autoDeactivateAfterSeconds) {
+        requireOwnership(prior)
         resume = prior
         continue
       }
@@ -196,10 +202,12 @@ async function session(vts: Vts, setup: SessionSetup): Promise<boolean> {
   // The fresh stage snapshot can keep the same expression or release it on the first tick.
   let owned = setup.resume
   let activationUnconfirmed = false
-  async function change(next: string | undefined, cutoff: boolean) {
+  async function change(next: string | undefined, cutoff: boolean, turn = '') {
     if (owned?.file === next) return
     if (owned) {
       // VTS reuses the activation fade for release. Do not promise an independent fade-out.
+      // Stage setup or a previous release attempt can outlast the recovery window.
+      requireOwnership(owned)
       const expressionFile = owned.file
       await vts.request('ExpressionActivation', { expressionFile, active: false })
       owned = undefined
@@ -214,7 +222,7 @@ async function session(vts: Vts, setup: SessionSetup): Promise<boolean> {
         activationUnconfirmed = !(error instanceof VtsApiError)
         throw error
       }
-      owned = { file: next, activatedAt }
+      owned = { file: next, turn, activatedAt }
       trace('expression', { expressionFile: next, active: true, fadeTime: mapping.fadeInSec })
     }
   }
@@ -248,7 +256,8 @@ async function session(vts: Vts, setup: SessionSetup): Promise<boolean> {
   let parking = false
   async function resetMouth() {
     await injection
-    if (!injected && !injectionUnconfirmed) return true
+    // A failed reconnect without a write tells us nothing about the previous release.
+    if (!injected && !injectionUnconfirmed) return
     if (!vts.open) return false
     const parameterValues = parking ? neutralPose(mapping, available) :
       ['MouthOpen', 'JawOpen'].filter(id => available.has(id)).map(id => ({ id, value: 0 }))
@@ -272,9 +281,10 @@ async function session(vts: Vts, setup: SessionSetup): Promise<boolean> {
       if (!confirmed) { await sleep(16); continue }
       const frame = driver.sample()
       // One outstanding write per channel. Drop obsolete samples instead of buffering trajectories.
-      const next = bindings.get(frame.emotion)
+      // An activation can finish after a cutoff and the next turn's first playout.
+      const next = owned && owned.turn !== frame.turn ? undefined : bindings.get(frame.emotion)
       if (!expression && owned?.file !== next) {
-        expression = change(next, frame.cutoff).catch(error => { failure ??= error }).finally(() => { expression = undefined })
+        expression = change(next, frame.cutoff, frame.turn).catch(error => { failure ??= error }).finally(() => { expression = undefined })
       }
       if (!injection) {
         const parameterValues = Object.entries(frame.params).filter(([id]) => available.has(id))
@@ -285,6 +295,11 @@ async function session(vts: Vts, setup: SessionSetup): Promise<boolean> {
             if (!injected) {
               injected = true
               if (stopped || failure || !vts.open || stage.readyState !== WebSocket.OPEN) return
+              // Only a confirmed first write retaining the same turn restores normal ownership.
+              if (owned?.expiresAt !== undefined && owned.file === next && !expression) {
+                requireOwnership(owned)
+                delete owned.expiresAt
+              }
               resuming = false
               console.info('bridge.ready', modelName, 'buffer', buffer, 'ms')
               report({ state: 'ready' })
@@ -322,14 +337,14 @@ async function session(vts: Vts, setup: SessionSetup): Promise<boolean> {
       resetMouth().catch(error => { console.warn('vts.reset_mouth', String(error)); return false }),
       releaseExpression().catch(error => console.warn('vts.release_expression', owned?.file, String(error))),
     ])
-    releaseUnconfirmed = !mouthReset || !!owned || activationUnconfirmed
+    releaseUnconfirmed = (mouthReset === undefined ? releaseUnconfirmed : !mouthReset) || !!owned || activationUnconfirmed
     if (parking && !releaseUnconfirmed && !shutdown.signal.aborted) {
       releaseUnconfirmed = true
       try { releaseUnconfirmed = !await verifyRest(vts, setup) }
       catch { if (!shutdown.signal.aborted) console.warn('vts.rest_unconfirmed') }
     }
     if (owned && managed && !shutdown.signal.aborted && !parking)
-      interrupted = { ...owned, modelID, expiresAt: performance.now() + recoveryMs }
+      interrupted = { ...owned, modelID, expiresAt: owned.expiresAt ?? performance.now() + recoveryMs }
   }
   return parking && !releaseUnconfirmed
 }

@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { decodeControl } from '../server/StandaloneWSServer'
 import { defaults, loadConfig, loadDotEnv, readPersistedSettings, saveSettings, saveStageState, ttsWorkerPath, writeStageReady, writeTokenFile } from '../server/config'
+import { cudaDirectories } from '../server/config-source.mjs'
 import { baseSettings, makeDummyConfig } from './fixtures'
 
 test('loadDotEnv loads unset keys from .env without overriding existing process.env', async () => {
@@ -209,6 +210,30 @@ test('loadConfig validates room and voiceId at the disk boundary', async t => {
     await writeFile(path, JSON.stringify({ voiceId: badVoiceId }))
     await assert.rejects(loadConfig(path), /config\.voiceId/u)
   }
+})
+
+test('CUDA discovery keeps explicit and bundled paths ahead of local Windows installs', t => {
+  const keys = ['LIVE2D_CUDA_BIN', 'CUDA_PATH_V12_8', 'ProgramFiles', 'CUDA_PATH']
+  for (const key of keys) {
+    const old = process.env[key]
+    t.after(() => {
+      if (old === undefined) delete process.env[key]
+      else process.env[key] = old
+    })
+  }
+  process.env.LIVE2D_CUDA_BIN = 'override'
+  process.env.CUDA_PATH_V12_8 = 'C:/v12.8'
+  process.env.ProgramFiles = 'C:/Programs'
+  process.env.CUDA_PATH = 'C:/other'
+  const priority = ['override', 'configured', 'dependencies/cuda-12.8/bin']
+  assert.deepEqual(cudaDirectories('configured'), process.platform === 'win32' ? [
+    ...priority, join('C:/v12.8', 'bin'), join('C:/Programs', 'NVIDIA GPU Computing Toolkit/CUDA/v12.8/bin'),
+    join('C:/other', 'bin'),
+  ] : priority)
+  delete process.env.ProgramFiles
+  process.env.CUDA_PATH_V12_8 = '//server/share'
+  process.env.CUDA_PATH = 'relative'
+  assert.deepEqual(cudaDirectories('configured'), priority)
 })
 
 test('ttsWorkerPath safely skips missing or inaccessible directories', async t => {

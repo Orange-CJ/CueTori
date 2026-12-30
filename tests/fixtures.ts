@@ -31,7 +31,10 @@ export const baseSettings: Settings = {
 }
 
 export function makeEvent(overrides: Partial<WorldEvent> = {}): WorldEvent {
+  // Legacy test inputs specify only a label. Real adapters provide the structured gift.
+  const gift = overrides.tags?.includes('gift') && overrides.text?.match(/^送出 (.+) ×(\d+)$/u)
   return {
+    ...(gift && { gift: { room: '12345', name: gift[1], count: Number(gift[2]) } }),
     source: 'bilibili',
     id: `ev-${Math.random().toString(36).slice(2)}`,
     ts: Date.now(),

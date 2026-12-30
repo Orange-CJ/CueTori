@@ -1,3 +1,5 @@
+import { t } from '../locale'
+import { operatorError } from '../operatorText'
 import type { ReactNode } from 'react'
 import { useState } from 'react'
 import { Check, AlertCircle, CheckCircle2, ChevronDown, Loader2 } from 'lucide-react'
@@ -139,7 +141,7 @@ export function StudioSlider({
       <div className="flex items-center justify-between gap-2">
         <span
           className="text-slate-300 group-hover:text-slate-100 transition-colors select-none"
-          title={defaultValue !== undefined ? `双击重置默认值 (${defaultValue})` : undefined}
+          title={defaultValue !== undefined ? t(`双击重置默认值 (${defaultValue})`, `Double-click to reset (${defaultValue})`) : undefined}
           onDoubleClick={() => {
             if (defaultValue !== undefined) onChange(defaultValue)
           }}
@@ -283,7 +285,7 @@ export function AckBanner({ ack }: { ack: AckState | null }) {
       {ack.tone === 'ok' && <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />}
       {ack.tone === 'err' && <AlertCircle className="w-3.5 h-3.5 shrink-0" />}
       {ack.tone === 'pending' && <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />}
-      <span className="min-w-0 break-words">{ack.text}</span>
+      <span className="min-w-0 break-words">{operatorError(ack.text)}</span>
     </div>
   )
 }

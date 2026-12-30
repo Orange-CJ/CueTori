@@ -30,11 +30,13 @@ ol { padding: 0; list-style: none }
 }
 .top, .actions, .brand, .scene-top, .name, .status, .transport, .audio, .chat header, .chat h2,
 .foot, .foot > span, .guide header, .guide footer { display: flex; align-items: center }
-.top { margin-bottom: clamp(16px, 3vh, 32px) }
+.top { flex-wrap: wrap; row-gap: 12px; margin-bottom: clamp(16px, 3vh, 32px) }
 .brand { font-size: 25px; line-height: 1; font-weight: 750; letter-spacing: -.9px; gap: 8px }
 .brand img { width: 42px; height: 42px }
 h1 { border-left: 1px solid #d9d8e8; color: #686681; font-size: 16px; letter-spacing: 1px; font-weight: 500; padding-left: 19px; margin-left: 21px }
-.actions { margin-left: auto; gap: 14px }
+.actions { flex-wrap: wrap; margin-left: auto; gap: 10px }
+.language { margin-left: auto; flex-shrink: 0 }
+.guide header .icon { flex-shrink: 0 }
 .secondary, .studio, .primary { height: 42px; padding: 0 16px; border-radius: 12px; font-size: 14px; font-weight: 600; white-space: nowrap }
 .secondary { background: #fff; border: 1px solid #deddec; color: #53516d }
 .secondary:hover { background: #f3f1ff; color: var(--brand); border-color: #d5cef9 }
@@ -48,7 +50,7 @@ main { display: grid; grid-template-columns: minmax(0, 1.9fr) minmax(304px, 1fr)
   box-shadow: 0 4px 12px #35325c06, 0 14px 36px #38306306;
   overflow: hidden;
 }
-.stage-panel { display: grid; grid-template-rows: 1fr auto }
+.stage-panel { min-width: 0; display: grid; grid-template-rows: 1fr auto }
 .scene {
   position: relative;
   isolation: isolate;
@@ -98,7 +100,8 @@ main { display: grid; grid-template-columns: minmax(0, 1.9fr) minmax(304px, 1fr)
 @keyframes dot { 45%,100% { transform: translateY(-4px) } }
 .caption { bottom: 5%; width: 100%; padding: 0 4%; text-align: center; pointer-events: none }
 .caption span { display: inline-block; color: #fff; padding: 11px 24px; font-weight: 600; line-height: 1.5; font-size: clamp(16px,1.55vw,23px); letter-spacing: .5px; border-radius: 16px; background: #30294bf2; box-shadow: 0 6px 14px #5748791c }
-.transport { padding: 19px 22px; gap: 12px; border-top: 1px solid #efecfa }
+.caption small { display: block; margin-bottom: 3px; color: #e0ddf4; font-size: .85em; font-weight: 500 }
+.transport { flex-wrap: wrap; padding: 19px 22px; gap: 12px; border-top: 1px solid #efecfa }
 .primary { color: white; background: var(--brand); box-shadow: 0 4px 10px #503ed42b; min-width: 128px }
 .primary:hover { background: #5540ca }
 .primary.stop { background: #4e436e }
@@ -140,6 +143,7 @@ button:is(:hover,[aria-pressed=true]) .trigger { color: var(--brand) }
 [aria-pressed=true] .trigger svg { width: 20px }
 .foot { margin: 19px 4px 0; justify-content: space-between; color: var(--muted); font-size: 12px }
 .foot > span { gap: 7px }
+.foot .keys { white-space: nowrap; margin-left: 10px }
 .foot svg { width: 16px; height: 16px; flex-shrink: 0 }
 kbd { font: 12px "Segoe UI", sans-serif; background: white; border: 1px solid #e3e1ee; border-bottom-width: 2px; border-radius: 6px; padding: 1px 6px }
 dialog { padding: 0; border: 0; color: inherit; box-shadow: 0 24px 120px #27204740; width: min(590px, 94vw); border-radius: 24px }
@@ -209,7 +213,7 @@ ol + .voice-source { margin-top: 14px }
 .try-voice > svg { width: 32px; height: 32px; color: var(--brand) }
 .try-voice strong { font-size: 17px }
 .try-voice p { font-size: 13px }
-.voice-setup footer p { flex: 1; display: flex; align-items: center; gap: 6px; font-size: 13px }
+.voice-setup footer p { flex: 1; min-width: 100px; overflow-wrap: anywhere; display: flex; align-items: center; gap: 6px; font-size: 13px }
 .voice-setup .failure { color: #ab3328 }
 .voice-setup footer p svg { width: 16px; height: 16px; flex: none; animation: busy 1s linear infinite }
 .voice-setup .back { white-space: nowrap; gap: 2px; font-size: 14px; color: var(--muted) }
@@ -234,7 +238,8 @@ ol + .voice-source { margin-top: 14px }
 @media (max-width: 990px) {
   main { gap: 14px }
   .transport { padding: 14px; gap: 9px }
-  .transport .primary { min-width: 110px }
+  .transport .primary { min-width: 100px }
+  .actions button, .transport button { padding-inline: 10px; gap: 5px }
   .chat { padding-inline: 9px }
   .chat button { gap: 9px }
   .avatar { width: 34px; height: 34px; font-size: 14px }
@@ -263,7 +268,12 @@ ol + .voice-source { margin-top: 14px }
   .caption span { padding: 9px 15px; font-size: 15px }
   .foot { margin: 12px 3px 4px; line-height: 1.6 }
   .guide :is(header,footer,.guide-body) { padding: 14px 16px }
-  .guide footer { flex-wrap: wrap; gap: 10px }
+  .guide footer, .steps { flex-wrap: wrap; gap: 10px }
+  .steps span + span::before { display: none }
+  .guide header { gap: 8px }
+  .guide h2 { font-size: 17px }
+  .actions { justify-content: flex-end }
+  .audio { padding-block: 0 }
 }
 @media (max-width: 365px) {
   .next svg { display: none }

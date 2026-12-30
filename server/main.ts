@@ -16,28 +16,27 @@ import {
   loadMemory,
   writeStageReady,
 } from './config'
-import { parseLaunchArgs, portableDataDir } from './config-source.mjs'
+import { parseLaunchArgs, portableDataDir, usesBlivechat } from './config-source.mjs'
 import { modelAssetRoots, validateModelAssets } from './modelAssets'
 import { readNativeStage } from './nativeStage'
 import { decodeControl, StandaloneWSServer } from './StandaloneWSServer'
 import { Metrics } from './Metrics'
 import { kernelGraceMs, shutdownMs } from '../contracts/shutdown.mjs'
-import { ContextManager } from './ContextManager'
 import { MemoryWriter } from './MemoryWriter'
 import { makeSummarizer } from './LLMStreamWorker'
 import { makeLlmEndpoint, llmApiKey, llmToolsEnabled } from './LlmEndpoint'
 import { CosyEngine } from './CosyEngine'
 import { DeviceSink } from './DeviceSink'
-import { Window } from './Window'
-import { normalizePluginChat, Recorder } from './DanmakuClient'
+import { Recorder } from './DanmakuClient'
+import { normalizePluginChat } from './input/published'
 import { DanmakuInputManager } from './DanmakuInputManager'
 import { BliveChatHostManager, resolveBliveChatExecutable } from './BliveChatHostManager'
 import { AuditSession } from './AuditSession'
-import { TurnCoordinator } from './TurnCoordinator'
+import { createTurnSession, type TurnRuntime } from './TurnRuntime'
 import { Astra } from './Astra'
 import { loadAstraControl } from './AstraControl'
 import { PluginHost } from './PluginHost'
-import { ExternalEvents, externalTokens } from './ExternalEvents'
+import { ExternalEvents, externalRevocations, externalTokens } from './ExternalEvents'
 
 const { options, explicitPort, danmakuSource, speed, nativeStart } = parseLaunchArgs(process.argv.slice(2))
 const demoEnabled = options.has('--demo')
@@ -80,8 +79,10 @@ const metrics = new Metrics()
 
 const modelRoots = modelAssetRoots(dev)
 await loadDotEnv()
-const eventTokens = replay === null ? externalTokens(process.env.VTUBER_EVENT_TOKENS) : new Map<string, Buffer>()
-const config = await loadConfig(options.get('--config'), explicitPort)
+const eventTokens = replay === null ? externalTokens(
+  process.env.VTUBER_EVENT_TOKENS, process.env.VTUBER_EVENT_TOKENS_V2, process.env.VTUBER_EVENT_SOURCES_V2,
+) : null
+const config = await loadConfig(options.get('--config'), explicitPort, danmakuSource)
 if (manifest) {
   const { verifyRuntime } = await import('./acceptanceManifest')
   const check = await verifyRuntime(manifest, config.ttsExecutable)
@@ -101,11 +102,11 @@ const llmKey = llmApiKey(config)
 if (!llmKey) metrics.faults.add('llm_http')
 
 let initialSettings: Settings = defaults(config)
-let settingsMigrated = false
+let migratedSettings: Settings | undefined
 try {
   const loaded = await readPersistedSettings(runtimeDirectory, initialSettings, decodeControl)
   initialSettings = loaded.settings
-  settingsMigrated = loaded.migrated
+  if (loaded.migrated) migratedSettings = loaded.settings
 } catch (error) {
   metrics.setFaultSource('config_io', 'settings_load')
   console.error('settings.load', String(error))
@@ -138,7 +139,8 @@ if (initialStageState.modelUrl) {
 }
 
 const voices = [config.voiceId, ...(config.cosyVoices ?? []).map(voice => voice.id)]
-if (!voices.includes(initialSettings.voice)) initialSettings.voice = config.voiceId
+// A voice missing from this configuration is a runtime fallback only.
+if (!voices.includes(initialSettings.voice)) initialSettings = { ...initialSettings, voice: config.voiceId }
 
 const token = generateToken()
 const attachToken = generateToken()
@@ -148,23 +150,20 @@ const audit = new AuditSession(options.has('--demo-audit'), runtimeDirectory)
 const memory = new MemoryWriter(state => saveMemory(state, runtimeDirectory), metrics)
 
 const summarize = llmKey ? makeSummarizer(llmKey, llmEndpoint, () => coordinator.currentSettings, shutdown.signal) : null
-const context = new ContextManager(summarize, memory.schedule, {
-  enabled: initialSettings.viewerProfilesEnabled ?? config.viewerProfilesEnabled,
-  ttlDays: config.viewerProfileTtlDays,
-  persistHistory: true,
-}, shutdown.signal, dirty => hub?.publish({ type: 'memory_dirty', ...dirty }, 'operator'))
 
 const tts = new CosyEngine(config, metrics, event => audit.observe('tts', event))
 
-const device = new DeviceSink(
+const device: DeviceSink = new DeviceSink(
   config,
   metrics,
   (event, audience) => coordinator.emit(event, audience),
   event => audit.observe('device', event),
   audit.renderTapPath,
   {
-    onWorkerReady: (pid, count) => audit.onDeviceWorkerReady(pid, count),
-    onSameEmotionStart: (id, index, ts) => coordinator.notePlayback(id, ts, index),
+    onWorkerReady: (pid, count) => {
+      pluginHost?.audioReady()
+      audit.onDeviceWorkerReady(pid, count)
+    },
   }
 )
 
@@ -180,12 +179,10 @@ if (danmakuSource !== undefined) {
 }
 
 let recorder: Recorder | null = null
-let window!: Window
 let hub: StandaloneWSServer | null = null
-const acceptEvent = (event: WorldEvent): void => {
-  if (!shutdown.signal.aborted) window.accept(event)
-}
-const blivechatHost = new BliveChatHostManager({
+const acceptEvent = (event: WorldEvent): void => turns.accept(event)
+// Keep explicit manual access to an external host on a separate port.
+const blivechatHost = replay !== null || config.blivechatPort === config.port ? null : new BliveChatHostManager({
   executablePath: resolveBliveChatExecutable(config.blivechatExecutable, blivechatConfigPath),
   port: config.blivechatPort,
   runtimeDirectory,
@@ -198,11 +195,15 @@ const inputManager = new DanmakuInputManager({
   get recorder() { return recorder },
   onEvent: acceptEvent,
   onRevoke: ids => {
-    coordinator.revokeEvents(ids)
-    void memory.force()
+    const { rejected, needsSave } = coordinator.revokeEvents(ids)
+    if (rejected.size) {
+      metrics.count('sc.revoke_rejected', rejected.size)
+      console.error(JSON.stringify({ type: 'sc.revoke_rejected', reason: 'capacity', count: rejected.size }))
+    }
+    if (needsSave) void memory.force()
   },
   blivechatConfigPath,
-  replay,
+  replay: replay && { ...replay, signal: shutdown.signal },
 })
 metrics.readDanmakuState = () => inputManager.state
 
@@ -211,6 +212,7 @@ const astraControl = replay === null ? await loadAstraControl(runtimeDirectory, 
 }) : undefined
 const astraConfig = astraControl?.config
 const pluginHost = replay !== null && pluginsConfig === undefined ? null : await PluginHost.load(pluginsConfig, runtimeDirectory, {
+  includeBuiltins: options.has('--with-builtin-plugins'),
   astraEnabled: !!astraConfig,
   python: config.python,
   getToolBlock: () => {
@@ -227,19 +229,26 @@ const pluginHost = replay !== null && pluginsConfig === undefined ? null : await
     return null
   },
   getStagePlayback: () => hub!.stagePlaybackSnapshot(),
+  isPlaying: () => device.playing,
   isAudioReady: () => tts.ready && device.ready,
   count: name => metrics.count(name),
   sample: (name, ms) => metrics.sample(name, ms),
 })
 
-if (pluginHost) tts.onGpuBusy = busy => pluginHost.pauseVision(busy)
+if (pluginHost) {
+  device.onPlaybackChange = () => pluginHost.playbackChanged()
+  tts.onGpuBusy = busy => {
+    pluginHost.pauseVision(busy)
+    if (!busy) pluginHost.audioReady()
+  }
+}
 const astra = astraConfig && pluginHost ? new Astra(astraConfig, (pair, signal) => pluginHost.gameFrames(pair, signal),
   name => metrics.count(name), state => {
     if (state === 'ready' || state === 'fallback' || state === 'quota') coordinator.providerChanged()
     else coordinator.publishOperatorStatus()
   }) : undefined
 
-const coordinator: TurnCoordinator = new TurnCoordinator({
+const turns = createTurnSession({
   replyProvider: astra,
   getAstraStatus: astraControl && (() => astraControl.status(astra)),
   controlAstra: astraControl && (frame => astraControl.control(
@@ -248,21 +257,28 @@ const coordinator: TurnCoordinator = new TurnCoordinator({
   getLlmKey: () => llmKey,
   runtimeDirectory,
   metrics,
-  context,
+  summarize, memory,
+  profiles: {
+    enabled: initialSettings.viewerProfilesEnabled ?? config.viewerProfilesEnabled,
+    ttlDays: config.viewerProfileTtlDays, persistHistory: true,
+  },
+  onMemoryChange: dirty => hub?.publish({ type: 'memory_dirty', ...dirty }, 'operator'),
+  // Built-ins never subscribe to raw viewer events.
+  beforeEvent: pluginsConfig !== undefined && pluginHost
+    ? (event, signal) => pluginHost.beforeEvent(event, config, replay !== null, signal, externalEvents?.allowRewrite(event))
+    : undefined,
   plugins: replay === null ? pluginHost : null,
-  flushMemory: memory.flush,
   tts,
   device,
   voices,
   initialSettings,
   initialStageState,
-  shutdownSignal: shutdown.signal,
   observe: audit.observe,
   auditDirectory: audit.directory,
   validateModelUrl: url => validateModelAssets(url, modelRoots),
   switchDanmakuSource: replay !== null ? undefined : source => inputManager.switchTo(source),
   controlBlivechatHost:
-    replay !== null
+    !blivechatHost
       ? undefined
       : async action => {
           if (action === 'start') {
@@ -274,19 +290,17 @@ const coordinator: TurnCoordinator = new TurnCoordinator({
           const outcome = await blivechatHost.stop()
           return outcome === 'already_stopped' ? 'BliveChat 当前未运行' : '已停止 BliveChat 进程树'
         },
-})
+}, shutdown)
+const coordinator: TurnRuntime = turns.coordinator
 
 metrics.traces.snapshot = () => ({
   pending: coordinator.pendingCount, llm: coordinator.llmState, ttsReady: tts.ready,
   deviceReady: device.ready, bufferedMs: device.bufferedMs, underruns: metrics.counters.get('audio.underrun') ?? 0,
 })
 
-// Built-ins never subscribe to raw viewer events.
-const eventPlugins = pluginsConfig === undefined ? null : pluginHost
-window = new Window(
-  metrics, coordinator.schedule, coordinator.canTriggerFiller, context.isEventRevoked,
-  eventPlugins ? (event, signal) => eventPlugins.beforeEvent(event, config, replay !== null, signal) : undefined,
-)
+const { context } = coordinator
+const externalEvents: ExternalEvents | null = eventTokens?.size
+  ? new ExternalEvents(eventTokens, config, acceptEvent, externalRevocations(coordinator)) : null
 const ttsLabel = 'CosyVoice3 GGUF · 24k→48k FIR'
 hub = new StandaloneWSServer({
   settings: initialSettings,
@@ -303,7 +317,7 @@ hub = new StandaloneWSServer({
   getMemoryDirty: () => context.getDirtyPayload(),
   getOperatorStatus: () => coordinator.operatorStatus,
   pluginHost,
-  externalEvents: eventTokens.size ? new ExternalEvents(eventTokens, config, acceptEvent) : null,
+  externalEvents,
   getDiagnostics: () => {
     const source = inputManager.source
     const drops = Object.fromEntries([...metrics.counters].filter(([name]) =>
@@ -324,10 +338,10 @@ hub = new StandaloneWSServer({
   desktopToken: attachToken,
   dev,
   blivechatAvailable: inputManager.blivechatAvailable,
-  blivechatHost: blivechatHost.status,
+  blivechatHost: blivechatHost?.status,
   onStageEvent: pluginHost?.publishStage,
 })
-coordinator.attach(hub, window)
+turns.start(hub)
 
 async function close(): Promise<void> {
   if (closing) return
@@ -368,13 +382,11 @@ async function close(): Promise<void> {
     }
   }
   try {
-    shutdown.abort()
-    window.close()
-    coordinator.close()
+    turns.stop()
     const activeHub = hub
     const drained = activeHub === null ? Promise.resolve() : clean('hub.drain', () => activeHub.drainControlWrites())
     const pluginsClosed = pluginHost === null ? Promise.resolve() : drained.then(() => clean('plugins', () => pluginHost.close()))
-    const blivechatClosed = clean('blivechat', () => blivechatHost.close())
+    const blivechatClosed = blivechatHost && clean('blivechat', () => blivechatHost.close())
     const rendererClosed = vts && clean('vts', async () => {
       if (await vts.close() !== 'unconfirmed') return
       console.warn('vts.release_unconfirmed', '请在 VTS 中检查嘴部和映射表情')
@@ -413,6 +425,7 @@ async function close(): Promise<void> {
   } finally {
     await clean('memory.drain', async () => {
       if (!await memory.drain()) process.exitCode = 1
+      if (externalEvents?.hasPendingRevocations) throw new Error('External message revocations still pending')
     })
     await clean('recap', () => metrics.recap.close())
     runtimeLock.close()
@@ -433,8 +446,8 @@ try {
   signal.throwIfAborted()
   await metrics.recap.open(runtimeDirectory, replay !== null)
   signal.throwIfAborted()
-  if (settingsMigrated && coordinator.currentSettings.revision === initialSettings.revision) {
-    await saveSettings(coordinator.currentSettings, runtimeDirectory).then(
+  if (migratedSettings && coordinator.currentSettings.revision === migratedSettings.revision) {
+    await saveSettings(migratedSettings, runtimeDirectory).then(
       () => metrics.clearFaultSource('config_io', 'settings_load'),
       error => console.error('settings.migrate', String(error))
     )
@@ -448,7 +461,7 @@ try {
   signal.throwIfAborted()
   await writeTokenFile(runtimeDirectory, 'desktop-token', attachToken)
   signal.throwIfAborted()
-  void blivechatHost.refreshProbe()
+  if (usesBlivechat(config, danmakuSource)) void blivechatHost?.refreshProbe()
   context.resumePendingSummary()
   hub.setTokensReady(true)
   if (vts && managed && process.send) {
@@ -458,7 +471,7 @@ try {
           !('id' in command) || typeof command.id !== 'number' || !Number.isSafeInteger(command.id) ||
           !('action' in command) || (command.action !== 'prepare' && command.action !== 'resume' && command.action !== 'check') || closing) return
       const id = command.id
-      void vts.changeModel(command.action, coordinator).catch(() => {
+      void vts.changeModel(command.action, () => coordinator.holdSpeech()).catch(() => {
         console.error('vts.change_failed')
         return 'lost'
       }).then(result => {

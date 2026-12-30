@@ -1,6 +1,6 @@
 import type { Settings, StreamEvent } from '../contracts/index'
 import type { LlmEndpoint } from './LlmEndpoint'
-import { toolSchema, type CompletionMessage } from './PluginTools'
+import { toolSchema, type CompletionMessage } from './ModelTools'
 import { check, count, nativeUsage, providerError, record, splitMessages, type NativeContext } from './NativeStream'
 
 export function responsesRequest(endpoint: LlmEndpoint, settings: Readonly<Settings>,

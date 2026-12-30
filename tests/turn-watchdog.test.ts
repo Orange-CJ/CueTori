@@ -4,7 +4,7 @@ import { EventEmitter, once } from 'node:events'
 import { type ServerResponse } from 'node:http'
 import { timing } from '../contracts/index'
 import { Metrics } from '../server/Metrics'
-import type { RequestTrace } from '../server/LLMStreamWorker'
+import type { RequestProgress } from '../server/types'
 import { TurnWatchdog } from '../server/TurnWatchdog'
 import { makeEvent } from './fixtures'
 import { writeDelta, finishStream } from './fixtures/sse'
@@ -142,9 +142,9 @@ function setupWatchdogScenario(t: TestContext, backpressureMs: (now: number) => 
   t.after(() => watchdog.stop())
   return {
     watchdog, metrics, abort, trace,
-    traceAt(at: number, event: RequestTrace) {
+    traceAt(at: number, event: RequestProgress) {
       now = at
-      watchdog.trace(event, now)
+      watchdog.progress(event, now)
     },
     token(at: number, type: 'reasoning' | 'text') {
       now = at

@@ -1,5 +1,5 @@
 import type { AudioChunk, EmotionTag } from '../contracts/index'
-import { ARTIFACT_RATE, CosyArtifactFilter } from './CosyArtifactFilter'
+import type { SegmentFilter } from './types'
 
 export const DEFAULT_TARGET_RMS_DBFS = -28.5
 export const DEFAULT_EMOTION_GAIN_DB: Readonly<Record<EmotionTag, number>> = {
@@ -36,6 +36,7 @@ export interface LoudnessOptions {
   tameAccents?: boolean
   /** Shared only across consecutive segments of the same emotion. */
   pauseSmoother?: PauseSmoother
+  createSegmentFilter?: () => SegmentFilter
 }
 
 const ABS_GATE_ENERGY = 10 ** (-40 / 10)
@@ -437,13 +438,13 @@ export async function* normalizeAudioChunks(
   const trimmedGain = (gain: number, trim: number) =>
     trim === 1 ? gain : Math.max(Math.min(minGain, gain), Math.min(maxGain, gain * trim))
 
-  // Pause history can span same-emotion segments. The artifact detector cannot.
-  const artifacts = options.pauseSmoother ? new CosyArtifactFilter() : undefined
+  // Pause history can span segments. Each enabled segment gets its own output filter.
+  const filter = options.createSegmentFilter?.()
   const smooth = (chunk: AudioChunk, samples: Float32Array) => {
     // A deadline can release a prefix too short to justify any gain increase.
     const limit = emittedSamples - samples.length < partialUntil ? 1 : maxGain
     const smoothed = options.pauseSmoother?.process(samples, chunk, targetRms, limit, knee, span) ?? samples
-    return { ...chunk, samples: artifacts && chunk.sampleRate === ARTIFACT_RATE ? artifacts.process(smoothed, samples) : smoothed }
+    return { ...chunk, samples: filter ? filter(smoothed, samples, chunk.sampleRate) : smoothed }
   }
   const renderChunk = (chunk: AudioChunk, startGain: number, endGain: number, rampSamples = chunk.samples.length): AudioChunk => {
     const startSample = emittedSamples

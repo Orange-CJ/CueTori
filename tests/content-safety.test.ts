@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { basicReplyWords } from '../contracts/wire'
+import { basicReplyWords } from '../contracts/replyWords'
 import { loadConfig } from '../server/config'
 import { compactForSafety, ContentSafetyFilter } from '../server/ContentSafety'
 

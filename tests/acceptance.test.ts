@@ -3,11 +3,12 @@ import assert from 'node:assert/strict'
 import { createServer, type ServerResponse } from 'node:http'
 import { copyFile, mkdtemp, rm, readFile, readdir, writeFile, mkdir, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, dirname } from 'node:path'
+import { join, dirname, relative } from 'node:path'
 import { audioFormat, type Sentence } from '../contracts/index'
 import { makeDummyConfig } from './fixtures'
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { PlaybackSession } from '../server/PlaybackSession'
 import { TTSPipeline } from '../server/TTSPipeline'
 import {
   runFaultsAcceptance,
@@ -20,6 +21,55 @@ import { cacheStability, recordCacheUsage } from '../server/acceptanceSoak'
 import { isLoopbackEndpoint, runDoctor } from '../server/acceptanceRuntime'
 import { snapshotRuntime, verifyRuntime } from '../server/acceptanceManifest'
 import { checkZipMembers, portableConfigSha256, portableConfigText, portableVersion } from '../tools/portable-release.mjs'
+
+test('turn core type-checks without application or adapter sources', async () => {
+  const ts = (await import('typescript')).default
+  const { config } = ts.readConfigFile('tsconfig.json', ts.sys.readFile)
+  const { options } = ts.parseJsonConfigFileContent(config, ts.sys, process.cwd())
+  options.skipLibCheck = false
+  // The shared emotion tables include an .mjs module.
+  options.allowJs = true
+  options.checkJs = true
+  options.noUncheckedSideEffectImports = true
+  const roots = new Set([
+    'ChatAllocation', 'ContentSafety', 'ContextManager', 'defaultPersona', 'InputRegistry', 'LoudnessNormalizer',
+    'PlaybackSession', 'ReplyCandidates', 'ReplyQueue', 'SentenceStream', 'Summary', 'SummaryFilter',
+    'TTSPipeline', 'TurnCoordinator', 'TurnTextStream', 'TurnWatchdog', 'types', 'Window',
+  ].map(name => 'server/' + name + '.ts'))
+  // Exclude alone still resolves type-only and transitive imports of the excluded files.
+  const allowed = (file: string) => {
+    const path = relative(process.cwd(), file).replaceAll('\\', '/')
+    return roots.has(path) || /^(contracts|server\/(turn|memory)|node_modules)\//.test(path) || path === 'package.json'
+  }
+  const host = ts.createCompilerHost(options)
+  host.fileExists = file => allowed(file) && ts.sys.fileExists(file)
+  host.readFile = file => allowed(file) ? ts.sys.readFile(file) : undefined
+  const program = ts.createProgram([...roots], options, host)
+  const errors = ts.getPreEmitDiagnostics(program)
+  assert.equal(errors.length, 0, ts.formatDiagnostics(errors, host))
+  const checker = program.getTypeChecker()
+  for (const file of program.getSourceFiles()) {
+    if (file.isDeclarationFile) continue
+    assert.ok(allowed(file.fileName), file.fileName)
+    for (const dep of ts.preProcessFile(file.text, true, true).importedFiles) {
+      assert.match(dep.fileName, /^(?:\.\.?\/|node:(crypto|events)$)/, file.fileName)
+      assert.ok(!dep.fileName.split('/').includes('node_modules'), dep.fileName)
+    }
+    // Check actual globals, not comments or local methods such as PauseSmoother.process.
+    const visit = (node: import('typescript').Node) => {
+      const key = ts.isStringLiteralLike(node) && ts.isElementAccessExpression(node.parent)
+      if ((ts.isIdentifier(node) || key) && /^(process|require|fetch)$/.test(node.text)) {
+        const symbol = ts.isShorthandPropertyAssignment(node.parent)
+          ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node)
+        assert.ok(!symbol?.declarations?.some(d => d.getSourceFile().isDeclarationFile), file.fileName)
+      }
+      if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword)
+        assert.ok(ts.isStringLiteralLike(node.arguments[0]), file.fileName)
+      ts.forEachChild(node, visit)
+    }
+    visit(file)
+  }
+})
 
 test('portable configuration matches the reviewed example after staging', async () => {
   const config = JSON.parse(await readFile('config.example.json', 'utf8'))
@@ -509,6 +559,32 @@ test('doctor inspects the selected Windows worker and its runtime DLL path witho
   }
 })
 
+test('inspect requires both the injected completion and HTTP default on the coordinator', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'cuetori-inspect-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  for (const path of [
+    'server/main.ts', 'server/TurnCoordinator.ts', 'server/turn/LiveReply.ts', 'server/turn/ReplyModel.ts',
+    'web/src/Live2DHost.ts', 'web/src/main.ts', 'web/src/stageEntry.ts', 'web/src/components/ControlCenter.tsx',
+    'contracts/index.ts',
+  ]) {
+    await mkdir(join(root, dirname(path)), { recursive: true })
+    await copyFile(path, join(root, path))
+  }
+  for (const binding of ['httpCompletion()', 'input.completion', 'input.completion ?? httpCompletion']) {
+    await writeFile(join(root, 'server/TurnRuntime.ts'), `
+      class TurnRuntime extends TurnCoordinator {
+        constructor(input) {
+          const unused = { completion: input.completion ?? httpCompletion() }
+          super({ completion: ${binding} })
+        }
+      }`)
+    const report = await runInspectAcceptance(root)
+    assert.equal(report.status, 'FAIL', binding)
+    assert.equal((report.observed.checks as { llm: boolean }).llm, false, binding)
+    assert.equal(report.observed.manualReviewPending, false, binding)
+  }
+})
+
 test('P3-4: accept.mjs inspects honestly as INCOMPLETE, covers open(target), routes --live, and drills faults', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'vtuber-p3-accept-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
@@ -581,7 +657,7 @@ test('P3-4: accept.mjs inspects honestly as INCOMPLETE, covers open(target), rou
         }, 400)
         req.on('close', () => clearTimeout(timer))
       } else {
-        res.write('data: {"choices":[{"delta":{"content":"链路正常！"},"finish_reason":null}]}\n\n')
+        res.write('data: {"choices":[{"delta":{"content":"[emotion:sad]现在播报第二段内容。"},"finish_reason":null}]}\n\n')
         res.end('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
       }
     })
@@ -600,7 +676,11 @@ test('P3-4: accept.mjs inspects honestly as INCOMPLETE, covers open(target), rou
   const prevKey = process.env.DEEPSEEK_API_KEY
   process.env.DEEPSEEK_API_KEY = 'test-live-routing'
   try {
+    const played = t.mock.method(PlaybackSession.prototype, 'played')
     const liveLatency = await runLatencyAcceptance({ eligible: 2, cold: 1, live: true, configPath: liveCfgPath })
+    // One cold and two warm replies precede the separate preemption slice.
+    const starts = played.mock.calls.slice(0, 6).map(call => call.arguments[1])
+    assert.deepEqual(starts, [0, 1, 0, 1, 0, 1])
     assert.equal(liveLatency.status, 'INCOMPLETE')
     assert.equal((liveLatency.observed as any).mode, 'live-llm-replay-audio')
     assert.equal((liveLatency.observed as any).orchestrationOk, true)

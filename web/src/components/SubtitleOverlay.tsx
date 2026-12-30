@@ -1,3 +1,4 @@
+import { t } from '../locale'
 import { useEffect, useRef, useSyncExternalStore } from 'react'
 import { GripHorizontal } from 'lucide-react'
 import type { SubtitleStore } from '../state/subtitleStore'
@@ -32,7 +33,7 @@ export function SubtitleOverlay({
   }, [state.id, state.text])
 
   const displayText =
-    state.text || (preview ? '你好呀～这是独立透明字幕源预览效果，可以在 OBS 里单独缩放和排版。' : '')
+    state.text || (preview ? t('你好呀～这是独立透明字幕源预览效果，可以在 OBS 里单独缩放和排版。', 'Hi! This is a preview of the transparent subtitle source. You can resize and position it separately in OBS.') : '')
   const isVisible = state.visible || preview
   const isFading = state.fading && !preview
 
@@ -45,7 +46,8 @@ export function SubtitleOverlay({
             <div className="subtitle-drag-chrome absolute top-2.5 left-1/2 -translate-x-1/2 z-20">
               <div className="desktop-drag inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#0d1016]/85 border border-white/15 text-[11px] text-slate-300 backdrop-blur">
                 <GripHorizontal className="w-3.5 h-3.5 text-sky-400" />
-                <span>拖动调整字幕位置</span>
+                <span className="[&:lang(en)]:hidden">拖动调整字幕位置</span>
+                <span className="hidden [&:lang(en)]:inline">Drag to move subtitles</span>
               </div>
             </div>
           </>

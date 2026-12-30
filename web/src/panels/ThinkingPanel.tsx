@@ -1,3 +1,5 @@
+import { t } from '../locale'
+import { operatorLabel } from '../operatorText'
 import { useEffect, useRef, useSyncExternalStore } from 'react'
 import { Brain, Gauge, Save, Terminal } from 'lucide-react'
 import type { Thinking as ThinkingMode } from '../../../contracts/index'
@@ -30,22 +32,22 @@ export function ThinkingPanel({ store }: { store: ThinkingStore }) {
   return (
     <>
       <StudioCard
-        title="深度思考档位"
+        title={t('深度思考档位', 'Reasoning level')}
         icon={<Brain className="w-3.5 h-3.5" />}
-        hint="仅操作员可见推理流，绝不推送至 OBS 直播舞台或独立字幕源。"
+        hint={t('仅操作员可见推理流，绝不推送至 OBS 直播舞台或独立字幕源。', 'Only operators can see reasoning. It stays off the OBS stage and standalone subtitles.')}
       >
         <div className="flex flex-col gap-3">
           <div className="flex flex-col gap-1.5">
-            <span className="text-[11.5px] font-medium text-slate-300">下一轮思考档位</span>
+            <span className="text-[11.5px] font-medium text-slate-300">{t('下一轮思考档位', 'Next turn')}</span>
             <SegmentedControl
-              options={THINKING_OPTIONS}
+              options={THINKING_OPTIONS.map(option => ({ ...option, label: option.value === 'disabled' ? t('关闭', 'Off') : option.label }))}
               value={state.thinking}
               onChange={store.setThinking}
             />
           </div>
 
           <StudioSwitch
-            label="长问题自动升至 low 档"
+            label={t('长问题自动升至 low 档', 'Raise long questions to low automatically')}
             checked={state.longQuestionLow}
             onChange={store.setLongQuestionLow}
           />
@@ -53,7 +55,7 @@ export function ThinkingPanel({ store }: { store: ThinkingStore }) {
           <div className="flex items-center gap-2">
             <StudioButton variant="primary" disabled={state.saveDisabled} onClick={store.save}>
               <Save className="w-3.5 h-3.5" />
-              <span>保存思考设置</span>
+              <span>{t('保存思考设置', 'Save reasoning')}</span>
             </StudioButton>
           </div>
           <AckBanner ack={state.ack} />
@@ -61,11 +63,11 @@ export function ThinkingPanel({ store }: { store: ThinkingStore }) {
       </StudioCard>
 
       <StudioCard
-        title="实时推理流"
+        title={t('实时推理流', 'Live reasoning')}
         icon={<Terminal className="w-3.5 h-3.5" />}
         badge={
           <StatusPill
-            label={state.hasReasoning ? '推理流活跃' : '待机'}
+            label={state.hasReasoning ? t('推理流活跃', 'Receiving') : t('待机', 'Idle')}
             tone={state.hasReasoning ? 'info' : 'muted'}
             pulse={state.hasReasoning}
           />
@@ -76,17 +78,17 @@ export function ThinkingPanel({ store }: { store: ThinkingStore }) {
           aria-live="off"
           className="think-box m-0 max-h-[34vh] min-h-[120px] overflow-auto studio-scroll rounded-lg bg-studio-well border border-white/[0.07] p-3 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-words text-slate-300"
         >
-          {state.reasoningText}
+          {state.hasReasoning ? state.reasoningText : operatorLabel(state.reasoningText)}
         </pre>
       </StudioCard>
 
-      <StudioCard title="最近一轮性能指标" icon={<Gauge className="w-3.5 h-3.5" />}>
+      <StudioCard title={t('最近一轮性能指标', 'Last turn')} icon={<Gauge className="w-3.5 h-3.5" />}>
         <div className="grid grid-cols-2 gap-2">
           {[
-            { label: '首 Token 延迟', value: state.firstTokenMs },
-            { label: '首正文延迟', value: state.firstTextMs },
+            { label: t('首 Token 延迟', 'First token'), value: state.firstTokenMs },
+            { label: t('首正文延迟', 'First text'), value: state.firstTextMs },
             { label: 'Reasoning Tokens', value: state.reasoningTokens },
-            { label: 'Prompt Cache 命中', value: state.cacheHitRate },
+            { label: t('Prompt Cache 命中', 'Prompt cache hit rate'), value: state.cacheHitRate },
           ].map(tile => (
             <div
               key={tile.label}

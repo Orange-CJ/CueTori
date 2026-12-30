@@ -1,3 +1,5 @@
+import { t } from '../../locale'
+import { operatorError, operatorLabel } from '../../operatorText'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Mic } from 'lucide-react'
@@ -164,33 +166,33 @@ export function VoiceInputView({ locked, callAdmin, visible = true }: PluginAdmi
     <Mic size={15} aria-hidden="true" />
     <span role={phase === 'unconfirmed' ? 'alert' : 'status'}><StatusPill tone={phase === 'unconfirmed' ? 'err' : 'warn'}
       pulse={active && !status?.muted && phase === 'held'}
-      label={phase === 'unconfirmed' ? '停止失败，麦克风可能仍在采集' : phase === 'stopping' ? '正在停止监听' : !active ? '正在打开麦克风' :
-        status?.muted ? '语音监听 · 回放避让中' : '语音监听中'} /></span>
+      label={phase === 'unconfirmed' ? t('停止失败，麦克风可能仍在采集', 'Stop failed. The microphone may still be recording.') : phase === 'stopping' ? t('正在停止监听', 'Stopping listener') : !active ? t('正在打开麦克风', 'Opening microphone') :
+        status?.muted ? t('语音监听 · 回放避让中', 'Listening · Ignoring playback') : t('语音监听中', 'Listening')} /></span>
     <button type="button" className="reply-toggle" disabled={phase === 'stopping'}
-      onClick={() => end('cancel')}>{phase === 'unconfirmed' ? '重试停止' : '停止监听'}</button>
+      onClick={() => end('cancel')}>{phase === 'unconfirmed' ? t('重试停止', 'Retry stop') : t('停止监听', 'Stop listening')}</button>
   </div>, header)
   if (!visible) return monitor || null
-  return <>{monitor}<StudioCard title="麦克风与对话" icon={<Mic />} badge={
-    <StatusPill label={active && status?.muted ? '回放避让中' : states[state]}
+  return <>{monitor}<StudioCard title={t('麦克风与对话', 'Mic and chat')} icon={<Mic />} badge={
+    <StatusPill label={active && status?.muted ? t('回放避让中', 'Ignoring playback') : operatorLabel(states[state])}
       tone={state === 'error' ? 'err' : active ? 'warn' : 'muted'} />
   }>
-    <StudioSelect aria-label="输入麦克风" value={selected} disabled={frozen}
+    <StudioSelect aria-label={t('输入麦克风', 'Microphone')} value={selected} disabled={frozen}
       onChange={event => setSelected(event.currentTarget.value)}>
-      <option value="">选择 WASAPI 麦克风</option>
+      <option value="">{t('选择 WASAPI 麦克风', 'Select a WASAPI microphone')}</option>
       {status?.devices.map(d => <option key={d.index} value={d.index}>{d.name} · #{d.index}</option>)}
     </StudioSelect>
     <SegmentedControl<Mode> value={mode} onChange={setMode} options={[
-      { value: 'talk', label: '按键对话', disabled: frozen },
-      { value: 'listen', label: '仅监听', disabled: frozen },
+      { value: 'talk', label: t('按键对话', 'Push to talk'), disabled: frozen },
+      { value: 'listen', label: t('仅监听', 'Listen only'), disabled: frozen },
     ]} />
-    <StudioSelect aria-label={mode === 'talk' ? '按键识别引擎' : '监听识别引擎'}
+    <StudioSelect aria-label={mode === 'talk' ? t('按键识别引擎', 'Push-to-talk engine') : t('监听识别引擎', 'Listening engine')}
       value={enginePending ? '' : engine} disabled={frozen || !!status?.senseVoiceError}
       onChange={event => setPreferred({ ...preferred, [mode]: event.currentTarget.value === 'vosk' ? 'vosk' : 'sensevoice' })}>
-      {enginePending && <option value="">{state === 'loading' ? '正在检查识别引擎…' : '识别引擎不可用'}</option>}
+      {enginePending && <option value="">{state === 'loading' ? t('正在检查识别引擎…', 'Checking recognition engine…') : t('识别引擎不可用', 'Recognition engine unavailable')}</option>}
       <option value="sensevoice" disabled={!!status?.senseVoiceError}>SenseVoice Small · INT8 + VAD</option>
-      <option value="vosk">Vosk Small · 流式</option>
+      <option value="vosk">{t('Vosk Small · 流式', 'Vosk Small · Streaming')}</option>
     </StudioSelect>
-    {status?.senseVoiceError && <p className="plugin-help">{status.senseVoiceError}</p>}
+    {status?.senseVoiceError && <p className="plugin-help">{operatorError(status.senseVoiceError)}</p>}
     {mode === 'talk' ? <>
       <StudioButton variant={holding ? 'danger' : 'primary'} disabled={!ready && !holding}
         className="touch-none select-none" aria-pressed={holding}
@@ -208,18 +210,18 @@ export function VoiceInputView({ locked, callAdmin, visible = true }: PluginAdmi
         }}
         onKeyUp={e => { if (e.code === 'Space') { e.preventDefault(); end('finish') } }}
         onBlur={() => end('cancel')}>
-        {holding ? active ? '松开提交' : '准备中…' : '按住说话'}
+        {holding ? active ? t('松开提交', 'Release to send') : t('准备中…', 'Preparing…') : t('按住说话', 'Hold to talk')}
       </StudioButton>
-      <p className="plugin-help">按住按钮或聚焦后按住空格，显示「正在采集」后说话。松开按普通弹幕提交，Esc 取消，最长 30 秒。</p>
+      <p className="plugin-help">{t('按住按钮或聚焦后按住空格，显示「正在采集」后说话。松开按普通弹幕提交，Esc 取消，最长 30 秒。', 'Hold the button or focus it and hold Space. Speak when Recording appears. Release to send as a regular chat message. Esc cancels. Limit 30 seconds.')}</p>
     </> : <>
       <StudioButton variant={holding ? 'danger' : 'primary'} disabled={phase === 'stopping' || (!ready && !holding)}
-        onClick={() => holding ? end('cancel') : begin()}>{holding ? '停止监听' : '开始监听'}</StudioButton>
-      <p className="plugin-help">{engine === 'sensevoice' ? '连续说话时合并最近四段。' : '只保留最近一句。'}
-        定稿保留 15 秒，仅作回复背景，不触发接话。切换面板或最小化后仍会监听，点击控制台顶部「停止监听」可关闭并清空定稿。</p>
+        onClick={() => holding ? end('cancel') : begin()}>{holding ? t('停止监听', 'Stop listening') : t('开始监听', 'Start listening')}</StudioButton>
+      <p className="plugin-help">{engine === 'sensevoice' ? t('连续说话时合并最近四段。', 'Combines up to four recent segments during continuous speech. ') : t('只保留最近一句。', 'Keeps the latest sentence only. ')}
+        {t('定稿保留 15 秒，仅作回复背景，不触发接话。切换面板或最小化后仍会监听，点击控制台顶部「停止监听」可关闭并清空定稿。', 'Final transcripts provide context for 15 seconds without triggering replies. Listening continues across tabs and when minimized. Select Stop listening at the top to stop and clear transcripts.')}</p>
     </>}
-    {error && <p role="alert" className="studio-error">{error}</p>}
-    {status?.preview && <p className="plugin-help break-words">最近定稿 · {status.preview}</p>}
-    {status?.message && status.message !== error && <p role="status" className={state === 'error' ? 'studio-error' : 'plugin-help'}>{status.message}</p>}
-    <p className="plugin-help">请使用独立麦克风和耳机。角色播放时忽略输入。关闭或刷新控制台会停止采集。原始音频仅本地处理，转写文字可发送给当前回复模型。</p>
+    {error && <p role="alert" className="studio-error">{operatorError(error)}</p>}
+    {status?.preview && <p className="plugin-help break-words">{t('最近定稿 ·', 'Latest transcript ·')} {status.preview}</p>}
+    {status?.message && status.message !== error && <p role="status" className={state === 'error' ? 'studio-error' : 'plugin-help'}>{operatorError(status.message)}</p>}
+    <p className="plugin-help">{t('请使用独立麦克风和耳机。角色播放时忽略输入。关闭或刷新控制台会停止采集。原始音频仅本地处理，转写文字可发送给当前回复模型。', 'Use a separate mic and headphones. Input is ignored during avatar playback. Closing or refreshing the console stops capture. Audio stays local. Transcripts may go to the current reply model.')}</p>
   </StudioCard></>
 }

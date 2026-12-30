@@ -8,8 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { audioFormat, type AudioChunk, type Payload, type Sentence, type ServerPayloads } from '../contracts/index'
 import { ContextManager } from '../server/ContextManager'
-import { TurnCoordinator } from '../server/TurnCoordinator'
-import { Window } from '../server/Window'
+import { TurnRuntime } from '../server/TurnRuntime'
 import { Metrics } from '../server/Metrics'
 import { DeviceSink } from '../server/DeviceSink'
 import { WorkerProcess } from '../server/WorkerProcess'
@@ -31,6 +30,30 @@ test('DeviceSink rejects fractional credit and non-finite device clocks', async 
   }
 })
 
+test('only returned device credit advances a fixed window', async () => {
+  const grants: number[] = []
+  const sink = new DeviceSink(makeDummyConfig(), new Metrics(), () => {}, e => {
+    if (e.type === 'capacity') grants.push(sink['credit'])
+  })
+  const worker = Object.create(WorkerProcess.prototype)
+  worker.send = async () => {}
+  sink['worker'] = worker
+  const grant = (samples: number) => sink['receive'](worker, { type: 'capacity', samples })
+  await sink['receive'](worker, { type: 'ready' })
+  await grant(2)
+  await sink.submit({ samples: new Float32Array(2), sampleRate: 48000 },
+    { id: 'x', index: 0, text: 'x', emotion: 'neutral' }, new AbortController().signal)
+  await grant(1)
+  await grant(1)
+  const progress = sink['lastCreditAt']
+  await grant(0)
+  await sink['receive'](worker, { type: 'ready' })
+  await assert.rejects(grant(1), /invalid device credit/)
+  assert.deepEqual(grants, [2, 1, 2, 2])
+  assert.equal(sink['lastCreditAt'], progress)
+  assert.equal(sink['credit'], 2)
+})
+
 test('tracing includes same-emotion playout and only acknowledges a real cutoff frame', async () => {
   const metrics = new Metrics()
   const event = makeEvent()
@@ -39,12 +62,10 @@ test('tracing includes same-emotion playout and only acknowledges a real cutoff 
   metrics.traces.start(event, id)
   let transitions = 0
   const sink = new DeviceSink(makeDummyConfig(), metrics, frame => {
-    if (frame.type === 'playback_start') {
-      transitions++
-      playback.played(frame.ts, frame.index)
-    }
-  }, undefined, null, { onSameEmotionStart: (_id, index, ts) => playback.played(ts, index) })
-  const playback = new PlaybackSession(id, sink, undefined, metrics.traces)
+    if (frame.type === 'playback_start') transitions++
+  })
+  const playback = new PlaybackSession(id, sink, null, undefined, metrics.traces)
+  sink.bindPlayback((_id, ts, index) => playback.played(ts, index))
   const worker = Object.create(WorkerProcess.prototype)
   worker.send = async () => {}
   sink['worker'] = worker
@@ -63,6 +84,206 @@ test('tracing includes same-emotion playout and only acknowledges a real cutoff 
   await sink['receive'](worker, { type: 'cutoff_done', id })
   await done
   assert.equal(steps.at(-1)?.code, 'cutoff_done')
+})
+
+async function submitSegment(sink: DeviceSink, worker: WorkerProcess, id: string, index = 0) {
+  await sink['receive'](worker, { type: 'capacity', samples: 1 })
+  assert.ok(await sink.submit({ samples: Float32Array.of(0.5), sampleRate: 48000 },
+    { id, index, text: '测试', emotion: 'neutral' }, new AbortController().signal))
+}
+
+test('a pending cutoff owns the gate through ended and settles before observers', async () => {
+  const worker = Object.create(WorkerProcess.prototype)
+  worker.send = async () => {}
+  const events: (string | boolean)[] = []
+  const sink = new DeviceSink(makeDummyConfig(), new Metrics(), e => events.push(e.type), e => {
+    if (e.type === 'cutoff_done') sink['resetState']()
+  })
+  sink['worker'] = worker
+  await sink['receive'](worker, { type: 'ready' })
+  sink.onPlaybackChange = () => events.push(sink.playing)
+  sink.bindPlayback((_id, _ts, index) => events.push('played ' + index))
+  const id = 'race'
+  // Submitted speech can have more than 256 short segments before the first played frame.
+  for (let i = 0; i < 257; i++) await submitSegment(sink, worker, id, i)
+  for (const index of [257, 0, 0])
+    await sink['receive'](worker, { type: 'played', id, index, ts: Date.now(), latencyMs: 0 })
+  const end = sink.end(id)
+  const stop = sink.cutoff(id)
+  await sink['receive'](worker, { type: 'ended', id, ts: Date.now() })
+  assert.equal(await end, false)
+  assert.equal(sink.playing, true)
+  await sink['receive'](worker, { type: 'cutoff_done', id })
+  assert.equal(await stop, true)
+  assert.deepEqual(events, ['played 0', true, 'playback_start', false])
+})
+
+test('a fading first segment still gates input until cutoff, without a turn or stage acknowledgement', async () => {
+  const worker = Object.create(WorkerProcess.prototype)
+  worker.send = async () => {}
+  const events: (string | boolean)[] = []
+  const sink = new DeviceSink(makeDummyConfig(), new Metrics(), e => events.push(e.type))
+  sink['worker'] = worker
+  sink.bindPlayback(() => events.push('played'))
+  sink.onPlaybackChange = () => events.push(sink.playing)
+  await sink['receive'](worker, { type: 'ready' })
+  await submitSegment(sink, worker, 'fade')
+  const frame = { type: 'played', id: 'fade', ts: 1, latencyMs: 0 }
+  const stop = sink.cutoff('fade')
+  await sink['receive'](worker, frame)
+  assert.deepEqual(events, [true])
+  await sink['receive'](worker, { type: 'cutoff_done', id: 'fade' })
+  assert.ok(await stop)
+  await sink['receive'](worker, frame)
+  assert.deepEqual(events, [true, false])
+})
+
+test('a played observer can cut the turn only after the segment was acknowledged', async () => {
+  const worker = Object.create(WorkerProcess.prototype)
+  worker.send = async () => {}
+  const order: string[] = []
+  const sink = new DeviceSink(makeDummyConfig(), new Metrics(), e => order.push(e.type), e => {
+    if (e.type === 'played') {
+      order.push('observe')
+      void sink.cutoff('turn')
+    }
+  })
+  sink['worker'] = worker
+  sink.bindPlayback((_id, _ts, index) => order.push('played ' + index))
+  await sink['receive'](worker, { type: 'ready' })
+  await submitSegment(sink, worker, 'turn', 1)
+  await sink['receive'](worker, { type: 'played', id: 'turn', index: 1, ts: Date.now(), latencyMs: 0 })
+  await sink['receive'](worker, { type: 'cutoff_done', id: 'turn' })
+  assert.deepEqual(order, ['played 1', 'observe'])
+})
+
+for (const reset of [false, true]) test('stop observers cannot change device acknowledgement, reset=' + reset, async t => {
+  const errors = t.mock.method(console, 'error', () => {})
+  const sink = new DeviceSink(makeDummyConfig(), new Metrics(), () => {}, frame => {
+    if (frame.type === 'cutoff_done') throw Error('observer refused cutoff')
+  })
+  const worker = Object.create(WorkerProcess.prototype)
+  worker.send = async () => {}
+  sink['worker'] = worker
+  await sink['receive'](worker, { type: 'ready' })
+  let notifications = 0
+  const session = new PlaybackSession('id', sink, null, () => { notifications++ })
+  const pending = session.cutoff()
+  assert.equal(session.cutoff(), pending)
+  if (reset) sink['resetState']()
+  else await sink['receive'](worker, { type: 'cutoff_done', id: 'id' })
+  await pending
+  assert.equal(notifications, reset ? 0 : 1)
+  assert.match(errors.mock.calls.flatMap(call => call.arguments).join(' '), reset ? /cutoff/ : /observer refused cutoff/)
+})
+
+test('stage failures leave valid device frames and playout progress intact', async t => {
+  const errors = t.mock.method(console, 'error', () => {})
+  const frames: string[] = []
+  const sink = new DeviceSink(makeDummyConfig(), new Metrics(), event => {
+    frames.push(event.type)
+    if (event.type === 'envelope') return Promise.reject(Error('async envelope failure'))
+    if (event.type !== 'speech_end') throw Error('stage failure')
+  })
+  const worker = Object.create(WorkerProcess.prototype)
+  worker.send = async () => {}
+  sink['worker'] = worker
+  await sink['receive'](worker, { type: 'ready', fillers: true })
+  assert.ok(sink.filler('test'))
+  await sink['receive'](worker, { type: 'envelope', id: 'test', frames: [0.1], ts: 1, latencyMs: 0 })
+  sink.bindPlayback(() => { throw Error('played observer failed') })
+  await submitSegment(sink, worker, 'test')
+  await sink['receive'](worker, { type: 'played', id: 'test', index: 0, ts: 1, latencyMs: 0 })
+  const ended = sink.end('test', () => Promise.reject(Error('end observer failed')))
+  await sink['receive'](worker, { type: 'ended', id: 'test', ts: 2 })
+  assert.ok(await ended)
+  await sink['receive'](worker, { type: 'played', id: 'test', index: 0, ts: 3, latencyMs: 0 })
+  assert.equal(sink.playing, false)
+  assert.deepEqual(frames, ['FILLER_TRIGGER', 'envelope', 'playback_start', 'speech_end'])
+  assert.deepEqual(errors.mock.calls.map(call => call.arguments[0]),
+    ['device.FILLER_TRIGGER', 'device.envelope', 'device.played', 'device.playback_start', 'device.ended'])
+})
+
+test('an acknowledged cutoff wins over a late write failure for both callers', async () => {
+  const worker = Object.create(WorkerProcess.prototype)
+  let reject!: (e: Error) => void
+  worker.send = () => new Promise<void>((_, fail) => { reject = fail })
+  worker.close = async () => {}
+  const sink = new DeviceSink(makeDummyConfig(), new Metrics(), () => {}, event => {
+    if (event.type === 'cutoff_done') void sink.close()
+  })
+  sink['worker'] = worker
+  await sink['receive'](worker, { type: 'ready' })
+  const stops = [sink.cutoff('x'), sink.cutoff('x')]
+  await sink['receive'](worker, { type: 'cutoff_done', id: 'x' })
+  reject(Error('closed during write'))
+  assert.deepEqual(await Promise.all(stops), [true, true])
+})
+
+test('exit drains the final device receipt before failing outstanding stops', async t => {
+  const sink = new DeviceSink(makeDummyConfig(), new Metrics(), () => {})
+  t.after(() => sink.close())
+  const worker = Object.create(WorkerProcess.prototype)
+  let drain!: () => void
+  worker.stdoutDrained = new Promise<void>(resolve => { drain = resolve })
+  worker.send = worker.close = async () => {}
+  sink['worker'] = worker
+  await sink['receive'](worker, { type: 'ready', fillers: true })
+  const end = sink.end('spoken')
+  const stop = sink.cutoff('stopping')
+  worker.child = { exitCode: 0 }
+  sink['stall'](worker, 'exit')
+  const duringExit = [sink.ready, sink.fillerReady]
+  await sink['receive'](worker, { type: 'ready', fillers: true })
+  await sink['receive'](worker, { type: 'ended', id: 'spoken', ts: 1 })
+  const triggered = sink.filler('next')
+  drain()
+  assert.deepEqual(duringExit, [false, false])
+  assert.equal(triggered, false)
+  assert.deepEqual(await Promise.all([end, stop]), [true, false])
+  assert.equal(sink.ready, false)
+})
+
+test('a failed end notification does not poison device IO or suppress the acknowledgement', async t => {
+  const errors = t.mock.method(console, 'error', () => {})
+  const emit = t.mock.fn(() => { throw Error('speech_end failed') })
+  const sink = new DeviceSink(makeDummyConfig(), new Metrics(), emit,
+    event => { if (event.type === 'ended') throw Error('ended observer failed') })
+  const worker = Object.create(WorkerProcess.prototype)
+  worker.send = async () => {}
+  sink['worker'] = worker
+  await sink['receive'](worker, { type: 'ready' })
+  const pending = sink.end('id')
+  await sink['receive'](worker, { type: 'ended', id: 'id', ts: 0 })
+  assert.ok(await pending)
+  await sink['receive'](worker, { type: 'ended', id: 'id', ts: 1 })
+  assert.equal(emit.mock.callCount(), 1)
+  const log = errors.mock.calls.flatMap(call => call.arguments).join(' ')
+  assert.match(log, /speech_end failed/)
+  assert.match(log, /ended observer failed/)
+  await assert.rejects(sink['receive'](worker, { type: 'ended', id: 'bad', ts: NaN }), /invalid device end frame/)
+})
+
+test('a replacement worker cannot acknowledge an old end or filler cutoff', async () => {
+  const sink = new DeviceSink(makeDummyConfig(), new Metrics(), () => {})
+  const worker = Object.create(WorkerProcess.prototype)
+  worker.send = async () => {}
+  sink['worker'] = worker
+  await sink['receive'](worker, { type: 'ready', fillers: true })
+  await sink['receive'](worker, { type: 'capacity', samples: 1 })
+  assert.ok(sink.filler('filler'))
+  await sink.submit({ samples: Float32Array.of(0.1), sampleRate: 48000 },
+    { id: 'reply', index: 0, text: '测试', emotion: 'neutral' }, AbortSignal.timeout(1000))
+  const ending = sink.end('reply')
+  sink['resetState']()
+  assert.equal(await ending, false)
+  const next = Object.create(WorkerProcess.prototype)
+  next.send = async ({ id }: { id: string }) => sink['receive'](next, { type: 'cutoff_done', id })
+  sink['worker'] = next
+  await sink['receive'](next, { type: 'ready' })
+  assert.equal(await sink.cutoff('reply'), false)
+  assert.equal(await sink.cutoff('filler'), false)
+  assert.equal(await sink.cutoff('new'), true)
 })
 
 test('concurrent cutoffs share one acknowledgement and revoke pending submits', async () => {
@@ -143,7 +364,7 @@ test('S1 TurnCoordinator playLocal fails when device loses readiness mid-synthes
     end: async () => true,
     cutoff: async () => {},
   }
-  const coordinator = new TurnCoordinator({
+  const coordinator = new TurnRuntime({
     config: makeDummyConfig(),
     runtimeDirectory: dir,
     metrics: new Metrics(),
@@ -152,7 +373,6 @@ test('S1 TurnCoordinator playLocal fails when device loses readiness mid-synthes
       ready: true,
       voice: 'bench',
       productionRtf: 1,
-      segmentText: false,
       firstBufferSec: 0,
       async *synthesize(_s: Sentence, _sig: AbortSignal): AsyncGenerator<AudioChunk> {
         yield { samples: Float32Array.of(0.1, 0.2), sampleRate: audioFormat.sampleRate }
@@ -170,8 +390,7 @@ test('S1 TurnCoordinator playLocal fails when device loses readiness mid-synthes
     auditDirectory: null,
   })
   coordinator.attach(
-    { publish: e => published.push(e), updateSettings() {}, updateStageState() {} },
-    new Window(new Metrics(), coordinator.schedule, coordinator.canTriggerFiller)
+    { publish: e => published.push(e), updateSettings() {}, updateStageState() {} }
   )
 
   await coordinator.handleCommand({ type: 'PREVIEW', requestId: 'prev-s1', voice: 'bench' })

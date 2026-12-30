@@ -6,22 +6,27 @@ import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { shutdownMs } from '../contracts/shutdown.mjs'
 import { vtsPreflightMs } from '../contracts/vts.mjs'
+import { bindLocale, checkLocalDirectory, initLocale, t } from './locale.mjs'
 import { voiceSetupBase } from './setupCheck.mjs'
-import { isNativeStart, portableDataDir, readConfigSource, resolveBlivechatPort } from '../server/config-source.mjs'
+import { isNativeStart, portableDataDir, readConfigSource, resolveBlivechatPort, stripReaderCredentials, usesBlivechat, withoutEventSources } from '../server/config-source.mjs'
 import { controlExternalUrl, createOperatorHeaderFilter, exchangeVerifiedSession, probeKernelHealth } from './auth.mjs'
 import { buildManagedKernelArgs, buildRelaunchArgs, desktopAppArgs, nativeCheckMessage, parseDesktopArgs, vtsCheckMessage } from './cli.mjs'
 import { desktopExitCode, releaseControlCapture, stopManagedKernel } from './shutdown.mjs'
 
+// Direct launches of the packaged app bypass both source launchers. Cover app.relaunch too.
+stripReaderCredentials(process.env)
 process.chdir(fileURLToPath(new URL('..', import.meta.url)))
 const args = desktopAppArgs(process.argv, app.isPackaged)
 const setupRequested = Boolean(portableDataDir && args[0] === '--voice-setup')
 const makerOnly = Boolean(portableDataDir && args.length === 1 && args[0] === '--make-voice')
 const studioArgs = setupRequested ? args.slice(1) : args
 const cli = parseDesktopArgs(makerOnly ? ['--rehearsal'] : studioArgs)
-if (setupRequested && (cli.configPath || cli.noKernel || cli.rehearsal))
+if (setupRequested && (cli.configPath || cli.noKernel || cli.rehearsal || cli.playground))
   throw Error('--voice-setup requires a managed desktop with the default config')
-const firstVisit = Boolean(portableDataDir && voiceSetupBase() &&
-  (setupRequested || (!args.length && !existsSync(cli.userDataDir))))
+initLocale(cli.localeDir)
+if (cli.playground) checkLocalDirectory(cli.userDataDir)
+const firstVisit = Boolean(!cli.playground && portableDataDir &&
+  (setupRequested || (!args.length && !existsSync(cli.userDataDir))) && voiceSetupBase())
 const rehearsal = cli.rehearsal || firstVisit || setupRequested
 app.setName('CueTori')
 app.setPath('userData', rehearsal ? resolve(cli.runtimeDir, 'rehearsal-profile') : cli.userDataDir)
@@ -34,7 +39,6 @@ const mode = makerOnly ? 'maker' : firstVisit || setupRequested ? 'setup' : 'reh
 const owner = !rehearsal || app.requestSingleInstanceLock({ mode })
 if (!owner) app.exit(0)
 if (rehearsal && owner) {
-  const labels = { maker: '制作音色', setup: '首次语音配置', rehearsal: '离线试播' }
   let notifying = false
   app.on('second-instance', async (_event, _argv, _cwd, data) => {
     if (shuttingDown) return
@@ -43,11 +47,12 @@ if (rehearsal && owner) {
     window?.focus()
     // The second launch can explain a conflict, never change this window's IPC access.
     if (data?.mode === mode || notifying) return
+    const labels = { maker: t('制作音色', 'Voice maker'), setup: t('首次语音配置', 'Voice setup'), rehearsal: t('离线试播', 'Offline rehearsal') }
     const notice = {
-      type: 'info', message: '当前已打开「' + labels[mode] + '」。',
+      type: 'info', message: t('当前已打开「' + labels[mode] + '」。', labels[mode] + ' is already open.'),
       detail: data?.mode === 'setup'
-        ? '请先关闭当前窗口，再打开 CueTori。可在试播页选择「首次语音配置」，或在控制台的「窗口」菜单选择「重启并配置语音」。'
-        : '请先关闭当前窗口，再重新打开需要的功能。',
+        ? t('请先关闭当前窗口，再打开 CueTori。可在试播页选择「首次语音配置」，或在控制台的「窗口」菜单选择「重启并配置语音」。', 'Close this window and reopen CueTori. Choose Voice setup in the rehearsal, or Window → Restart for voice setup in the console.')
+        : t('请先关闭当前窗口，再重新打开需要的功能。', 'Close this window before reopening the tool you need.'),
     }
     notifying = true
     try {
@@ -60,10 +65,10 @@ if (rehearsal && owner) {
     }
   })
 }
-const existingConfig = {
-  type: 'info', message: '已检测到本地配置，首次语音配置不会覆盖它。',
-  detail: '如需加载已有配置，请退出后重新打开 CueTori。',
-}
+const existingConfig = () => ({
+  type: 'info', message: t('已检测到本地配置，首次语音配置不会覆盖它。', 'A local configuration exists. Voice setup will leave it unchanged.'),
+  detail: t('如需加载已有配置，请退出后重新打开 CueTori。', 'Quit and reopen CueTori to use your saved settings.'),
+})
 
 const {
   configPath,
@@ -77,7 +82,7 @@ const {
   desktopTokenFile,
 } = cli
 
-const configSource = rehearsal ? null : await readConfigSource(configPath)
+const configSource = rehearsal || cli.playground ? null : await readConfigSource(configPath)
 
 let managedKernel = null
 let closeControlOnExit = null
@@ -87,8 +92,7 @@ let vtsReleaseWarning = false
 let rendererCheck = null
 let setupJob = null
 
-function nodeRuntime() {
-  const env = { ...process.env }
+function nodeRuntime(env = withoutEventSources()) {
   const nodeBin = app.isPackaged ? process.execPath :
     (process.env.NODE_EXE || process.env.npm_node_execpath || 'node').replace(/^"|"$/g, '')
   if (app.isPackaged) {
@@ -106,17 +110,19 @@ function checkRenderer(target, port, signal, { candidateDir, nativeStart } = {})
       '--stage-port', String(port), ...(candidateDir ? ['--check-id'] : [])]
     : ['--import', 'tsx', 'server/checkNativeStage.ts', '--runtime-dir', runtimeDir, '--renderer', 'live2d',
       ...(nativeStart ? ['--native-start', nativeStart] : []),
+      ...(danmakuSource === 'web' ? ['--danmaku-source', 'web'] : []),
+      ...(cli.blivechatConfig ? ['--danmaku-source', 'blivechat', '--blivechat-config', cli.blivechatConfig] : []),
       ...(configPath === undefined ? [] : ['--config', configPath]),
       ...(explicitPort === null ? [] : ['--port', String(port)])]
   return new Promise(resolveCheck => {
     execFile(nodeBin, checkArgs, { env, signal, timeout: vts ? vtsPreflightMs : 8000, windowsHide: true, killSignal: 'SIGKILL' },
       (error, stdout) => {
-        if (signal.aborted) return resolveCheck('已取消渲染端切换。')
-        if (error?.killed) return resolveCheck(vts ? 'VTS 预检超时，当前舞台未切换。请等皮套加载完成后重试。' : '原生舞台预检超时，请检查角色资源后重试。')
+        if (signal.aborted) return resolveCheck(t('已取消渲染端切换。', 'Renderer switch cancelled.'))
+        if (error?.killed) return resolveCheck(vts ? t('VTS 预检超时，当前舞台未切换。请等皮套加载完成后重试。', 'VTS check timed out. The stage is unchanged. Wait for the avatar to load and try again.') : t('原生舞台预检超时，请检查角色资源后重试。', 'Native stage check timed out. Check the avatar files and try again.'))
         const status = stdout.trim()
         if (!error && status === 'ready') return resolveCheck(null)
-        if (candidateDir && (status === 'model' || status === 'model_changed')) return resolveCheck('皮套已更换、改名或卸载。请加载刚才核对的皮套，或返回上一步重新读取。')
-        if (candidateDir && status === 'auth') return resolveCheck('授权失效，请返回上一步重新连接。')
+        if (candidateDir && (status === 'model' || status === 'model_changed')) return resolveCheck(t('皮套已更换、改名或卸载。请加载刚才核对的皮套，或返回上一步重新读取。', 'The avatar changed, was renamed or unloaded. Load the original avatar or go back and scan again.'))
+        if (candidateDir && status === 'auth') return resolveCheck(t('授权失效，请返回上一步重新连接。', 'Authorization expired. Go back and reconnect.'))
         // Never forward stderr, credentials or arbitrary child output to the page.
         resolveCheck(vts ? vtsCheckMessage(status, app.isPackaged) : nativeCheckMessage(status))
       })
@@ -129,7 +135,7 @@ async function forceStop(child) {
       ? join(process.env.SystemRoot, 'System32', 'taskkill.exe')
       : 'taskkill'
     await new Promise(resolveKill => {
-      execFile(taskkill, ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: shutdownMs.taskkill }, error => {
+      execFile(taskkill, ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: shutdownMs.taskkill, env: withoutEventSources() }, error => {
         if (error && error.code !== 128) {
           console.error('desktop.taskkill', String(error))
         }
@@ -170,8 +176,13 @@ async function exitApp(code = 0, failure = null, relaunchArgs = null) {
   if (code === 0 && closeControlOnExit) await closeControlOnExit()
   if (setupJob) await waitForClose(setupJob, 'desktop.vts-setup', 3000)
   if (stopRehearsal) {
-    const drained = await waitForClose(stopRehearsal(), 'desktop.rehearsal', 5000)
-    if (!drained) code ||= 1
+    if (cli.playground) {
+      // The test session owns its child shutdown deadline.
+      try { await stopRehearsal() } catch (error) {
+        console.error('desktop.playground', String(error))
+        code ||= 1
+      }
+    } else if (!await waitForClose(stopRehearsal(), 'desktop.rehearsal', 5000)) code ||= 1
   }
   const child = managedKernel
   managedKernel = null
@@ -184,23 +195,23 @@ async function exitApp(code = 0, failure = null, relaunchArgs = null) {
   let exitCode = desktopExitCode(code, result)
   if (vtsReleaseWarning && !failure && exitCode === 0) {
     dialog.showMessageBoxSync({
-      type: 'warning', title: 'VTS 释放未确认',
-      message: '请在 VTS 中检查嘴部和映射表情。再次使用桥接前，只关闭确认由桥接遗留的表情。',
-      buttons: [relaunchArgs ? '继续重启' : '退出桌面'],
+      type: 'warning', title: t('VTS 释放未确认', 'VTS release unconfirmed'),
+      message: t('请在 VTS 中检查嘴部和映射表情。再次使用桥接前，只关闭确认由桥接遗留的表情。', 'Check the mouth and mapped expressions in VTS. Before reconnecting, disable only expressions left active by the bridge.'),
+      buttons: [relaunchArgs ? t('继续重启', 'Continue restart') : t('退出桌面', 'Quit')],
     })
   }
   if (relaunchArgs !== null) {
     // A killed child can have exited without flushing the previous session.
     if (exitCode !== 0 || result?.code !== 0) {
       exitCode ||= 1
-      failure = { title: '已取消渲染端切换', message: '托管内核未正常退出，请检查运行目录中的 desktop-kernel.log 后手动启动。' }
+      failure = { title: t('已取消桌面重启', 'Desktop restart cancelled'), message: t('托管内核未正常退出，请检查运行目录中的 desktop-kernel.log 后手动启动。', 'The managed kernel did not exit cleanly. Check desktop-kernel.log in the runtime folder and start CueTori manually.') }
     } else {
       try {
         app.relaunch({ args: relaunchArgs })
       } catch (error) {
         console.error('desktop.relaunch', String(error))
         exitCode = 1
-        failure = { title: '桌面重启失败', message: '托管内核已退出，请手动启动桌面。' }
+        failure = { title: t('桌面重启失败', 'Restart failed'), message: t('托管内核已退出，请手动启动桌面。', 'The managed kernel has stopped. Start CueTori manually.') }
       }
     }
   }
@@ -223,7 +234,7 @@ async function startManagedKernel(port) {
   }
   writeLog(`\n--- desktop launch ${new Date().toISOString()} ---\n`)
 
-  const { nodeBin, env } = nodeRuntime()
+  const { nodeBin, env } = nodeRuntime({ ...process.env })
   const kernelArgs = buildManagedKernelArgs(cli, port)
 
   const child = spawn(nodeBin, kernelArgs, {
@@ -280,9 +291,15 @@ app.on('before-quit', event => {
 })
 
 if (owner) app.whenReady().then(async () => {
+  if (cli.playground) {
+    const { openPlayground } = await import('./playground.mjs')
+    if (shuttingDown) return
+    await openPlayground(cli, { onShutdown: stop => { stopRehearsal = stop } })
+    return
+  }
   if (configSource === null) {
     if (setupRequested && (!firstVisit || !voiceSetupBase())) {
-      await dialog.showMessageBox(existingConfig)
+      await dialog.showMessageBox(existingConfig())
       return exitApp()
     }
     const { openRehearsal } = await import('./rehearsal.mjs')
@@ -293,7 +310,7 @@ if (owner) app.whenReady().then(async () => {
     })
   }
   const port = explicitPort === null ? configSource.port : Number(explicitPort)
-  const blivechatPort = resolveBlivechatPort(configSource.blivechatPort, port)
+  const blivechatPort = resolveBlivechatPort(configSource.blivechatPort, port, usesBlivechat(configSource, danmakuSource))
   const origin = new URL(`http://127.0.0.1:${port}`).origin
   const blivechatOrigin = new URL(`http://127.0.0.1:${blivechatPort}`).origin
   const localSession = session.fromPartition(`persist:live2d-${port}`)
@@ -301,11 +318,11 @@ if (owner) app.whenReady().then(async () => {
   let usingVts = false
   const probeHealth = async () => {
     const probe = await probeKernelHealth(fetch, origin)
-    if (probe.status === 'foreign') throw new Error(`端口 ${port} 已被其他服务占用，无法连接 CueTori 内核。`)
+    if (probe.status === 'foreign') throw new Error(t(`端口 ${port} 已被其他服务占用，无法连接 CueTori 内核。`, `Another service is using port ${port}. Cannot connect to CueTori.`))
     if (probe.status === 'ready') {
       const renderer = probe.renderer ?? 'live2d'
       if (cli.renderer !== undefined && renderer !== cli.renderer)
-        throw new Error(`端口 ${port} 的内核使用 ${renderer}，与 --renderer ${cli.renderer} 不一致。请关闭旧内核或更换端口。`)
+        throw new Error(t(`端口 ${port} 的内核使用 ${renderer}，与 --renderer ${cli.renderer} 不一致。请关闭旧内核或更换端口。`, `Port ${port} uses ${renderer}, which conflicts with --renderer ${cli.renderer}. Stop that kernel or choose another port.`))
       usingVts = renderer === 'vts'
     }
     return probe
@@ -322,37 +339,39 @@ if (owner) app.whenReady().then(async () => {
         probe = await probeHealth()
       }
       if (probe.status === 'starting') {
-        throw new Error(`等待已启动的内核完成初始化超时（${origin}）`)
+        throw new Error(t(`等待已启动的内核完成初始化超时（${origin}）`, `Timed out waiting for the kernel at ${origin} to initialize.`))
       }
     }
     let kernelRunning = probe.status === 'ready'
     if (kernelRunning && cli.nativeStart)
-      throw new Error('已有运行中的内核，无法指定本次启动角色。请关闭旧内核或使用空闲端口。')
+      throw new Error(t('已有运行中的内核，无法指定本次启动角色。请关闭旧内核或使用空闲端口。', 'A running kernel already owns the avatar. Stop it or choose a free port.'))
     if (kernelRunning && cli.manifest !== undefined)
-      throw new Error('无法用 --manifest 核对已运行的内核。请关闭旧内核或选择空闲端口。')
+      throw new Error(t('无法用 --manifest 核对已运行的内核。请关闭旧内核或选择空闲端口。', 'Cannot verify a running kernel with --manifest. Stop it or choose a free port.'))
+    if (kernelRunning && cli.includeBuiltins)
+      throw new Error(t('无法对已运行的内核使用 --with-builtin-plugins。请关闭旧内核或选择空闲端口。', 'Cannot apply --with-builtin-plugins to a running kernel. Stop it or choose a free port.'))
     if (kernelRunning && cli.demoAudit)
-      throw new Error('无法为已运行的内核启用 --demo-audit。请关闭旧内核或选择空闲端口。')
+      throw new Error(t('无法为已运行的内核启用 --demo-audit。请关闭旧内核或选择空闲端口。', 'Cannot enable --demo-audit for a running kernel. Stop it or choose a free port.'))
     if (kernelRunning && hasDanmakuSource && probe.danmakuSource !== danmakuSource) {
       throw new Error(
-        `端口 ${port} 已有运行中的内核（当前弹幕源：${probe.danmakuSource ?? '未知'}），与请求的 --danmaku-source ${danmakuSource} 不一致；请先关闭旧内核或更换端口。`
+        t(`端口 ${port} 已有运行中的内核（当前弹幕源：${probe.danmakuSource ?? '未知'}），与请求的 --danmaku-source ${danmakuSource} 不一致；请先关闭旧内核或更换端口。`, `Port ${port} is using ${probe.danmakuSource ?? 'unknown'} instead of --danmaku-source ${danmakuSource}. Stop that kernel or choose another port.`)
       )
     }
     if (!kernelRunning) {
       if (noKernel) {
-        throw new Error(`未检测到运行中的内核（${origin}），且已指定 --no-kernel。`)
+        throw new Error(t(`未检测到运行中的内核（${origin}），且已指定 --no-kernel。`, `No kernel found at ${origin} with --no-kernel enabled.`))
       }
       if (!existsSync(resolve('web/dist/index.html'))) {
-        throw new Error('缺少前端构建产物 web/dist，请先执行 npm run build。')
+        throw new Error(t('缺少前端构建产物 web/dist，请先执行 npm run build。', 'Missing web/dist. Run npm run build first.'))
       }
       const launched = await startManagedKernel(port)
       const deadline = Date.now() + 20000
       while (Date.now() < deadline) {
         if (launched.getSpawnError() !== null) {
-          throw new Error(`启动 Node 内核失败：${String(launched.getSpawnError())}`)
+          throw new Error(t(`启动 Node 内核失败：${String(launched.getSpawnError())}`, `Could not start the Node kernel. ${String(launched.getSpawnError())}`))
         }
         if (launched.child.exitCode !== null || launched.child.signalCode !== null) {
           throw new Error(
-            `内核启动后提前退出（code=${launched.child.exitCode}）。\n日志：${launched.logPath}\n${launched.getStderr()}`
+            t(`内核启动后提前退出（code=${launched.child.exitCode}）。\n日志：${launched.logPath}\n${launched.getStderr()}`, `Kernel exited during startup (code=${launched.child.exitCode}).\n${launched.logPath}\n${launched.getStderr()}`)
           )
         }
         if ((await probeHealth()).status === 'ready') {
@@ -363,13 +382,14 @@ if (owner) app.whenReady().then(async () => {
       }
       launched.stopStderrTail()
       if (!kernelRunning) {
-        throw new Error(`等待内核监听 ${origin} 超时，请查看日志：${launched.logPath}`)
+        throw new Error(t(`等待内核监听 ${origin} 超时，请查看日志：${launched.logPath}`, `Timed out waiting for ${origin}. Check ${launched.logPath}.`))
       }
     }
 
     await localSession.cookies.remove(origin, 'vtuber_session').catch(() => {})
     operatorSessionToken = await exchangeVerifiedSession({
       fetchFn: fetch,
+      t,
       origin,
       tokenFiles: [desktopTokenFile, tokenFile],
       readToken: file => readFile(file, 'utf8'),
@@ -382,11 +402,11 @@ if (owner) app.whenReady().then(async () => {
       redirect: 'error',
       signal: AbortSignal.timeout(5000),
     })
-    if (!metrics.ok) throw new Error('内核拒绝操作员会话。')
+    if (!metrics.ok) throw new Error(t('内核拒绝操作员会话。', 'The kernel rejected the operator session.'))
     if (managedKernel !== null) {
       const child = managedKernel
       if (child.exitCode !== null || child.signalCode !== null) {
-        throw new Error(`内核在桌面启动期间退出（code=${child.exitCode}, signal=${child.signalCode}）。`)
+        throw new Error(t(`内核在桌面启动期间退出（code=${child.exitCode}, signal=${child.signalCode}）。`, `Kernel exited during desktop startup (code=${child.exitCode}, signal=${child.signalCode}).`))
       }
       child.once('exit', (code, signal) => {
         if (shuttingDown) return
@@ -395,7 +415,7 @@ if (owner) app.whenReady().then(async () => {
       })
     }
   } catch (error) {
-    await exitApp(1, { title: '无法启动或连接 CueTori 内核', message: String(error) })
+    await exitApp(1, { title: t('无法启动或连接 CueTori 内核', 'Cannot start or connect to the CueTori kernel'), message: String(error) })
     return
   }
 
@@ -472,7 +492,7 @@ if (owner) app.whenReady().then(async () => {
     if (subtitle.isDestroyed()) return
     subtitle.setIgnoreMouseEvents(!subtitleUnlocked)
     void subtitle.webContents.executeJavaScript(
-      `document.body.classList.toggle('subtitle-unlocked', ${subtitleUnlocked})`
+      `document.documentElement.lang = '${t('zh-CN', 'en')}'; document.body.classList.toggle('subtitle-unlocked', ${subtitleUnlocked})`
     ).catch(() => {})
   }
   subtitle.webContents.on('did-finish-load', applySubtitleDragMode)
@@ -521,7 +541,7 @@ if (owner) app.whenReady().then(async () => {
       launchSource: danmakuSource,
       hasNativeDefault: Boolean(configSource.modelUrl),
       ...(managed ? {} : {
-        reason: '当前连接外部内核，无法由桌面端重启；请先停止旧内核，再用 --renderer 参数启动。',
+        reason: t('当前连接外部内核，无法由桌面端重启；请先停止旧内核，再用 --renderer 参数启动。', 'The console cannot restart an external kernel. Stop it and restart with --renderer.'),
       }),
     }
   })
@@ -537,18 +557,18 @@ if (owner) app.whenReady().then(async () => {
   const ipc = control.webContents.ipc
   ipc.handle('desktop:vts-setup-state', async event => {
     assertControlSender(event)
-    if (usingVts || setupUnavailable()) return { ok: false, message: '请从托管的原生舞台打开首次配置。' }
+    if (usingVts || setupUnavailable()) return { ok: false, message: t('请从托管的原生舞台打开首次配置。', 'Open setup from the managed native stage.') }
     try {
       const { vtsSetupState } = await import('./vtsSetup.mjs')
       return await vtsSetupState(runtimeDir)
     } catch {
-      return { ok: false, message: '无法读取 VTS 配置，请检查桌面组件。' }
+      return { ok: false, message: t('无法读取 VTS 配置，请检查桌面组件。', 'Cannot read the VTS configuration. Check the desktop components.') }
     }
   })
   ipc.handle('desktop:vts-model-change', async (event, action) => {
     assertControlSender(event)
     if ((action !== 'prepare' && action !== 'resume') || !usingVts || setupUnavailable() || rendererCheck || setup)
-      return { ok: false, message: '请从托管 VTS 舞台操作，并先结束当前预检或配置。' }
+      return { ok: false, message: t('请从托管 VTS 舞台操作，并先结束当前预检或配置。', 'Use the managed VTS stage and finish the current check or setup first.') }
     rendererCheck = new AbortController()
     const { signal } = rendererCheck
     try {
@@ -559,7 +579,7 @@ if (owner) app.whenReady().then(async () => {
       })
       return await setupJob
     } catch {
-      return { ok: false, message: '未收到换模确认，请检查桌面与内核连接。' }
+      return { ok: false, message: t('未收到换模确认，请检查桌面与内核连接。', 'Avatar switch unconfirmed. Check the desktop connection to the kernel.') }
     } finally {
       rendererCheck = setupJob = null
     }
@@ -569,10 +589,10 @@ if (owner) app.whenReady().then(async () => {
     try {
       const { vtsProfiles } = await import('./vtsProfiles.mjs')
       if (!isControlSender(event) || setupUnavailable() || rendererCheck || setup)
-        return { ok: false, message: '请先结束正在进行的预检或配置。' }
+        return { ok: false, message: t('请先结束正在进行的预检或配置。', 'Finish the current check or setup first.') }
       return vtsProfiles(runtimeDir, edit)
     } catch {
-      return { ok: false, message: '无法打开皮套档案，请检查桌面组件。' }
+      return { ok: false, message: t('无法打开皮套档案，请检查桌面组件。', 'Cannot open avatar profiles. Check the desktop components.') }
     }
   })
   ipc.on('desktop:vts-setup-cancel', (event, id) => {
@@ -581,9 +601,9 @@ if (owner) app.whenReady().then(async () => {
   ipc.handle('desktop:vts-setup-preview', async (event, id, vtsPort, mode, choice) => {
     assertControlSender(event)
     if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id) || !Number.isInteger(vtsPort))
-      return { ok: false, message: '无效的 VTS 配置请求。' }
+      return { ok: false, message: t('无效的 VTS 配置请求。', 'Invalid VTS setup request.') }
     if (setupUnavailable() || rendererCheck || setup || (usingVts && mode !== 'profiles'))
-      return { ok: false, message: '当前无法配置，请稍后重试。' }
+      return { ok: false, message: t('当前无法配置，请稍后重试。', 'Setup is busy. Try again later.') }
     rendererCheck = new AbortController()
     const { signal } = rendererCheck
     setup = { id }
@@ -598,21 +618,21 @@ if (owner) app.whenReady().then(async () => {
         approveReuse: async destination => {
           signal.throwIfAborted()
           const { response } = await dialog.showMessageBox(control, {
-            type: 'question', signal, message: '使用已有的 VTS 授权？',
-            detail: '无法从当前配置确认授权端口。请确认本机端口 ' + destination + ' 是你打开的 VTube Studio 插件 API。',
-            buttons: ['取消', '确认并连接'], defaultId: 0, cancelId: 0,
+            type: 'question', signal, message: t('使用已有的 VTS 授权？', 'Use the saved VTS authorization?'),
+            detail: t('无法从当前配置确认授权端口。请确认本机端口 ' + destination + ' 是你打开的 VTube Studio 插件 API。', 'The saved port is unknown. Confirm that local port ' + destination + ' belongs to your VTube Studio plugin API.'),
+            buttons: [t('取消', 'Cancel'), t('确认并连接', 'Confirm and connect')], defaultId: 0, cancelId: 0,
           })
           return response === 1
         },
       }))
       const result = await setupJob
       if (signal.aborted || setupUnavailable() || !isControlSender(event))
-        return { ok: false, message: '已取消 VTS 配置。' }
+        return { ok: false, message: t('已取消 VTS 配置。', 'VTS setup cancelled.') }
       if (!result.ok) return { ok: false, message: result.message }
       setup.draft = result
       return { ok: true, preview: result.preview }
     } catch {
-      return { ok: false, message: '无法启动 VTS 配置工具，请检查程序是否完整。' }
+      return { ok: false, message: t('无法启动 VTS 配置工具，请检查程序是否完整。', 'Cannot start VTS setup. Check your installation.') }
     } finally {
       if (!setup?.draft) setup = undefined
       rendererCheck = setupJob = null
@@ -620,19 +640,19 @@ if (owner) app.whenReady().then(async () => {
   })
   ipcMain.handle('desktop:switch-renderer', async (event, target, setupId, nativeStart) => {
     assertControlSender(event)
-    if (target !== 'live2d' && target !== 'vts') return { ok: false, message: '不支持的渲染端选项。' }
+    if (target !== 'live2d' && target !== 'vts') return { ok: false, message: t('不支持的渲染端选项。', 'Unsupported renderer.') }
     if (nativeStart !== undefined && !isNativeStart(target, nativeStart))
-      return { ok: false, message: '不支持的原生角色选项。' }
-    if (shuttingDown || switchingRenderer || rendererCheck || promptingSetup) return { ok: false, message: '正在检查或重启，请稍候。' }
+      return { ok: false, message: t('不支持的原生角色选项。', 'Unsupported native avatar.') }
+    if (shuttingDown || switchingRenderer || rendererCheck || promptingSetup) return { ok: false, message: t('正在检查或重启，请稍候。', 'A check or restart is in progress. Please wait.') }
     if (managedKernel === null) {
-      return { ok: false, message: '当前连接外部内核，无法由桌面端重启；请先停止旧内核，再用 --renderer 参数启动。' }
+      return { ok: false, message: t('当前连接外部内核，无法由桌面端重启；请先停止旧内核，再用 --renderer 参数启动。', 'The console cannot restart an external kernel. Stop it and restart with --renderer.') }
     }
     const current = usingVts ? 'vts' : 'live2d'
     const draft = setup?.draft
     if (target === current && !(usingVts && draft?.preview.archive))
-      return { ok: false, message: '当前已处于所选渲染端。' }
+      return { ok: false, message: t('当前已处于所选渲染端。', 'This renderer is already in use.') }
     if ((setupId !== undefined || setup) && (target !== 'vts' || !draft || setup.id !== setupId))
-      return { ok: false, message: '配置预览已失效，请重新读取皮套。' }
+      return { ok: false, message: t('配置预览已失效，请重新读取皮套。', 'Preview expired. Scan the avatar again.') }
     const relaunchArgs = buildRelaunchArgs(studioArgs, target, app.isPackaged, nativeStart)
     rendererCheck = new AbortController()
     const { signal } = rendererCheck
@@ -641,14 +661,14 @@ if (owner) app.whenReady().then(async () => {
       const message = await (setupJob ?? checkRenderer(target, port, signal, { nativeStart }))
       if (message !== null) return { ok: false, message }
       if (shuttingDown || signal.aborted || !managedKernel || !isControlSender(event))
-        return { ok: false, message: '已取消渲染端切换。' }
+        return { ok: false, message: t('已取消渲染端切换。', 'Renderer switch cancelled.') }
       if (draft) {
         const failure = draft.save()
         if (failure) return { ok: false, message: failure }
         setup = undefined
       }
     } catch {
-      return { ok: false, message: '预检未完成，请检查运行目录和桌面组件。当前舞台未切换。' }
+      return { ok: false, message: t('预检未完成，请检查运行目录和桌面组件。当前舞台未切换。', 'Preflight check failed. Check the runtime folder and desktop components. The stage is unchanged.') }
     } finally {
       rendererCheck = setupJob = null
     }
@@ -715,12 +735,13 @@ if (owner) app.whenReady().then(async () => {
   })
   const onStageClose = () => { void exitApp(0) }
   stage?.once('closed', onStageClose)
-  const appMenu = Menu.buildFromTemplate([
+  const canSetupVoice = portableDataDir && !cli.configPath && voiceSetupBase() && managedKernel
+  const buildMenu = () => Menu.buildFromTemplate([
     {
-      label: '窗口',
+      label: t('窗口', 'Window'),
       submenu: [
         {
-          label: '显示控制台',
+          label: t('显示控制台', 'Show console'),
           click: () => {
             if (!shuttingDown && !control.isDestroyed()) {
               control.show()
@@ -730,9 +751,9 @@ if (owner) app.whenReady().then(async () => {
         },
         {
           id: 'toggle-subtitle',
-          label: '显示字幕窗口',
+          label: t('显示字幕窗口', 'Show subtitles'),
           type: 'checkbox',
-          checked: true,
+          checked: subtitle.isVisible(),
           click: item => {
             if (!subtitle.isDestroyed()) {
               if (!item.checked) subtitle.hide()
@@ -743,9 +764,9 @@ if (owner) app.whenReady().then(async () => {
         },
         {
           id: 'unlock-subtitle-drag',
-          label: '解锁拖动字幕位置',
+          label: t('解锁拖动字幕位置', 'Unlock subtitle position'),
           type: 'checkbox',
-          checked: false,
+          checked: subtitleUnlocked,
           click: item => {
             subtitleUnlocked = item.checked
             applySubtitleDragMode()
@@ -753,37 +774,36 @@ if (owner) app.whenReady().then(async () => {
         },
         { type: 'separator' },
         {
-          label: '控制台置顶',
+          label: t('控制台置顶', 'Keep console on top'),
           type: 'checkbox',
-          checked: true,
+          checked: control.isAlwaysOnTop(),
           click: item => {
             if (!control.isDestroyed()) control.setAlwaysOnTop(item.checked)
           },
         },
         {
-          label: '字幕窗口置顶',
+          label: t('字幕窗口置顶', 'Keep subtitles on top'),
           type: 'checkbox',
-          checked: true,
+          checked: subtitle.isAlwaysOnTop(),
           click: item => {
             if (!subtitle.isDestroyed()) subtitle.setAlwaysOnTop(item.checked)
           },
         },
         { type: 'separator' },
-        ...(portableDataDir && !cli.configPath && voiceSetupBase() && managedKernel ? [{
-          label: '重启并配置语音…',
+        ...(canSetupVoice ? [{
+          label: t('重启并配置语音…', 'Restart for voice setup…'),
           click: async () => {
             if (promptingSetup || shuttingDown || rendererCheck || switchingRenderer) return
             promptingSetup = true
             try {
-              if (!voiceSetupBase()) return await dialog.showMessageBox(control, existingConfig)
+              if (!voiceSetupBase()) return await dialog.showMessageBox(control, existingConfig())
               const { response } = await dialog.showMessageBox(control, {
-                type: 'question', message: '退出当前控制台并打开首次语音配置？',
-                detail: '这会停止本次内核和播报。', buttons: ['取消', '重启'], defaultId: 0, cancelId: 0,
+                type: 'question', message: t('退出当前控制台并打开首次语音配置？', 'Quit the console and open voice setup?'),
+                detail: t('这会停止本次内核和播报。', 'This stops the kernel and speech playback.'), buttons: [t('取消', 'Cancel'), t('重启', 'Restart')], defaultId: 0, cancelId: 0,
               })
               if (response !== 1 || shuttingDown) return
-              if (!voiceSetupBase()) return await dialog.showMessageBox(control, existingConfig)
-              app.relaunch({ args: ['--voice-setup', ...args] })
-              await exitApp(0)
+              if (!voiceSetupBase()) return await dialog.showMessageBox(control, existingConfig())
+              await exitApp(0, null, ['--voice-setup', ...args])
             } catch (error) {
               console.error('desktop.voice-setup', String(error))
             } finally {
@@ -792,7 +812,7 @@ if (owner) app.whenReady().then(async () => {
           },
         }] : []),
         {
-          label: '退出',
+          label: t('退出', 'Quit'),
           click: () => {
             void exitApp(0)
           },
@@ -800,7 +820,13 @@ if (owner) app.whenReady().then(async () => {
       ],
     },
   ])
+  let appMenu = buildMenu()
   Menu.setApplicationMenu(appMenu)
+  bindLocale(control.webContents, controlPage, () => {
+    applySubtitleDragMode()
+    appMenu = buildMenu()
+    Menu.setApplicationMenu(appMenu)
+  })
   subtitle.on('show', () => {
     const item = appMenu.getMenuItemById('toggle-subtitle')
     if (item) item.checked = true
@@ -816,5 +842,5 @@ if (owner) app.whenReady().then(async () => {
   stage?.off('close', onStageClose)
   if (!control.isDestroyed() && !control.isVisible()) control.show()
 }).catch(async error => {
-  await exitApp(1, { title: 'CueTori 桌面启动失败', message: String(error) })
+  await exitApp(1, { title: t('CueTori 桌面启动失败', 'CueTori desktop failed to start'), message: String(error) })
 })

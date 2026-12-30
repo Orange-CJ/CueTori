@@ -20,6 +20,7 @@ declare global {
       check(): Promise<Check[]>
       voice(): Promise<Uint8Array[] | null>
       studio?: () => Promise<void>
+      playground?: () => Promise<void>
       setup?: import('./VoiceSetup').SetupRequest
       makerOnly?: boolean
       onProgress?: (callback: (percent: number) => void) => () => void
@@ -33,7 +34,7 @@ type State = {
   phase: 'ready' | 'preparing' | 'reading' | 'reply' | 'between' | 'stopped' | 'finished'
   sound: Sound
   emotion: EmotionTag
-  notice: string
+  notice: '' | 'noVoice' | 'noAudio' | 'playbackFailed'
   all: boolean
 }
 
@@ -130,12 +131,12 @@ export class Rehearsal {
           } catch {
             this.narration = undefined
             if (run !== this.run) return
-            this.update({ sound: 'chirp', notice: '本机中文朗读不可用，已切换为电子鸟鸣。' })
+            this.update({ sound: 'silent', notice: 'noVoice' })
           }
         }
       } catch {
         if (run !== this.run) return
-        this.update({ sound: 'silent', notice: '浏览器无法启用声音，本次静音试播。' })
+        this.update({ sound: 'silent', notice: 'noAudio' })
       }
     }
     if (run !== this.run) return
@@ -170,7 +171,7 @@ export class Rehearsal {
         this.source = source
         lead += ((context.baseLatency || 0) + (context.outputLatency || 0)) * 1000
       } catch {
-        this.update({ sound: 'silent', notice: '无法播放声音，继续静音试播。' })
+        this.update({ sound: 'silent', notice: 'playbackFailed' })
       }
     }
     // Bridge Web Audio's scheduled start to the same performance clock used by BypassClient.

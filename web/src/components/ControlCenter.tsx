@@ -1,3 +1,4 @@
+import { t } from '../locale'
 import { Component, lazy, Suspense, useEffect, useRef, useState, useSyncExternalStore, type ComponentType } from 'react'
 import { Activity, History, PanelRightClose, Brain, Database, Frame, ListOrdered, Puzzle, Radio, SlidersHorizontal, UserRound } from 'lucide-react'
 import { QueuePanel } from '../panels/QueuePanel'
@@ -17,8 +18,8 @@ function lazyPanel<P extends object>(load: () => Promise<{ default: ComponentTyp
     static getDerivedStateFromError() { return { failed: true } }
     render() {
       if (this.state.failed) return <p className="studio-error" role="alert">
-        面板加载失败。若已更新版本，请刷新控制台。
-        <button type="button" onClick={() => this.setState({ failed: false, Panel: lazy(load) })}>重试</button>
+        {t('面板加载失败。若已更新版本，请刷新控制台。', 'Panel failed to load. If you just updated CueTori, refresh the console.')}
+        <button type="button" onClick={() => this.setState({ failed: false, Panel: lazy(load) })}>{t('重试', 'Retry')}</button>
       </p>
       const Panel: ComponentType<P> = this.state.Panel
       return <Suspense fallback={null}><Panel {...this.props} /></Suspense>
@@ -61,17 +62,17 @@ export function ControlCenter({
   const getVts = () => stores.telemetry.getSnapshot().vts
   const vts = useSyncExternalStore(stores.telemetry.subscribe, getVts, getVts)
   const tabs: TabDef[] = [
-    { id: 'viewport', title: vts ? 'VTS' : '视口', icon: <Frame className="w-5 h-5" /> },
-    ...(operatorTools ? [{ id: 'queue' as const, title: '队列', icon: <ListOrdered className="w-5 h-5" /> }] : []),
-    { id: 'model', title: vts ? '人设' : '皮套', icon: <UserRound className="w-5 h-5" /> },
-    { id: 'routing', title: '路由', icon: <Radio className="w-5 h-5" /> },
-    ...(!vts ? [{ id: 'calibration' as const, title: '校准', icon: <SlidersHorizontal className="w-5 h-5" /> }] : []),
-    ...(stores.thinking !== null ? [{ id: 'thinking' as const, title: '思考', icon: <Brain className="w-5 h-5" /> }] : []),
-    ...(stores.memory !== null ? [{ id: 'memory' as const, title: '记忆', icon: <Database className="w-5 h-5" /> }] : []),
+    { id: 'viewport', title: vts ? 'VTS' : t('视口', 'Stage'), icon: <Frame className="w-5 h-5" /> },
+    ...(operatorTools ? [{ id: 'queue' as const, title: t('队列', 'Queue'), icon: <ListOrdered className="w-5 h-5" /> }] : []),
+    { id: 'model', title: vts ? t('人设', 'Persona') : t('皮套', 'Avatar'), icon: <UserRound className="w-5 h-5" /> },
+    { id: 'routing', title: t('路由', 'Routing'), icon: <Radio className="w-5 h-5" /> },
+    ...(!vts ? [{ id: 'calibration' as const, title: t('校准', 'Tuning'), icon: <SlidersHorizontal className="w-5 h-5" /> }] : []),
+    ...(stores.thinking !== null ? [{ id: 'thinking' as const, title: t('思考', 'Thinking'), icon: <Brain className="w-5 h-5" /> }] : []),
+    ...(stores.memory !== null ? [{ id: 'memory' as const, title: t('记忆', 'Memory'), icon: <Database className="w-5 h-5" /> }] : []),
     ...(operatorTools ? [
-      { id: 'plugins' as const, title: '插件', icon: <Puzzle className="w-5 h-5" /> },
-      { id: 'diagnostics' as const, title: '诊断', icon: <Activity className="w-5 h-5" /> },
-      { id: 'recap' as const, title: '复盘', icon: <History className="w-5 h-5" /> },
+      { id: 'plugins' as const, title: t('插件', 'Plugins'), icon: <Puzzle className="w-5 h-5" /> },
+      { id: 'diagnostics' as const, title: t('诊断', 'Health'), icon: <Activity className="w-5 h-5" /> },
+      { id: 'recap' as const, title: t('复盘', 'Recap'), icon: <History className="w-5 h-5" /> },
     ] : []),
   ]
 
@@ -129,7 +130,7 @@ export function ControlCenter({
       className={cn('studio-controls', desktopControl ? 'studio-docked' : 'studio-drawer', collapsed && 'is-closed')}
     >
       <nav className="studio-nav">
-        <div role="tablist" aria-label="控制台面板">
+        <div role="tablist" aria-label={t('控制台面板', 'Console panels')}>
           {tabs.map((tab, index) => {
             const selected = tab.id === active
             return (
@@ -161,7 +162,7 @@ export function ControlCenter({
           })}
         </div>
         {!desktopControl && (
-          <button type="button" className="drawer-close" data-collapse title="收起控制台 (Esc)" onClick={() => onCollapsedChange(true)}>
+          <button type="button" className="drawer-close" data-collapse title={t('收起控制台 (Esc)', 'Collapse console (Esc)')} onClick={() => onCollapsedChange(true)}>
             <PanelRightClose size={19} />
           </button>
         )}

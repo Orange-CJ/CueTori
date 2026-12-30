@@ -1,6 +1,6 @@
 import { initial, type MemoryOp, type MemoryViewerProfile } from '../../contracts/index'
-import { externalViewerIdPattern, pluginViewerIdPattern } from '../../contracts/plugin'
-import { blivechatViewerPrefix, clip, isRecord, normalizeEventId, numericViewerIdPattern, openIdPattern } from '../types'
+import { isRecognizedViewer, restoreEventId, viewerSource } from '../../contracts/chatIdentity'
+import { clip, isRecord, normalizeEventId } from '../types'
 
 const dayMs = 86_400_000
 const maxTraitsPerViewer = 3
@@ -20,21 +20,6 @@ function selfReportedTrait(text: string): string | null {
     }
   }
   return null
-}
-
-export function isRecognizedViewer(uid: string): boolean {
-  return (
-    numericViewerIdPattern.test(uid) ||
-    (uid.startsWith(blivechatViewerPrefix) && openIdPattern.test(uid.slice(blivechatViewerPrefix.length))) ||
-    pluginViewerIdPattern.test(uid) || externalViewerIdPattern.test(uid)
-  )
-}
-
-function classifyViewerSource(uid: string): MemoryViewerProfile['source'] {
-  if (uid.startsWith(blivechatViewerPrefix)) return 'blivechat'
-  if (pluginViewerIdPattern.test(uid)) return 'plugin'
-  if (externalViewerIdPattern.test(uid)) return 'external'
-  return 'bili'
 }
 
 interface Profile {
@@ -76,7 +61,7 @@ export class ViewerProfiles {
       if (profile.lastSeen <= cutoff) continue
       profiles.push({
         uid,
-        source: classifyViewerSource(uid),
+        source: viewerSource(uid)!,
         traits: profile.traits.map(trait => ({ ...trait })),
         hitCount: profile.hitCount,
         lastSeen: profile.lastSeen,
@@ -189,8 +174,9 @@ export class ViewerProfiles {
       const traits = row.traits.flatMap((text: unknown, index) => {
         if (typeof text !== 'string' || !text.trim()) return []
         const id = sourceIds[index]
-        if (typeof id === 'string' && isEventRevoked(id)) return []
-        return [{ text: clip(text.trim(), 24), eventId: typeof id === 'string' && id ? normalizeEventId(id) : null }]
+        const eventId = typeof id === 'string' && id ? normalizeEventId(restoreEventId(id)) : null
+        if (eventId && isEventRevoked(eventId)) return []
+        return [{ text: clip(text.trim(), 24), eventId }]
       }).slice(-maxTraitsPerViewer)
       this.profiles.set(uid, { traits, lastSeen: row.lastSeen, hitCount: row.hitCount })
     }
@@ -220,6 +206,7 @@ export class ViewerProfiles {
   }
 
   record(uid: string, text: string, eventId: string | null): void {
+    if (!isRecognizedViewer(uid)) return
     const now = Date.now()
     const previous = this.profiles.get(uid)
     const profile: Profile =

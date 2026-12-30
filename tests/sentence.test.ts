@@ -1,3 +1,4 @@
+import { cosySegments } from '../server/CosySegments'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
@@ -154,7 +155,7 @@ test('short two-sentence replies use one synthesis call and a 54-character reply
     const stream = new SentenceStream('reply', 'neutral', undefined, undefined, false, { firstClauseWeakCut: true })
     const calls: string[] = []
     const pipeline = new TTSPipeline({
-      segmentText: true,
+      segments: cosySegments,
       productionRtf: 0.3,
       async *synthesize(sentence) {
         calls.push(sentence.text)
@@ -180,7 +181,7 @@ test('TTSPipeline adaptive segmentation keeps a later 38-character sentence in o
   const pipeline = new TTSPipeline(
     {
       productionRtf: 0.3,
-      segmentText: true,
+      segments: cosySegments,
       async *synthesize(sentence) {
         synthesized.push(sentence.text)
         yield { samples: new Float32Array(2400), sampleRate: audioFormat.sampleRate }
@@ -357,7 +358,7 @@ test('SentenceStream and TTSPipeline preserve negative signs and short-prefix lo
     const pipeline = new TTSPipeline(
       {
         productionRtf: 0.3,
-        segmentText: true,
+        segments: cosySegments,
         firstBufferSec: 0.5,
         initialFirstBufferSec: 0.25,
         async *synthesize(sentence) {
@@ -446,7 +447,7 @@ test('SentenceStream and TTSPipeline preserve ASCII, math (- U+2212), and fullwi
     const pipeline = new TTSPipeline(
       {
         productionRtf: 0.3,
-        segmentText: true,
+        segments: cosySegments,
         firstBufferSec: 0.5,
         initialFirstBufferSec: 0.25,
         async *synthesize(sentence) {
@@ -524,7 +525,7 @@ test('SentenceStream and TTSPipeline keep bracket-wrapped full-length decimals i
     const pipeline = new TTSPipeline(
       {
         productionRtf: 0.3,
-        segmentText: true,
+        segments: cosySegments,
         firstBufferSec: 0.5,
         initialFirstBufferSec: 0.25,
         async *synthesize(sentence) {

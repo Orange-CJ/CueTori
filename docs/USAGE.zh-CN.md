@@ -67,12 +67,12 @@ npm run build
 
 首次构建请按[快速入门中的源码准备步骤](QUICKSTART.zh-CN.md#准备编译环境和源码)下载指定版本。下方列出升级和重新构建时需要核对的选项。
 
-从源码编译时需要 Git、MSVC x64 C++ 构建工具和 Windows SDK。将[固定版本](../THIRD_PARTY.md)的 cosyvoice.cpp、GGML、CUDA 12.8 分别放入 `dependencies/cosyvoice-cpp`、`dependencies/cosy-ggml`、`dependencies/cuda-12.8`。使用 Git 检出 cosyvoice.cpp 时还要初始化 PCRE2 子模块。请使用独立的干净目录。原生库构建会先校验再应用[停止同步](../workers/patches/cosyvoice-stop-sync.patch)、[重复采样修正](../workers/patches/cosyvoice-sampler.patch)和[流式静音过滤后补足语音](../workers/patches/cosyvoice-stream-fill.patch)三份补丁，已应用的会跳过。已有旧版防重复改动时，仅在匹配[升级补丁](../workers/patches/cosyvoice-sampler-upgrade.patch)后继续。
+从源码编译时需要 Git、MSVC x64 C++ 构建工具和 Windows SDK。将[固定版本](../THIRD_PARTY.md)的 cosyvoice.cpp、GGML、CUDA 12.8 分别放入 `dependencies/cosyvoice-cpp`、`dependencies/cosy-ggml`、`dependencies/cuda-12.8`。使用 Git 检出 cosyvoice.cpp 时还要初始化 PCRE2 子模块。请使用独立的干净目录。原生库构建会先校验再应用[停止同步](../workers/patches/cosyvoice-stop-sync.patch)、[重复采样修正](../workers/patches/cosyvoice-sampler.patch)、[流式静音过滤后补足语音](../workers/patches/cosyvoice-stream-fill.patch)和[逐句清空文本缓冲区](../workers/patches/cosyvoice-speech-text.patch)四份补丁，已应用的会跳过。已有旧版防重复改动时，仅在匹配[升级补丁](../workers/patches/cosyvoice-sampler-upgrade.patch)后继续。
 
 省略 `-CudaArch` 时，`build-cosy-native.ps1` 和 `build-candidate.ps1` 用 `nvidia-smi` 自动探测本机计算能力。探测失败、检测到不同架构的多张卡，或为另一台机器编译时，请按[目标显卡](https://developer.nvidia.com/cuda/gpus)手动指定，例如在原生库构建命令末尾加 `-CudaArch 89`。
 常见 GeForce RTX 30 系用 `86`，40 系用 `89`，50 系用 `120`。此参数只决定编译目标，运行时选卡用 `cosyBackend`。
 
-采样和静音过滤修正在 `cosyvoice.dll`，CUDA 预热在 Worker EXE，升级时两者都需重新构建。支持相关算子的 CUDA 后端会在 `ready` 前预热多种宽度的 Flash Attention 和 2–16 列的矩阵乘法，减少新长度的首句等待和播放中断音。缓存未填满时启动会更慢。开播前先等语音就绪，首声延迟从收到消息起算。
+采样、静音过滤和逐句清空文本缓冲区的修正在 `cosyvoice.dll`，CUDA 预热在 Worker EXE，升级时两者都需重新构建。支持相关算子的 CUDA 后端会在 `ready` 前预热多种宽度的 Flash Attention 和 2–16 列的矩阵乘法，减少新长度的首句等待和播放中断音。缓存未填满时启动会更慢。开播前先等语音就绪，首声延迟从收到消息起算。
 
 三个构建脚本会在写入补丁或编译前，分别列出当前目标缺少的工具和文件。原生库检查 Git、源码、PCRE2 和 CUDA，Worker 检查头文件和导入库，回环程序无需 Cosy 或 CUDA。脚本不会安装依赖或更改系统设置。
 
@@ -189,7 +189,7 @@ powershell -NoProfile -File tools/start.ps1
 
 操作台的「诊断」页可按轮查看最近 100 轮首声耗时、各阶段样本数和 P50/P95，也可检查语音进程、设备、弹幕、记忆写入与舞台状态。首声时间来自设备预计起播回报。OBS 数量仅表示页面连接，首帧需另验。详见[诊断页读法](DIAGNOSTICS.zh-CN.md#如何读诊断页)。
 
-`启动桌面.cmd` 在拉起内核前会读取 `--config`（默认 `config.local.json`）。若仍含 `ttsEngine: "vox"` 或 `ttsDspEnabled: true`，会直接提示并退出。其他已移除的 Vox/DSP 遗留字段会被忽略。
+`启动桌面.cmd` 在托管启动前预检 `--config`（默认 `config.local.json`）。`--playground` 和 `--no-kernel` 跳过这次预检，后者进入桌面程序后仍会读取连接配置。若仍含 `ttsEngine: "vox"` 或 `ttsDspEnabled: true`，会直接提示并退出。其他已移除的 Vox/DSP 遗留字段会被忽略。
 
 内核、桌面、`accept.mjs` 的 `dev`、`record`、`replay`、`tts` 以及 `prepare-assets.mjs` 的带值参数都支持 `--参数 值` 和 `--参数=值`。未知、重复或缺值的参数会报错。`--input` 只用于回放，不能和直播源或 `--record` 同用。导入表情映射时须同时指定 `--model-dir`。
 
@@ -216,6 +216,8 @@ TTS worker 按 `LIVE2D_CUDA_BIN` 环境变量、`cudaBin` 配置项、项目内 
 
 也可将 `blockedWordsFile` 设为 UTF-8 文本文件的绝对路径，每行一条，空行和以 `#` 开头的行会被忽略。两处词表在启动时合并去重。文件路径非空却无法读取时，启动会报错。关闭基础词表不影响这两项。要完全停用，关闭开关并清空这两项后重启。
 
+启用回复词表后，如果某句只合成了部分音频，系统无法确定实际读到了哪个字，会停止本轮后续合成，保留字幕并标记播放未完成。整句没有产生音频时，后一句仍与前一个出音段的末尾一起检查。关闭所有词表后，单句合成失败仍允许继续播报后面的句子。
+
 过滤复用本地流式检查，无额外模型请求。命中时如果还未输出字幕，会尝试用 `blockedReply` 转场。已有输出时会打断，播出的内容无法收回。词表无法判断语义，长词可能使流式输出等待更多字符。建议先试短语，并按[开播前的注意事项](PORTABLE.zh-CN.md#ai-回复关键词过滤)安排值守。
 
 ### 运行数据与回放
@@ -227,6 +229,8 @@ TTS worker 按 `LIVE2D_CUDA_BIN` 环境变量、`cudaBin` 配置项、项目内 
 并行运行多个内核时，每个内核都要使用独立的端口和 `--runtime-dir`。**升级或回退前先退出使用同一运行目录的旧内核。** 只有两个内核都支持目录锁时，第二个内核才会在读取记忆前退出。旧版仍可能覆盖新版的记忆和 SC 撤回记录。
 
 **回放会写入记忆和撤回记录。** 使用 `--input` 时禁止把 `--runtime-dir` 指向默认直播目录 `runtime`。如直播使用自定义目录，回放也应单独选目录。新录制在每行保存 `room`，回放按录制房间重建事件和撤回 ID。旧录制缺少该字段时沿用当前配置的房间号。需要从空记忆开始时，指定一个新的回放目录。
+
+回放只接受内置录制器的两种 `source`，即 B 站 Web 的 `bilibili` 和 BliveChat 的 `blivechat-open`。升级后，手写 JSONL 若缺少 `source` 或沿用自定义来源名，回放会在该行报 `invalid recording` 并停止。外部适配器的 V1、V2 请求体不能直接用作回放文件。
 
 `runtime/memory.json` 保存对话摘要。观众资料默认关闭，设置 `viewerProfilesEnabled: true` 后才会在完整有效的回复结束时按 UID 更新观众自述特征、命中次数和最近回复时间。`viewerProfileTtlDays` 默认 30 天，过期资料从提示词、导入、控制台导出和后续落盘快照中过滤。关闭开关会停止使用和更新资料，未过期的旧资料仍保留至 TTL 到期。使用 `--runtime-dir` 时，记忆文件写入对应目录。
 
@@ -269,11 +273,12 @@ TTS worker 按 `LIVE2D_CUDA_BIN` 环境变量、`cudaBin` 配置项、项目内 
 
 - **桌面双窗**。请先按[环境准备](#环境准备)手动准备 Electron。
   - 直接双击根目录 `启动桌面.cmd`，缺少 `web/dist` 或 `web/src`、`contracts/` 有更新时会自动重新构建前端。也可在构建后运行 `npm run desktop`。若目标端口已有内核，桌面会直接连接，否则会启动托管内核。关闭舞台窗口会退出托管内核及子 worker。
+  - 脚本在预检和自动构建期间清除 V1、V2 外部输入口令和来源绑定，启动桌面前恢复这些配置。两种桌面启动方式都会过滤 [Twitch 接收器](TWITCH.md#twitch-普通聊天)专用的 `TWITCH_ACCESS_TOKEN` 和 `CUETORI_EVENT_TOKEN`。内核也会忽略共享 `.env` 中的这两个变量。
   - 如需只附着外部内核、绝不自动启动，附加 `--no-kernel`。
 - **生产前端构建**：`npm run build`（产物输出至 `web/dist`，内核直接托管）
 - **前端开发热更**：内核使用 `npm run dev -- --dev`，另开终端运行 `npm run dev --workspace web`（访问 `http://127.0.0.1:5173`）。内核默认不信任 5173 Origin，仅 `--dev` 放行。
 - **OBS 透明浏览器源**：`http://127.0.0.1:8787/?mode=obs`（配合 [tools/obs-refresh-hold.lua](../tools/obs-refresh-hold.lua) 保画面刷新时加 `&hold=1`；控制中心调整的视口与校准会通过内核实时同步至 OBS 并持久保存在 `runtime/stage-state.json`）
-  - 刷新脚本默认匹配任意场景集合中的「场景」，浏览器源名为「浏览器」。在它上方放置默认隐藏的图像源「刷新占位」。请按实际名称修改脚本设置，多个集合重名时填写「限定场景集合」。
+  - 刷新前必须在脚本设置中填写「限定场景集合」。留空、集合不符或等待时切换集合都会取消刷新。默认场景名为「场景」，浏览器源名为「浏览器」。在它上方放置默认隐藏的图像源「刷新占位」，并按实际名称修改脚本设置。
   - 首帧就绪标记默认为 `runtime/stage-ready`。指定了 `--runtime-dir` 时，把脚本里的标记文件改为该目录下的 `stage-ready`。留空则按固定时长保持静帧。
 - **生成同音色预载抢答语气词（Filler WAV）**：
   ```powershell
@@ -316,7 +321,8 @@ TTS worker 按 `LIVE2D_CUDA_BIN` 环境变量、`cudaBin` 配置项、项目内 
    .\启动桌面.cmd --config config.blivechat-candidate.local.json --runtime-dir runtime/blivechat-candidate --danmaku-source web
    ```
 
-5. **控制台热切换与一键启停**：在 `config.local.json` 配置 `blivechatConfig` 后，可在操作员控制台「路由 → 弹幕输入源」直接热切换 `Web 直连` 与 `BliveChat 身份码`，切换结果会保存至 `runtime/settings.json`（显式命令行 `--danmaku-source` 优先级更高）。若同时配置 `blivechatExecutable` 与 `blivechatPort`（默认 `12450`，或将桥接配置放在原生宿主插件目录以便自动推导 `blivechat.exe`），控制台还会提供「启动 BliveChat / 停止 BliveChat / 打开 BliveChat 页面」按钮；由内核拉起的受管 BliveChat 进程树会在内核退出时自动一并终止。
+5. **控制台热切换与一键启停**。配置 `blivechatConfig` 后，在「路由 → 弹幕输入源」切换 Web 直连与 BliveChat 身份码。选择会保存到 `runtime/settings.json`，显式命令行 `--danmaku-source` 优先。仅用 Web 且未配置桥接和可执行文件时，启动不会探测 BliveChat，内核可以使用默认的 12450 端口。
+6. **检测或启动 BliveChat**。内核端口和 `blivechatPort`（默认 12450）分开时，可点击此按钮检测外部实例。若要从控制台启动本地服务，请配置 `blivechatExecutable`，或把桥接配置放在原生宿主插件目录以便推导程序路径。退出时内核只停止自己启动的进程树。
 
 BliveChat 与 Web 直连共用聚合窗口、回复优先级和抢占限频。只有金瓜子金额大于零的礼物进入付费队列。免费礼物使用普通弹幕的名额和有效期，排在提问之后，不计入付费结算。`open_id` 保留在独立的观众标识空间，`--record` 写入的 BliveChat 消息可用现有 `--input` 回放。实际礼物和舰长都要验到回复前队列与声卡播放，再决定切生产。
 
@@ -332,9 +338,11 @@ BliveChat 与 Web 直连共用聚合窗口、回复优先级和抢占限频。�
 
 「管理明细」支持修改和测试。首次保存以[内置词库](../plugins/meme-wiki/entries.json)为底本，在当前运行目录创建 `plugins/meme-wiki/entries.json`。默认完整路径为 `runtime/plugins/meme-wiki/entries.json`。升级前请备份自己维护的词库，迁移方式见[插件接入指南](PLUGIN-HOOKS.zh-CN.md)。
 
-[插件接入指南](PLUGIN-HOOKS.zh-CN.md)包含事件订阅与过滤、模型请求前补充资料、具名工具调用与结果回传，以及默认关闭的 `POST /v1/events`。可选清单 `plugins/meme-wiki/with-tools.json` 授予两个查询工具，模型主动调用会多一次请求。原 V1 插件可沿用原有权限和握手。
+[插件接入指南](PLUGIN-HOOKS.zh-CN.md)包含事件订阅与过滤、模型请求前补充资料、具名工具调用与结果回传，以及默认关闭的本机 `POST /v1/events` 和 [`POST /v2/events`](PLUGIN-HOOKS.zh-CN.md#v2-普通聊天)。V2 普通聊天、[结构化礼物](PLUGIN-HOOKS.zh-CN.md#v2-结构化礼物)和[聊天撤回](PLUGIN-HOOKS.zh-CN.md#v2-普通聊天撤回)需在启动前同时设置 `VTUBER_EVENT_TOKENS_V2` 和 `VTUBER_EVENT_SOURCES_V2`，逐来源绑定一个房间和授权。撤回须显式授予 `message.revoke.own`，收到 `202` 后按原目标复查至 `200`。V1 变量与 Twitch 适配器保持原样。可选清单 `plugins/meme-wiki/with-tools.json` 授予两个查询工具，模型主动调用会多一次请求。原 V1 插件可沿用原有权限和握手。
 
-加 `--plugins-config <文件>` 时仅加载指定清单，保留清单授权和原有开关记录。下面用独立端口和运行目录加载两个示例。启动前按上面的环境准备完成候选配置所需的模型和音色。
+单独加 `--plugins-config <文件>` 时仅加载指定清单，保留清单授权和原有开关记录。若要同时保留内置梗百科、语音和视觉，在新内核的同一命令末尾加 `--with-builtin-plugins`，清单中只列外部插件。详见[组合加载与停用记录](PLUGIN-HOOKS.zh-CN.md#自定义清单)。回放沿用单独加载方式。
+
+显式加载随包语音、视觉时须保留[完整输入保护](PLUGIN-HOOKS.zh-CN.md#协议与授权)。下面用独立端口和运行目录加载两个示例。启动前按上面的环境准备完成候选配置所需的模型和音色。
 
 ```powershell
 npm run dev -- --config config.local.json --runtime-dir runtime/plugin-v1 --port 18787 --plugins-config plugins/examples/plugins.json
@@ -342,7 +350,7 @@ npm run dev -- --config config.local.json --runtime-dir runtime/plugin-v1 --port
 
 `stage-caption` 把舞台快照和字幕、情绪、播放事件写到内核的 stderr。`chat-greeting` 等 TTS 和音频设备首次就绪后提交一条普通聊天并打印 `chat.result`。`ok: true` 表示消息已交给内核输入入口。是否回复取决于去重、插件过滤、调度和 LLM 状态。`--input` 回放模式下，聊天提交返回 `replay_read_only`。
 
-桌面版可以用 `.\启动桌面.cmd --plugins-config plugins/examples/plugins.json` 启动。参数只在新内核启动时生效，复用内核时以该内核实际加载的清单为准。回放未指定清单时不加载插件。
+桌面版可以用 `.\启动桌面.cmd --plugins-config plugins/examples/plugins.json` 启动。端口已有内核时，单独传 `--plugins-config` 会沿用该内核已加载的插件，不会应用新清单。同时传 `--with-builtin-plugins` 时，桌面端会拒绝连接，请先关闭旧内核或选择空闲端口。回放未指定清单时不加载插件。
 
 Windows 下每代插件由一个独立的 Python 进程监督，使用内核的 `python` 配置和标准库。停止、停用、重启或插件异常退出时，同一 Job Object 内的后代也会退出。需要独立常驻的服务应单独启动。监督进程不可用时插件页会报错。
 
@@ -361,7 +369,7 @@ Windows 下每代插件由一个独立的 Python 进程监督，使用内核的 
 
 首次升级建议沿用原来的启动路径。没有新版状态文件时，内核会从本次启动路径和清单真实路径对应的旧文件中合并停用记录，原子写入新版文件并保留旧文件。此后以新版文件为准。无法匹配的旧文件不会自动合并，内核日志会提示核对启用状态。匹配到的状态文件损坏时，该清单中的插件都不会启动。面板只显示简要错误，详细信息请查内核日志。
 
-**接入新插件**。参考 [舞台读取示例](../plugins/examples/stage-caption/index.mjs) 或 [弹幕提交示例](../plugins/examples/chat-greeting/index.mjs)，为插件创建 `plugin.json`，声明唯一的 `id`、`apiVersion: 1`、相对插件目录的 `entry` 和 `permissions`。在[加载清单](../plugins/examples/plugins.json)的 `plugins` 数组中注册 `{ "manifest": "相对清单的路径", "grant": ["stage.read"] }`，授权必须是声明权限的子集。内核默认用当前 Node 启动入口文件，也可以在清单中指定 `interpreter`，填可执行文件绝对路径或 PATH 中的命令。修改清单、入口路径或授权后重启内核。只修改插件程序时，在插件页单独重启它即可。
+**接入新插件**。开发者可先做[清单静态检查和三个源码示例的离线验证](PLUGIN-HOOKS.zh-CN.md#从源码检查插件)，无需启动直播。参考 [舞台读取示例](../plugins/examples/stage-caption/index.mjs) 或 [弹幕提交示例](../plugins/examples/chat-greeting/index.mjs)，为插件创建 `plugin.json`，声明唯一的 `id`、`apiVersion: 1`、相对插件目录的 `entry` 和 `permissions`。在[加载清单](../plugins/examples/plugins.json)的 `plugins` 数组中注册 `{ "manifest": "相对清单的路径", "grant": ["stage.read"] }`，授权必须是声明权限的子集。内核默认用当前 Node 启动入口文件，也可以在清单中指定 `interpreter`，填可执行文件绝对路径或 PATH 中的命令。修改清单、入口路径或授权后重启内核。只修改插件程序时，在插件页单独重启它即可。
 
 插件通过 UTF-8 JSONL 通信，每条消息以换行结尾，日志写 stderr。内核发 `hello` 后，插件在 3 秒内回 `ready`。`stage.read` 建连后先收 `stage.snapshot`，后续 `stage.event` 的 `caption.text` 是增量。队列积压时内核发送新的 `stage.snapshot`，插件用快照替换当前字幕和播放状态。`chat.publish` 握手后即可提交，内核按 `requestId` 返回 `chat.result`，并按插件隔离消息和观众 ID。需要等音频可用的插件可以等 `chat.audio_ready`，每次连接首次就绪时发送一次。完整字段见 [插件协议](../contracts/plugin.ts)。子进程以当前用户权限运行，请加载可信的本地插件。
 

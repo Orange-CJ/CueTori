@@ -3,7 +3,7 @@ import WebSocket from 'ws'
 const origin = 'http://127.0.0.1:8789'
 
 export async function openPage(target) {
-  const cdp = new WebSocket(target.webSocketDebuggerUrl)
+  const cdp = new WebSocket(target.webSocketDebuggerUrl, { handshakeTimeout: 5000 })
   const pending = new Map()
   let id = 0
   let closedError = null
@@ -22,7 +22,7 @@ export async function openPage(target) {
     if (message.error) reject(new Error(message.error.message))
     else resolve(message.result)
   })
-  await once(cdp, 'open', { signal: AbortSignal.timeout(5000) })
+  await once(cdp, 'open')
   cdp.on('error', error => failAll(error instanceof Error ? error : new Error(String(error))))
   cdp.on('close', () => failAll(new Error('CDP connection closed')))
   return {

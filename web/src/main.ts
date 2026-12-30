@@ -86,7 +86,7 @@ async function loadStageConfig(controller: StageController): Promise<void> {
     const config = await response.json()
     if (disposed) return
     // HTTP supplies only the initial snapshot. WS owns live state once it has arrived.
-    if (controller.hasStageSnapshot || controller.activeModelUrl) return
+    if (!controller.acceptsInitialConfig()) return
     if (typeof config.modelUrl !== 'string') throw new Error('stage config invalid')
     const stored = parseCalibrationData(config.calibration)
     const storedViewport = parseViewportData(config.viewport)
@@ -97,7 +97,7 @@ async function loadStageConfig(controller: StageController): Promise<void> {
     })
   } catch (error) {
     if (disposed || (error instanceof DOMException && error.name === 'AbortError')) return
-    if (!controller.hasStageSnapshot && !controller.activeModelUrl) {
+    if (controller.acceptsInitialConfig()) {
       bus.emit('resource_error', { code: 'model_load', message: String(error) })
     }
   }
@@ -245,6 +245,7 @@ if (subtitleOnly) {
 
     if (obs) {
       if (showEmbeddedSubtitle) {
+        uiMount.classList.add('obs-subtitles')
         const { mountSubtitle } = await import('./subtitleEntry')
         if (disposed) return
         subtitleStore = new SubtitleStore(bus)

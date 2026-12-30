@@ -11,13 +11,14 @@ import { DEFAULT_PERSONA } from './config'
 const interruptBudgetMs = 200
 const interruptCount = 5
 const pilotModes = ['disabled', 'low'] as const
-type Example = Pick<WorldEvent, 'tags' | 'nickname' | 'text'>
+type Example = Pick<WorldEvent, 'tags' | 'nickname' | 'text' | 'gift' | 'membership' | 'paidMessage'>
 const examples: Example[] = [
   { tags: ['chat'], nickname: '栗子', text: '晚上好！我给家里的小猫起名叫汤圆。' },
-  { tags: ['gift'], nickname: '小桔', text: '送出 小花 ×3' },
+  { tags: ['gift'], nickname: '小桔', text: '送出 小花 ×3', gift: { room: '1', name: '小花', count: 3 } },
   { tags: ['chat'], nickname: '阿蓝', text: '你看得出我现在手里的杯子是什么颜色吗？' },
-  { tags: ['guard'], nickname: '青柠', text: '开通舰长' },
-  { tags: ['sc'], nickname: '栗子', text: '醒目留言：还记得我刚才说的小猫叫什么吗？' },
+  { tags: ['guard'], nickname: '青柠', text: '开通舰长', membership: { name: '舰长' } },
+  { tags: ['sc'], nickname: '栗子', text: '醒目留言：还记得我刚才说的小猫叫什么吗？',
+    paidMessage: { text: '还记得我刚才说的小猫叫什么吗？' } },
 ]
 const replayReplies = ['晚上好，汤圆这个名字好可爱。', '谢谢小桔送的三朵小花！', '我看不到你手里的杯子呀。',
   '欢迎青柠舰长上船！', '记得呀，你的小猫叫汤圆。']

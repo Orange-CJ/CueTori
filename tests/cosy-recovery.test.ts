@@ -11,11 +11,11 @@ import { promisify } from 'node:util'
 import type { Payload, ServerPayloads } from '../contracts/index'
 import { ContextManager } from '../server/ContextManager'
 import { CosyEngine } from '../server/CosyEngine'
+import { SpeechJob } from '../server/types'
 import { DeviceSink } from '../server/DeviceSink'
 import { Metrics } from '../server/Metrics'
 import { TTSPipeline } from '../server/TTSPipeline'
-import { TurnCoordinator } from '../server/TurnCoordinator'
-import { Window } from '../server/Window'
+import { TurnRuntime } from '../server/TurnRuntime'
 import { baseSettings, makeDummyConfig, waitForWorker } from './fixtures'
 import { fixtureDir } from './fixtures/workspace'
 
@@ -56,8 +56,8 @@ for await (const line of createInterface({input:process.stdin})) {
   await engine.start()
   await ready
   async function speak(id: string, voice: string, emotion: 'happy' | 'neutral' = 'neutral') {
-    engine.voice = voice
-    for await (const _ of engine.synthesize({ id, index: 0, text: '你好。', emotion }, t.signal)) { /* drain */ }
+    const job = SpeechJob.prepare(engine, { id, index: 0, text: '你好。', emotion }, voice)
+    for await (const _ of engine.synthesize(job, t.signal)) { /* drain */ }
   }
   await speak('legacy', config.voiceId)
   config.cosyPromptMode = 'mandarin'
@@ -107,7 +107,7 @@ for await (const line of createInterface({input:process.stdin})) {
     start = now
     estimates.length = 0
     const sentence = { id, index: 0, text: '好。', emotion: 'neutral' as const }
-    for await (const _chunk of engine.synthesize(sentence, new AbortController().signal)) { /* drain */ }
+    for await (const _chunk of engine.synthesize(SpeechJob.prepare(engine, sentence), new AbortController().signal)) { /* drain */ }
     return estimates[0]
   }
   assert.deepEqual(await opener('550,1175,1860'), { generationMs: 550, projectedIntervalMs: undefined })
@@ -140,14 +140,13 @@ for await (const line of createInterface({input:process.stdin})) {
   const published: Payload<ServerPayloads>[] = []
   const cutoffIds: string[] = []
   let pcm = 0
-  const coordinator = new TurnCoordinator({
+  const coordinator = new TurnRuntime({
     config, metrics, tts: engine, runtimeDirectory: dir, context: new ContextManager(async () => ''),
     voices: ['bench'], initialSettings: baseSettings, initialStageState: {},
     device: { ready: true, pid: 0, filler: () => false, submit: async chunk => { pcm += chunk.samples.length }, end: async () => {}, cutoff: async id => { cutoffIds.push(id) } },
     shutdownSignal: new AbortController().signal, observe: () => {}, auditDirectory: null,
   })
-  const window = new Window(metrics, coordinator.schedule, coordinator.canTriggerFiller)
-  coordinator.attach({ publish: event => published.push(event), updateSettings() {}, updateStageState() {} }, window)
+  coordinator.attach({ publish: event => published.push(event), updateSettings() {}, updateStageState() {} })
   try {
     assert.equal(await coordinator.playLocal('partial', '台词。', 'bench', 'neutral'), false)
     assert.equal(metrics.faults.has('tts_sentence'), true)
@@ -176,7 +175,6 @@ for await (const line of createInterface({input:process.stdin})) {
     t.diagnostic('B01: silent turn cut off once and exited automatically; replacement worker completed the next turn')
   } finally {
     coordinator.close()
-    window.close()
   }
 })
 
@@ -333,10 +331,10 @@ for await (const line of createInterface({input:process.stdin})) {
   const sentence = (id: string) => ({ id, index: 0, text: '台词。', emotion: 'neutral' as const })
   const collect = async (id: string) => {
     let total = 0
-    for await (const chunk of engine.synthesize(sentence(id), new AbortController().signal)) total += chunk.samples.length
+    for await (const chunk of engine.synthesize(SpeechJob.prepare(engine, sentence(id)), new AbortController().signal)) total += chunk.samples.length
     return total
   }
-  const source = engine.synthesize(sentence('backpressure'), new AbortController().signal)
+  const source = engine.synthesize(SpeechJob.prepare(engine, sentence('backpressure')), new AbortController().signal)
   const first = await source.next()
   assert.equal(first.done, false)
   await delay(800)
@@ -347,7 +345,7 @@ for await (const line of createInterface({input:process.stdin})) {
   assert.equal(await collect('tiny'), 32)
 
   const abort = new AbortController()
-  const cancelled = engine.synthesize(sentence('tail-stall'), abort.signal)
+  const cancelled = engine.synthesize(SpeechJob.prepare(engine, sentence('tail-stall')), abort.signal)
   assert.equal((await cancelled.next()).done, false)
   abort.abort()
   assert.equal((await cancelled.next()).done, true)
@@ -384,7 +382,7 @@ if (!existsSync(process.argv[2])) {
   const stdin = engine['worker']!.child.stdin
   const credit = JSON.stringify({ type: 'credit', id: 'previous', index: 0 }) + '\n'
   assert.equal(stdin.write(credit.repeat(32768)), false)
-  const pending = engine.synthesize({ ...sentence, id: 'blocked' }, abort.signal).next()
+  const pending = engine.synthesize(SpeechJob.prepare(engine, { ...sentence, id: 'blocked' }), abort.signal).next()
   const replacement = workerEvent('ready')
   abort.abort()
   assert.equal((await pending).done, true)
@@ -392,7 +390,7 @@ if (!existsSync(process.argv[2])) {
   await replacement
   assert.notEqual(engine.pid, pid)
   let samples = 0
-  for await (const chunk of engine.synthesize(sentence, new AbortController().signal)) samples += chunk.samples.length
+  for await (const chunk of engine.synthesize(SpeechJob.prepare(engine, sentence), new AbortController().signal)) samples += chunk.samples.length
   assert.equal(samples, 64)
 })
 
@@ -439,14 +437,40 @@ async function startFlowWorker(t: TestContext) {
   return fixture
 }
 
+test('GPU notifications cannot dispatch a cancelled job or strand a pending successor', { timeout: 5000 }, async t => {
+  const { engine, workerEvent } = await startFlowWorker(t)
+  const logs = t.mock.method(console, 'error', () => {})
+  const send = t.mock.method(engine['worker']!, 'send')
+  const first = new AbortController()
+  engine.onGpuBusy = busy => {
+    if (busy) first.abort()
+    else throw Error('busy observer')
+  }
+  const run = (id: string, signal: AbortSignal) => engine.synthesize(SpeechJob.prepare(engine, sentenceFor(id)), signal)
+  assert.equal((await run('before-write', first.signal).next()).done, true)
+  assert.equal(send.mock.callCount(), 0)
+
+  const previous = new AbortController()
+  const active = run('old', previous.signal)
+  await active.next()
+  const cancelling = workerEvent('cancelling')
+  previous.abort()
+  await cancelling
+  let samples = 0
+  for await (const chunk of run('next', t.signal)) samples += chunk.samples.length
+  assert.equal(samples, 64)
+  assert.equal((await active.next()).done, true)
+  assert.ok(logs.mock.calls.some(c => c.arguments[0] === 'tts.gpuBusy'))
+})
+
 test('Cosy rejects overlapping consumers and close discards queued PCM synchronously', async t => {
   const { engine, workerEvent } = await startFlowWorker(t)
   const full = workerEvent('full')
   const failures: string[] = []
-  const queued = engine.synthesize(sentenceFor('queued'), new AbortController().signal, f => failures.push(f))
+  const queued = engine.synthesize(SpeechJob.prepare(engine, sentenceFor('queued')), new AbortController().signal, f => failures.push(f))
   assert.equal((await queued.next()).value.samples.length, 40)
   await full
-  await assert.rejects(engine.synthesize(sentenceFor('overlap'), new AbortController().signal).next(), /busy/u)
+  await assert.rejects(engine.synthesize(SpeechJob.prepare(engine, sentenceFor('overlap')), new AbortController().signal).next(), /busy/u)
   const closing = engine.close()
   assert.equal(engine.ready, false)
   assert.equal((await queued.next()).done, true)
@@ -459,7 +483,7 @@ for (const reason of ['abort', 'abort-during-end', 'abort-after-end', 'exit']) {
     const { engine, workerEvent } = await startFlowWorker(t)
     const old = new AbortController()
     const sentence = sentenceFor('old')
-    const first = engine.synthesize(sentence, old.signal)
+    const first = engine.synthesize(SpeechJob.prepare(engine, sentence), old.signal)
     assert.equal((await first.next()).done, false)
     const pid = engine.pid
     if (reason === 'exit') {
@@ -481,7 +505,7 @@ for (const reason of ['abort', 'abort-during-end', 'abort-after-end', 'exit']) {
       await cancelling
     }
     const currentPid = engine.pid
-    const next = engine.synthesize(sentenceFor('next'), new AbortController().signal)
+    const next = engine.synthesize(SpeechJob.prepare(engine, sentenceFor('next')), new AbortController().signal)
     assert.equal((await next.next()).value.samples.length, 40)
     if (reason === 'exit') await assert.rejects(first.next(), /exit=/u)
     else assert.equal((await first.next()).done, true)
@@ -495,21 +519,37 @@ for (const reason of ['abort', 'abort-during-end', 'abort-after-end', 'exit']) {
 test('a stuck Cosy cancel expires independently and a waiting sentence can itself be aborted', async t => {
   const { engine, workerEvent } = await startFlowWorker(t)
   const pid = engine.pid
-  const first = engine.synthesize(sentenceFor('stuck'), new AbortController().signal)
+  const first = engine.synthesize(SpeechJob.prepare(engine, sentenceFor('stuck')), new AbortController().signal)
   assert.equal((await first.next()).done, false)
   const cancelling = workerEvent('cancelling')
   const ready = workerEvent('ready')
   await first.return(undefined)
   await cancelling
   const waiting = new AbortController()
-  const skipped = engine.synthesize(sentenceFor('skip'), waiting.signal).next()
+  const skipped = engine.synthesize(SpeechJob.prepare(engine, sentenceFor('skip')), waiting.signal).next()
   waiting.abort()
   assert.equal((await skipped).done, true)
   await ready
   assert.notEqual(engine.pid, pid)
   let samples = 0
-  for await (const chunk of engine.synthesize(sentenceFor('next'), new AbortController().signal)) samples += chunk.samples.length
+  for await (const chunk of engine.synthesize(SpeechJob.prepare(engine, sentenceFor('next')), new AbortController().signal)) samples += chunk.samples.length
   assert.equal(samples, 64)
+})
+
+test('synchronous close on GPU busy reports the pending sentence without dispatch', async t => {
+  const { engine } = await startFlowWorker(t)
+  const send = t.mock.method(engine['worker']!, 'send')
+  const failures: string[] = []
+  engine.onGpuBusy = busy => {
+    if (!busy) return
+    engine.onGpuBusy = undefined
+    void engine.close()
+  }
+  const job = SpeechJob.prepare(engine, sentenceFor('close'))
+  assert.ok((await engine.synthesize(job, new AbortController().signal, f => failures.push(f)).next()).done)
+  assert.equal(send.mock.callCount(), 0)
+  assert.deepEqual(failures, ['failed'])
+  assert.equal(engine.ready, false)
 })
 
 test('matching Cosy end totals cannot credit implausibly short Mandarin output as complete', async t => {
@@ -518,13 +558,13 @@ test('matching Cosy end totals cannot credit implausibly short Mandarin output a
   const failures: string[] = []
   const input = { ...sentenceFor('ended'), text: '今天的海风吹过蓝色风筝，录音里可以听见这段完整的话。' }
   let samples = 0
-  for await (const chunk of engine.synthesize(input, signal, f => failures.push(f))) samples += chunk.samples.length
+  for await (const chunk of engine.synthesize(SpeechJob.prepare(engine, input), signal, f => failures.push(f))) samples += chunk.samples.length
   assert.equal(samples, 64)
   assert.deepEqual(failures, ['partial'])
   assert.equal(metrics.counters.get('tts.short_audio'), 1)
   assert.equal(metrics.faults.has('tts_sentence'), true)
   assert.equal(engine.productionRtf, 1)
-  for await (const _ of engine.synthesize(sentenceFor('next'), signal, f => failures.push(f))) {}
+  for await (const _ of engine.synthesize(SpeechJob.prepare(engine, sentenceFor('next')), signal, f => failures.push(f))) {}
   assert.deepEqual(failures, ['partial'])
   assert.equal(engine.productionRtf, 7.5)
 })
@@ -533,10 +573,10 @@ test('invalid Cosy end totals cannot change RTF and callback chatter cannot mask
   const { engine } = await startFlowWorker(t)
   const failures: string[] = []
   const signal = new AbortController().signal
-  for await (const _ of engine.synthesize(sentenceFor('bad-end'), signal, f => failures.push(f))) {}
+  for await (const _ of engine.synthesize(SpeechJob.prepare(engine, sentenceFor('bad-end')), signal, f => failures.push(f))) {}
   assert.deepEqual(failures, ['partial'])
   assert.equal(engine.productionRtf, 1)
-  await assert.rejects(engine.synthesize(sentenceFor('callbacks'), signal).next(), /progress timeout/u)
+  await assert.rejects(engine.synthesize(SpeechJob.prepare(engine, sentenceFor('callbacks')), signal).next(), /progress timeout/u)
 })
 
 test('Cosy exit breaks a real DeviceSink credit wait and the same sink plays the next turn', { timeout: 8000 }, async t => {
@@ -549,10 +589,11 @@ test('Cosy exit breaks a real DeviceSink credit wait and the same sink plays the
   }, null, { workerArgs: ['-e', `
     const send = frame => console.log(JSON.stringify(frame))
     send({type:'ready'})
-    send({type:'capacity',samples:1})
+    send({type:'capacity',samples:64})
+    let queued = 0
     require('node:readline').createInterface({input:process.stdin}).on('line', line => {
-      const {type,id} = JSON.parse(line)
-      if (type === 'submit') send({type:'submitted'})
+      const {type,id,sampleCount} = JSON.parse(line)
+      if (type === 'submit' && (id !== 'queued' || (queued += sampleCount) === 64)) send({type:'submitted'})
       if (type === 'cutoff') {
         send({type:'cutoff_done',id})
         send({type:'capacity',samples:64})
@@ -564,14 +605,13 @@ test('Cosy exit breaks a real DeviceSink credit wait and the same sink plays the
   device.start()
   await ready
   const devicePid = device.pid
-  const coordinator = new TurnCoordinator({
+  const coordinator = new TurnRuntime({
     config, metrics, tts: engine, device, runtimeDirectory: dir, context: new ContextManager(async () => ''),
     voices: ['bench'], initialSettings: baseSettings, initialStageState: {},
     shutdownSignal: new AbortController().signal, observe: () => {}, auditDirectory: null,
   })
-  const window = new Window(metrics, coordinator.schedule, coordinator.canTriggerFiller)
-  coordinator.attach({ publish() {}, updateSettings() {}, updateStageState() {} }, window)
-  t.after(() => { coordinator.close(); window.close() })
+  coordinator.attach({ publish() {}, updateSettings() {}, updateStageState() {} })
+  t.after(() => coordinator.close())
   const submitted = once(events, 'submitted')
   const failed = assert.rejects(coordinator.playLocal('queued', '测试。', 'bench', 'neutral'), /exit=/u)
   await submitted
@@ -661,7 +701,7 @@ for await (const line of createInterface({input:process.stdin})) {
   await ready
   const failures: string[] = []
   for await (const _chunk of engine.synthesize(
-    { id: 'bad-ms', index: 0, text: '测试。', emotion: 'neutral' },
+    SpeechJob.prepare(engine, { id: 'bad-ms', index: 0, text: '测试。', emotion: 'neutral' }),
     new AbortController().signal,
     reason => failures.push(reason)
   )) {}

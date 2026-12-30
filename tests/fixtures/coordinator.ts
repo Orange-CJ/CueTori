@@ -2,10 +2,9 @@ import type { TestContext } from 'node:test'
 import { EventEmitter } from 'node:events'
 import type { RequestListener } from 'node:http'
 import { audioFormat, type AudioChunk, type Payload, type Sentence, type ServerPayloads } from '../../contracts/index'
-import { Window } from '../../server/Window'
-import { ContextManager } from '../../server/ContextManager'
+import type { ContextManager } from '../../server/ContextManager'
 import { Metrics } from '../../server/Metrics'
-import { TurnCoordinator, type CoordinatorDeps } from '../../server/TurnCoordinator'
+import { createTurnSession, type CoordinatorDeps } from '../../server/TurnRuntime'
 import { baseSettings, makeDummyConfig, samplePcm } from '../fixtures'
 import { fixtureDir } from './workspace'
 import { llmEndpoint } from './sse'
@@ -25,11 +24,6 @@ export async function setupCoordinator(
   const dir = await fixtureDir(t, 'vtuber-coordinator-')
   const llmUrl = await llmEndpoint(t, llm)
   const metrics = new Metrics()
-  const context = options.context ?? new ContextManager(async () => '', undefined, {
-    enabled: true,
-    ttlDays: 30,
-    persistHistory: true,
-  })
   const events: Payload<ServerPayloads>[] = []
   const notices = new EventEmitter()
   const deviceCalls: string[] = []
@@ -53,7 +47,7 @@ export async function setupCoordinator(
     },
   }
 
-  const coordinator = new TurnCoordinator({
+  const session = createTurnSession({
     config: makeDummyConfig({
       llmUrl,
       ttsPlaybackMode: 'stream',
@@ -61,7 +55,10 @@ export async function setupCoordinator(
     }),
     runtimeDirectory: dir,
     metrics,
-    context,
+    ...(options.context ? { context: options.context } : {
+      summarize: async () => '',
+      profiles: { enabled: true, ttlDays: 30, persistHistory: true },
+    }),
     tts: {
       ready: options.ttsReady ?? true,
       voice: 'bench',
@@ -75,18 +72,15 @@ export async function setupCoordinator(
     voices: ['bench'],
     initialSettings: { ...baseSettings, ...options.settingsOverrides },
     initialStageState: {},
-    shutdownSignal: new AbortController().signal,
     observe: () => {},
     auditDirectory: null,
     idleIntervalOverrideMs: options.idleIntervalOverrideMs,
   })
 
-  const window = new Window(metrics, coordinator.schedule, coordinator.canTriggerFiller)
-  t.after(() => {
-    window.close()
-    coordinator.close()
-  })
-  coordinator.attach(
+  t.after(session.stop)
+  const { coordinator } = session
+  const { context } = coordinator
+  const window = session.start(
     {
       publish(event) {
         events.push(event)
@@ -94,9 +88,8 @@ export async function setupCoordinator(
       },
       updateSettings() {},
       updateStageState() {},
-    },
-    window
+    }
   )
 
-  return { coordinator, context, metrics, events, notices, deviceCalls, spokenSentences, window, dir }
+  return { session, coordinator, context, metrics, events, notices, deviceCalls, spokenSentences, window, dir }
 }

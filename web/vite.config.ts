@@ -9,6 +9,7 @@ export default defineConfig({
     apply: 'build',
     async generateBundle() {
       this.emitFile({ type: 'asset', fileName: 'rehearsal.html', source: await rehearsalHtml() })
+      this.emitFile({ type: 'asset', fileName: 'playground.html', source: await rehearsalHtml(true) })
     },
   }],
   server: {

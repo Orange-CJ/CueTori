@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { Sentence } from '../contracts/index'
 import { CosyEngine } from '../server/CosyEngine'
+import { SpeechJob } from '../server/types'
 import { normalizeCosySpeechText } from '../server/CosyTextNormalizer'
 import { Metrics } from '../server/Metrics'
 import { WorkerProcess } from '../server/WorkerProcess'
@@ -105,7 +106,12 @@ test('CosyEngine sends normalized synth text to the worker and preserves the ori
     await engine['receive'](worker, { type: 'end', id: sentence.id, index: sentence.index, cancelled: true })
   })
 
-  for await (const _chunk of engine.synthesize(sentence, new AbortController().signal)) {
+  const signal = new AbortController().signal
+  const job = SpeechJob.prepare(engine, sentence)
+  assert.equal(job.voice, engine.voice)
+  assert.ok(Object.isFrozen(job))
+  await assert.rejects(engine.synthesize({ ...job, text: 'changed' }, signal).next(), /prepared speech job/)
+  for await (const _chunk of engine.synthesize(job, signal)) {
     // Drain the job.
   }
   assert.deepEqual(send.mock.calls.map(call => call.arguments), [[{ type: 'synth', ...original, text: spokenLiveText }]])
@@ -124,7 +130,7 @@ test('CosyEngine reports direct close as a synthesis failure and stays stopped',
 
   const failures: string[] = []
   const sentence: Sentence = { id: 'close', index: 0, text: '还在合成。', emotion: 'neutral' }
-  const next = engine.synthesize(sentence, new AbortController().signal, failure => failures.push(failure)).next()
+  const next = engine.synthesize(SpeechJob.prepare(engine, sentence), new AbortController().signal, failure => failures.push(failure)).next()
   await engine.close()
   assert.equal((await next).done, true)
   assert.deepEqual(failures, ['failed'])

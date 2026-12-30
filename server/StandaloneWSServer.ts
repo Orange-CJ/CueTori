@@ -8,7 +8,7 @@ import { shutdownMs } from '../contracts/shutdown.mjs'
 import { tuning } from './config'
 import { decodeControl } from './transport/control'
 import { HttpRoutes, type HttpOptions } from './transport/HttpRoutes'
-import { isRecord } from './types'
+import { errorMessage, isRecord, notify, notifyCount, readDiagnostic } from './types'
 
 export { decodeControl, decodeStageState } from './transport/control'
 
@@ -34,7 +34,7 @@ export class StandaloneWSServer {
   private readonly routes: HttpRoutes
   private http = createServer((req, res) => {
     void this.routes.handle(req, res).catch(error => {
-      console.error('http.io', String(error))
+      console.error('http.io', errorMessage(error))
       if (!res.headersSent) res.writeHead(500)
       res.end()
     })
@@ -98,7 +98,10 @@ export class StandaloneWSServer {
     this.settings = settings
     this.stageState = stageState
     this.blivechatHost = blivechatHost
-    this.options = { ...required, demo, llmModel, onStageReady, getMemoryDirty, getOperatorStatus, getVtsStatus, getDiagnostics, pluginHost, externalEvents, ttsLabel, desktopToken, dev, blivechatAvailable, onStageEvent }
+    this.options = { ...required, demo, llmModel, onStageReady, getMemoryDirty, getOperatorStatus,
+      // A status read failure must not look like a switch to the native renderer.
+      getVtsStatus: getVtsStatus && (() => readDiagnostic('ws.vts_status', getVtsStatus) ?? { state: 'error' }),
+      getDiagnostics, pluginHost, externalEvents, ttsLabel, desktopToken, dev, blivechatAvailable, onStageEvent }
     this.routes = new HttpRoutes(this.options, token, {
       stageSnapshot: () => this.stageSnapshot(),
       obsConnections: () => [...this.clients].filter(([ws, state]) => state.obs && ws.readyState === WebSocket.OPEN).length,
@@ -144,15 +147,8 @@ export class StandaloneWSServer {
           revision: this.settings.revision,
           mood_baseline: this.settings.mood_baseline,
         })
-        if (
-          this.options.getVtsStatus ||
-          this.stageState.viewport !== undefined ||
-          this.stageState.calibration !== undefined ||
-          this.stageState.modelUrl !== undefined ||
-          this.options.modelUrl !== ''
-        ) {
-          this.send(client, { type: 'stage_sync', ...this.stageSnapshot() })
-        }
+        // An explicit empty model clears a previous session on surviving browser sources.
+        this.send(client, { type: 'stage_sync', ...this.stageSnapshot() })
         if (operator) {
           this.send(client, this.settingsEvent())
           if (this.options.getOperatorStatus)
@@ -166,28 +162,28 @@ export class StandaloneWSServer {
           this.send(client, { type: 'STATE_THINKING', id: this.stageThinkingId })
         for (const event of this.stagePlaybackSnapshot()) this.send(client, event)
         client.on('close', () => this.clients.delete(client))
-        client.on('error', error => console.error('ws.io', String(error)))
+        client.on('error', error => console.error('ws.io', errorMessage(error)))
         client.on('message', data => {
           if (!operator) return
           let raw: unknown
           try {
             raw = JSON.parse(data.toString())
           } catch {
-            this.options.metrics.count('control.invalid')
+            notifyCount(this.options.metrics, 'control.invalid')
             return
           }
           let frame: ClientFrame
           try {
             frame = decodeControl(raw)
           } catch (error) {
-            this.options.metrics.count('control.invalid')
+            notifyCount(this.options.metrics, 'control.invalid')
             if (isRecord(raw) && typeof raw.requestId === 'string' && raw.requestId.length <= 80) {
               this.send(client, {
                 type: 'ack',
                 requestId: raw.requestId,
                 ok: false,
                 revision: this.settings.revision,
-                message: `参数校验失败：${error instanceof Error ? error.message : String(error)}`,
+                message: `参数校验失败：${error instanceof Error ? error.message : errorMessage(error)}`,
               })
             }
             return
@@ -200,12 +196,12 @@ export class StandaloneWSServer {
             return
           }
           if (frame.type === 'BARGE_IN') {
-            void this.options.onCommand(frame).catch(error => console.error('control.interrupt', String(error)))
+            void this.options.onCommand(frame).catch(error => console.error('control.interrupt', errorMessage(error)))
             return
           }
           if (frame.type === 'PONG') {
             if (!this.shuttingDown) {
-              void this.options.onCommand(frame, true).catch(error => console.error('control.pong', String(error)))
+              void this.options.onCommand(frame, true).catch(error => console.error('control.pong', errorMessage(error)))
             }
             return
           }
@@ -229,7 +225,7 @@ export class StandaloneWSServer {
           }
           if (frame.type === 'QUEUE_CONTROL') {
             void this.options.onCommand(frame).catch(error => {
-              console.error('control.queue', String(error))
+              console.error('control.queue', errorMessage(error))
               this.send(client, { type: 'ack', requestId: frame.requestId, ok: false,
                 revision: this.settings.revision, message: '队列操作失败' })
             })
@@ -237,7 +233,7 @@ export class StandaloneWSServer {
           }
           if (frame.type === 'PREVIEW') {
             void this.options.onCommand(frame).catch(error => {
-              console.error('control.preview', String(error))
+              console.error('control.preview', errorMessage(error))
               this.send(client, {
                 type: 'ack',
                 requestId: frame.requestId,
@@ -252,7 +248,7 @@ export class StandaloneWSServer {
             const operation = this.options.onCommand(frame).then(result => {
               if (result !== undefined) this.recordShutdownWriteError(result.writeError)
             }).catch(error => {
-              console.error('control.blivechat_host', String(error))
+              console.error('control.blivechat_host', errorMessage(error))
               this.recordShutdownWriteError(error)
               this.send(client, {
                 type: 'ack',
@@ -271,7 +267,7 @@ export class StandaloneWSServer {
               if (result !== undefined) this.recordShutdownWriteError(result.writeError)
             })
             .catch(error => {
-              console.error('control.io', String(error))
+              console.error('control.io', errorMessage(error))
               this.recordShutdownWriteError(error)
               this.send(client, {
                 type: 'ack',
@@ -288,7 +284,7 @@ export class StandaloneWSServer {
     this.starting = new Promise<void>((done, reject) => {
       const onListening = () => {
         this.http.off('error', onError)
-        this.http.on('error', error => console.error('http.server', String(error)))
+        this.http.on('error', error => console.error('http.server', errorMessage(error)))
         const addr = this.http.address()
         if (addr && typeof addr === 'object') this.routes.port = addr.port
         done()
@@ -372,16 +368,18 @@ export class StandaloneWSServer {
     ]
   }
   private send(client: WebSocket, event: Payload<ServerPayloads>): void {
-    const state = this.clients.get(client)
-    if (state === undefined) return
-    if (client.readyState !== WebSocket.OPEN) return
-    if (client.bufferedAmount > initial.slowClientBytes) {
-      this.options.metrics.count('ws.slow_client')
-      client.terminate()
-      return
-    }
-    const now = Date.now()
-    client.send(JSON.stringify({ ...event, seq: ++state.seq, sentAt: now, t_server: now }))
+    notify('ws.send', () => {
+      const state = this.clients.get(client)
+      if (state === undefined) return
+      if (client.readyState !== WebSocket.OPEN) return
+      if (client.bufferedAmount > initial.slowClientBytes) {
+        client.terminate()
+        notifyCount(this.options.metrics, 'ws.slow_client')
+        return
+      }
+      const now = Date.now()
+      return client.send(JSON.stringify({ ...event, seq: ++state.seq, sentAt: now, t_server: now }))
+    })
   }
   publish(event: Payload<ServerPayloads>, audience: 'stage' | 'operator' | 'all' = 'all'): void {
     // Operator commands also publish health between ticks. A missing vts means a switch back to Core.
@@ -391,12 +389,14 @@ export class StandaloneWSServer {
       (event.type === 'control' && event.reasoning_chunk !== undefined) ||
       event.type === 'settings' ||
       event.type === 'operator_status' ||
+      event.type === 'memory_snapshot' ||
+      event.type === 'memory_dirty' ||
       event.type === 'metrics' ||
       event.type === 'ack'
     )
       audience = 'operator'
-    if (audience !== 'operator') {
-      let forwardStageEvent = true
+    let forwardStageEvent = audience !== 'operator'
+    if (forwardStageEvent) {
       if (event.type === 'STATE_THINKING') this.stageThinkingId = event.id
       else if (
         (event.type === 'THINKING_END' || event.type === 'speech_start' || event.type === 'playback_start' ||
@@ -453,20 +453,15 @@ export class StandaloneWSServer {
           this.stageTurn = null
         }
       }
-      if (forwardStageEvent) {
-        try {
-          this.options.onStageEvent(event)
-        } catch (error) {
-          console.error('ws.stage_event', String(error))
-        }
-      }
     }
     for (const [client, state] of this.clients)
       if (audience === 'all' || audience === state.role) this.send(client, event)
+    // A local subscription can publish a cutoff synchronously. Send its cause first.
+    if (forwardStageEvent) notify('ws.stage_event', () => this.options.onStageEvent(event))
   }
   private recordShutdownWriteError(error: unknown): void {
     if (!this.shuttingDown) return
-    console.error('hub.shutdown_write', String(error))
+    console.error('hub.shutdown_write', errorMessage(error))
     this.shutdownWriteErrors.push(error)
   }
   beginShutdown(): void {

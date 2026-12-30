@@ -354,9 +354,12 @@ export class BypassClient {
           if (this.revoked.size > 128) this.revoked.delete(this.revoked.keys().next().value!)
         }
         if (frame.type === 'control') {
+          // The browser operator shares this bus with the embedded stage.
+          if (frame.reasoning_chunk !== undefined) {
+            if (this.operator) this.bus.emit('reasoning', { id: frame.id, delta: frame.reasoning_chunk })
+            return
+          }
           if (frame.text_chunk !== undefined) this.bus.emit('text', { id: frame.id, delta: frame.text_chunk })
-          if (this.operator && frame.reasoning_chunk !== undefined)
-            this.bus.emit('reasoning', { id: frame.id, delta: frame.reasoning_chunk })
           this.bus.emit('gaze', { target: frame.gaze_target })
         }
         if (frame.type === 'playback_start' || frame.type === 'speech_end') {

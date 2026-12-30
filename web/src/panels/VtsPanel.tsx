@@ -1,3 +1,5 @@
+import { t } from '../locale'
+import { operatorLabel } from '../operatorText'
 import { Frame, Layers } from 'lucide-react'
 import type { VtsStatus } from '../../../contracts/index'
 import { StudioCard } from '../ui/primitives'
@@ -23,20 +25,20 @@ export function VtsPanel({ status: { state, fps }, desktop, overview }: {
   const drift = fps !== undefined && Math.abs(fps - 60) > 5
   const origin = typeof window === 'undefined' ? 'http://127.0.0.1:8787' : window.location.origin
   return <>
-    {overview && <StudioCard title="VTube Studio" icon={<Frame />} hint="在 VTS 中调整模型、视口和参数映射。">
+    {overview && <StudioCard title="VTube Studio" icon={<Frame />} hint={t('在 VTS 中调整模型、视口和参数映射。', 'Adjust the model, viewport and parameters in VTS.')}>
       <div className="flex flex-col gap-2 text-xs leading-5">
-        <p role="status" className={state === 'ready' ? 'text-emerald-400' : 'text-amber-300'}>{messages[state]}</p>
-        <p className="tabular-nums">渲染帧率　{fps === undefined ? '等待采样' : fps + ' fps'}　·　目标 60 fps</p>
-        {drift && <p className="text-amber-300">请检查 VTS 是否固定 60 fps，以及 GPU 余量。</p>}
-        {desktop && <p>关闭控制台会退出本次桌面会话。VTS 由你单独管理。</p>}
+        <p role="status" className={state === 'ready' ? 'text-emerald-400' : 'text-amber-300'}>{operatorLabel(messages[state])}</p>
+        <p className="tabular-nums">{t('渲染帧率', 'Frame rate')}　{fps === undefined ? t('等待采样', 'Waiting for samples') : fps + ' fps'}　{t('·　目标 60 fps', '· Target 60 fps')}</p>
+        {drift && <p className="text-amber-300">{t('请检查 VTS 是否固定 60 fps，以及 GPU 余量。', 'Check VTS is locked to 60 fps and has enough GPU headroom.')}</p>}
+        {desktop && <p>{t('关闭控制台会退出本次桌面会话。VTS 由你单独管理。', 'Closing the console ends this desktop session. You manage VTS separately.')}</p>}
       </div>
     </StudioCard>}
     <RendererSwitchCard current="vts" desktop={desktop} vtsState={state} />
-    {overview && <StudioCard title="OBS · Spout2" icon={<Layers />} hint="在 OBS 预览中单独核对画面。">
+    {overview && <StudioCard title="OBS · Spout2" icon={<Layers />} hint={t('在 OBS 预览中单独核对画面。', 'Check the video in OBS preview.')}>
       <div className="flex flex-col gap-2 text-xs leading-5">
-        <p>VTS 开启透明黑底和 Spout2，OBS 选择对应实例的发送端（默认 VTubeStudioSpout），使用 Premultiplied Alpha 和 1∶1 缩放。</p>
-        <p>构图调好后，在 VTS 中锁定模型位置，防止误缩放。桥接不会修改构图。</p>
-        <p>只保留一个角色源。字幕浏览器源沿用以下地址，声音沿用当前声卡。</p>
+        <p>{t('VTS 开启透明黑底和 Spout2，OBS 选择对应实例的发送端（默认 VTubeStudioSpout），使用 Premultiplied Alpha 和 1∶1 缩放。', 'Enable transparent black and Spout2 in VTS. In OBS choose the matching sender (default VTubeStudioSpout), Premultiplied Alpha and 1∶1 scale.')}</p>
+        <p>{t('构图调好后，在 VTS 中锁定模型位置，防止误缩放。桥接不会修改构图。', 'Lock the model position in VTS when ready to prevent accidental zoom. The bridge preserves your framing.')}</p>
+        <p>{t('只保留一个角色源。字幕浏览器源沿用以下地址，声音沿用当前声卡。', 'Keep one avatar source. Use the subtitle URL below and your current audio device.')}</p>
         <code className="select-text break-all">{origin}/?mode=subtitle</code>
       </div>
     </StudioCard>}

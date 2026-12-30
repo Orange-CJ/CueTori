@@ -1,5 +1,10 @@
 const { contextBridge, ipcRenderer } = require('electron')
 
+contextBridge.exposeInMainWorld('desktopLocale', {
+  get: () => ipcRenderer.sendSync('desktop:locale'),
+  set: lang => ipcRenderer.sendSync('desktop:locale', lang),
+})
+
 // No paths, commands or arbitrary IPC channels are accepted from the control window.
 contextBridge.exposeInMainWorld('desktopControl', {
   rendererState: () => ipcRenderer.invoke('desktop:renderer-state'),

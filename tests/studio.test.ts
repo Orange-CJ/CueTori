@@ -208,6 +208,9 @@ test('voice navigation preserves listening until header stop or desktop close, a
       const win = new BrowserWindow({ show: false, webPreferences: {
         sandbox: true, backgroundThrottling: false, preload: ${JSON.stringify(resolve('desktop/control-preload.cjs'))},
       } })
+      const locale = await import(${JSON.stringify(pathToFileURL(resolve('desktop/locale.mjs')).href)})
+      locale.initLocale(__dirname)
+      locale.bindLocale(win.webContents, require('node:url').pathToFileURL(require('node:path').join(__dirname, 'index.html')).href)
       const session = win.webContents.session
       session.setPermissionRequestHandler((_, __, allow) => allow(false))
       session.setPermissionCheckHandler(() => false)
@@ -335,6 +338,21 @@ test('diagnostics distinguish estimated playout gaps, per-stage counts and stage
     { timing: { ...data.timing, turns: Array(101).fill(data.timing.turns[0]) } },
     { timing: { ...data.timing, percentiles: {} } }, { obsConnections: 1.5 }, { modelUrl: 'https://invalid' },
   ]) assert.equal(isOperatorDiagnostics({ ...data, ...invalid }), false)
+})
+
+test('diagnostics keep external admission separate from the built-in input and shared queue', () => {
+  const source = 'a'.repeat(48)
+  const row = { source, lastAcceptedAt: 123, lastRejected: { at: 456, status: 429 } }
+  const data = { ...diagnostics(), externalSources: [row, { source: 'second', lastAcceptedAt: null, lastRejected: null }] }
+  assert.ok(isOperatorDiagnostics(data))
+  const html = renderToStaticMarkup(createElement(DiagnosticsReadout, { data, pin: '', setPin() {}, stage: null }))
+  assert.match(html, /Web 直连.*共用队列.*2 轮/s)
+  assert.ok(html.includes(source))
+  assert.match(html, /在线状态未知.*最近受理.*429.*限流.*second.*尚未受理/s)
+  for (const externalSources of [
+    [row, row], [{ ...row, source: 'bad:name' }], [{ ...row, lastAcceptedAt: -1 }],
+    [{ ...row, lastRejected: { at: 0, status: 202 } }], Array.from({ length: 33 }, (_, i) => ({ ...row, source: String(i) })),
+  ]) assert.equal(isOperatorDiagnostics({ ...data, externalSources }), false)
 })
 
 test('diagnostic polling aborts on hide, disconnect and disposal, ignoring prior sessions and bad data', async t => {

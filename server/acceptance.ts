@@ -1,3 +1,4 @@
+import { cosySegments } from './CosySegments'
 import { randomUUID } from 'node:crypto'
 import { EventEmitter, once } from 'node:events'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
@@ -17,15 +18,13 @@ import {
 } from '../contracts/index'
 import { DEFAULT_PERSONA, loadConfig, type Config } from './config'
 import { llmApiKey, llmKeyEnv } from './LlmEndpoint'
-import { ContextManager } from './ContextManager'
 import { CosyEngine } from './CosyEngine'
 import { DanmakuClient } from './DanmakuClient'
 import { DEFAULT_EMOTION_GAIN_DB, DEFAULT_TARGET_RMS_DBFS } from './LoudnessNormalizer'
 import { Metrics } from './Metrics'
 import { StandaloneWSServer } from './StandaloneWSServer'
 import { TTSPipeline } from './TTSPipeline'
-import { TurnCoordinator, type CoordinatorDeps } from './TurnCoordinator'
-import { Window } from './Window'
+import { TurnRuntime, type CoordinatorDeps } from './TurnRuntime'
 import type { HardwareOptions } from './acceptanceRuntime'
 
 export type AcceptanceStatus = 'PASS' | 'FAIL' | 'INCOMPLETE'
@@ -121,12 +120,35 @@ function makeBaselineSettings(): Settings {
   }
 }
 
+// Only source inspection needs the compiler. Ignore comments and lookalike bindings outside super().
+async function hasCompletionBinding(source: string): Promise<boolean> {
+  const ts = (await import('typescript')).default
+  const file = ts.createSourceFile('TurnRuntime.ts', source, ts.ScriptTarget.Latest)
+  const runtime = file.statements.filter(ts.isClassDeclaration).find(node => node.name?.text === 'TurnRuntime')
+  const ctor = runtime?.members.find(ts.isConstructorDeclaration)
+  for (const statement of ctor?.body?.statements ?? []) {
+    if (!ts.isExpressionStatement(statement)) continue
+    const call = statement.expression
+    if (!ts.isCallExpression(call) || call.expression.kind !== ts.SyntaxKind.SuperKeyword) continue
+    const deps = call.arguments[0]
+    if (!deps || !ts.isObjectLiteralExpression(deps)) return false
+    const value = deps.properties.filter(ts.isPropertyAssignment)
+      .find(property => property.name.getText(file) === 'completion')?.initializer
+    return !!value && ts.isBinaryExpression(value) && value.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken &&
+      ts.isPropertyAccessExpression(value.left) && value.left.expression.getText(file) === 'input' &&
+      value.left.name.text === 'completion' && ts.isCallExpression(value.right) &&
+      value.right.expression.getText(file) === 'httpCompletion'
+  }
+  return false
+}
+
 export async function runInspectAcceptance(rootDir = process.cwd()): Promise<AcceptanceReport> {
-  const [serverMain, coordinator, liveReply, replyModel, live2dHost, webMain, stageEntry, controlCenter, contractsIndex] = await Promise.all([
+  const [serverMain, coordinator, liveReply, replyModel, runtime, live2dHost, webMain, stageEntry, controlCenter, contractsIndex] = await Promise.all([
     readFile(join(rootDir, 'server', 'main.ts'), 'utf8'),
     readFile(join(rootDir, 'server', 'TurnCoordinator.ts'), 'utf8'),
     readFile(join(rootDir, 'server', 'turn', 'LiveReply.ts'), 'utf8'),
     readFile(join(rootDir, 'server', 'turn', 'ReplyModel.ts'), 'utf8'),
+    readFile(join(rootDir, 'server', 'TurnRuntime.ts'), 'utf8'),
     readFile(join(rootDir, 'web', 'src', 'Live2DHost.ts'), 'utf8'),
     readFile(join(rootDir, 'web', 'src', 'main.ts'), 'utf8'),
     readFile(join(rootDir, 'web', 'src', 'stageEntry.ts'), 'utf8'),
@@ -139,7 +161,8 @@ export async function runInspectAcceptance(rootDir = process.cwd()): Promise<Acc
   const checks = {
     input: serverMain.includes('DanmakuInputManager'),
     llm: coordinator.includes('new LiveReply') && liveReply.includes('new ReplyModel') &&
-      replyModel.includes('new LLMStreamWorker') && serverMain.includes('makeSummarizer('),
+      replyModel.includes('this.host.openCompletion(') && await hasCompletionBinding(runtime) &&
+      serverMain.includes('makeSummarizer('),
     tts: serverMain.includes('new CosyEngine'),
     layers: layers.every(layer => live2dHost.includes(`new ${layer}`)),
     subscribers: webMain.includes('new Bus()') && stageEntry.includes('new Live2DHost'),
@@ -156,7 +179,7 @@ export async function runInspectAcceptance(rootDir = process.cwd()): Promise<Acc
     status: allOk ? 'INCOMPLETE' : 'FAIL',
     observed: {
       input: 'server/main.ts DanmakuInputManager',
-      llm: 'server/turn/LiveReply.ts new ReplyModel + server/turn/ReplyModel.ts new LLMStreamWorker + server/main.ts makeSummarizer',
+      llm: 'server/turn/LiveReply.ts new ReplyModel + server/turn/ReplyModel.ts openCompletion + server/TurnRuntime.ts input.completion ?? httpCompletion + server/main.ts makeSummarizer',
       tts: 'server/main.ts new CosyEngine',
       layers: 'web/src/Live2DHost.ts layers (Physiology, Emotion, GazeSpring, Mouth, Beat)',
       subscribers: 'web/src/main.ts bus + web/src/stageEntry.ts Live2DHost',
@@ -302,28 +325,38 @@ export async function runLatencyAcceptance(options: LatencyAcceptanceOptions = {
       const instanceDir = join(dir, subDir)
       await mkdir(instanceDir, { recursive: true })
       // This benchmark has no summarizer. Returning the empty initial summary triggers retries.
-      const context = new ContextManager(null)
       const notices = new EventEmitter()
       const traces = new Map<string, TurnTrace>()
       const targetOpenTurns = new Set<string>()
-      const seenSubmit = new Set<string>()
-      let coordinator!: TurnCoordinator
+      let onPlayed!: (id: string, ts: number, index: number) => void
+      let lastPlayed: Sentence | undefined
+      let coordinator!: TurnRuntime
 
       const device: CoordinatorDeps['device'] = {
         ready: true,
         pid: process.pid,
         filler: () => false,
-        async submit(_chunk, sentence) {
-          const now = performance.now()
-          if (!seenSubmit.has(sentence.id)) {
-            seenSubmit.add(sentence.id)
+        bindPlayback(played) { onPlayed = played },
+        async submit(_chunk, sentence, signal, onFirstWrite) {
+          if (signal.aborted) return false
+          // PCM arrives in segment order. Confirm each start once, even when the stage stays unchanged.
+          if (lastPlayed?.id === sentence.id && lastPlayed.index === sentence.index) return true
+          const first = lastPlayed?.id !== sentence.id
+          lastPlayed = sentence
+          if (first) {
             const trace = traces.get(sentence.id)
-            if (trace && trace.firstPcmAt === null) trace.firstPcmAt = now
-            if (trace && trace.audibleAt === null) trace.audibleAt = performance.now()
+            if (trace) trace.firstPcmAt = performance.now()
+            onFirstWrite?.()
+            if (signal.aborted) return false
+            if (trace) trace.audibleAt = performance.now()
+          }
+          const ts = Date.now()
+          onPlayed(sentence.id, ts, sentence.index)
+          if (first && !signal.aborted) {
             coordinator.emit({
               type: 'playback_start',
               id: sentence.id,
-              ts: Date.now(),
+              ts,
               latencyMs: 0,
               index: sentence.index,
               emotion: sentence.emotion,
@@ -331,26 +364,24 @@ export async function runLatencyAcceptance(options: LatencyAcceptanceOptions = {
           }
           return true
         },
-        async end(id) {
+        async end(id, onEnded) {
+          onEnded()
           coordinator.emit({ type: 'speech_end', id, ts: Date.now() })
           return true
         },
-        async cutoff(id) {
-          seenSubmit.add(id)
-        },
+        async cutoff() {}, // Replay consumes PCM immediately and has no device buffer to drain.
       }
 
-      coordinator = new TurnCoordinator({
+      coordinator = new TurnRuntime({
         config: baseConfig,
         getLlmKey: () => key,
         runtimeDirectory: instanceDir,
         metrics,
-        context,
         tts: {
           ready: true,
           voice: 'bench',
           productionRtf: 0.35,
-          segmentText: true,
+          segments: cosySegments,
           firstBufferSec: baseConfig.cosyBufferSeconds,
           initialFirstBufferSec: baseConfig.cosyFirstBufferSeconds,
           async *synthesize(_sentence: Sentence): AsyncGenerator<AudioChunk> {
@@ -373,8 +404,7 @@ export async function runLatencyAcceptance(options: LatencyAcceptanceOptions = {
         auditDirectory: null,
       })
 
-      const window = new Window(metrics, coordinator.schedule, coordinator.canTriggerFiller)
-      coordinator.attach(
+      const window = coordinator.attach(
         {
           publish(event) {
             const now = performance.now()
@@ -397,8 +427,7 @@ export async function runLatencyAcceptance(options: LatencyAcceptanceOptions = {
           },
           updateSettings() {},
           updateStageState() {},
-        },
-        window
+        }
       )
 
       const recordTurn = async (idx: number, uid: string, thinking: 'disabled' | 'low', stratum: Stratum) => {
@@ -432,7 +461,6 @@ export async function runLatencyAcceptance(options: LatencyAcceptanceOptions = {
           throw new Error(`turn ${idx} missing timing markers`)
         }
         traces.delete(thinkingEvt.id)
-        seenSubmit.delete(thinkingEvt.id)
         stratum.arrivalToDecisionMs.push(Math.max(0, trace.decisionAt - acceptAt))
         stratum.decisionToFirstTokenMs.push(Math.max(0, trace.firstTokenAt - trace.decisionAt))
         stratum.firstTokenToPcmMs.push(Math.max(0, trace.firstPcmAt - trace.firstTokenAt))
@@ -462,7 +490,6 @@ export async function runLatencyAcceptance(options: LatencyAcceptanceOptions = {
       try {
         await coldHarness.recordTurn(i, `cold-${i}`, 'disabled', coldStats)
       } finally {
-        coldHarness.window.close()
         await coldHarness.coordinator.close()
       }
     }
@@ -522,6 +549,7 @@ export async function runLatencyAcceptance(options: LatencyAcceptanceOptions = {
             ts: Date.now(),
             intensity: 0.9,
             tags: ['gift'],
+            gift: { room: '1', name: '星愿', count: 1 },
             uid: `pgift-${i}`,
             nickname: '氪金观众',
             text: '送出 星愿 ×1',
@@ -585,7 +613,6 @@ export async function runLatencyAcceptance(options: LatencyAcceptanceOptions = {
       }
       return await finishReport(report)
     } finally {
-      warmHarness.window.close()
       await warmHarness.coordinator.close()
     }
   } finally {
@@ -731,7 +758,6 @@ export async function runFaultsAcceptance(options: FaultsAcceptanceOptions = {})
         ttsModel: workerScript,
         ttsSha256: sha,
         cosyBufferSeconds: 1,
-        cosyFirstBufferSeconds: 0.2,
       }),
       new Metrics()
     )
@@ -748,7 +774,6 @@ export async function runFaultsAcceptance(options: FaultsAcceptanceOptions = {})
       const p0 = new TTSPipeline(engine, new AbortController().signal, () => {}, {
         ttsPlaybackMode: 'adaptive',
         ttsBufferMarginMs: 0,
-        cosyFirstBufferSeconds: 0.2,
       })
       for await (const _chunk of p0.run(
         (async function* (): AsyncGenerator<Sentence> {
@@ -770,7 +795,6 @@ export async function runFaultsAcceptance(options: FaultsAcceptanceOptions = {})
       const p1 = new TTSPipeline(engine, new AbortController().signal, () => {}, {
         ttsPlaybackMode: 'adaptive',
         ttsBufferMarginMs: 0,
-        cosyFirstBufferSeconds: 0.2,
       })
       let recoveredSamples = 0
       for await (const chunk of p1.run(

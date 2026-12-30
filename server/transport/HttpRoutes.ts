@@ -1,8 +1,10 @@
+import { isUtf8 } from 'node:buffer'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { posix } from 'node:path'
 import { emotionTags, MAX_DEMO_BODY_BYTES, MAX_DEMO_SAMPLES } from '../../contracts/index'
 import type { DemoHandler, DemoRequest, OperatorDiagnostics, StageSync, VtsStatus } from '../../contracts/index'
+import type { ExternalRejection, ExternalSourceStatus, HttpDiagnostics } from '../../contracts/externalSources'
 import { pluginActions, pluginIdentifierPattern, pluginIdPattern } from '../../contracts/plugin'
 import { isRecapCommand } from '../../contracts/recap'
 import { traceFilters, traceIdPattern } from '../../contracts/trace'
@@ -11,7 +13,7 @@ import { Live2DComponents } from '../live2dComponents'
 import type { Metrics } from '../Metrics'
 import type { PluginHost } from '../PluginHost'
 import { serveStatic } from '../static'
-import { isRecord } from '../types'
+import { isRecord, notifyCount } from '../types'
 
 const WS_SESSION_PROTOCOL_PREFIX = 'vtuber-session.'
 const SERVICE = 'local-live2d-vtuber'
@@ -45,6 +47,7 @@ export class HttpRoutes {
   tokensReady = true
   private readonly session = randomBytes(32).toString('hex')
   private readonly live2d = new Live2DComponents()
+  private readonly externalSources = new Map<string, ExternalSourceStatus>()
   private stageReadySeq = 0
   private stageReadyAt = 0
   stageReadyWrites: Promise<void> = Promise.resolve()
@@ -53,7 +56,10 @@ export class HttpRoutes {
     private readonly options: Required<HttpOptions>,
     private bootstrap: string,
     private readonly server: HttpHost,
-  ) {}
+  ) {
+    for (const source of options.externalEvents?.sources ?? [])
+      this.externalSources.set(source, { source, lastAcceptedAt: null, lastRejected: null })
+  }
 
   authorized(req: IncomingMessage, allowWsProtocol = false): boolean {
     const { authorization, 'x-vtuber-session': session, 'sec-websocket-protocol': protocols } = req.headers
@@ -134,7 +140,8 @@ export class HttpRoutes {
       return
     }
 
-    if (url.pathname === '/v1/events') return this.submitEvent(req, res)
+    if (url.pathname === '/v1/events') return this.submitEvent(req, res, 1)
+    if (url.pathname === '/v2/events') return this.submitEvent(req, res, 2)
     if (url.pathname.startsWith('/live2d/')) {
       await this.live2d.route(req, res, url.pathname, this.authorized(req), limit => this.readBytes(req, limit))
       return
@@ -171,22 +178,31 @@ export class HttpRoutes {
     await serveStatic(req, res, pathname, this.options.dev)
   }
 
-  private async submitEvent(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  private async submitEvent(req: IncomingMessage, res: ServerResponse, version: 1 | 2): Promise<void> {
     const ingress = this.options.externalEvents
-    if (!ingress) { res.writeHead(404).end(); return }
+    if (!ingress?.enabled(version)) { res.writeHead(404).end(); return }
     if (req.method !== 'POST') { res.writeHead(405, { Allow: 'POST' }).end(); return }
-    const source = ingress.authenticate(req.headers.authorization)
+    const source = ingress.authenticate(req.headers.authorization, version)
     if (source === null) { res.writeHead(403).end(); return }
-    if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
-      res.writeHead(415).end()
-      return
+    // Only authenticated HTTP outcomes belong to a source. Downstream filtering never revises them.
+    const reply = (status: 202 | ExternalRejection) => {
+      const row = this.externalSources.get(source)!
+      if (status === 202) row.lastAcceptedAt = Date.now()
+      else row.lastRejected = { status, at: Date.now() }
+      if (status === 413) res.writeHead(status, { Connection: 'close' }).end(() => req.socket.destroy())
+      else res.writeHead(status).end()
+      if (status === 202 || status === 429)
+        notifyCount(this.options.metrics, `external.${source}.${status === 202 ? 'accepted' : 'limited'}`)
     }
-    const body = await this.readBody(req, 64 * 1024)
-    if (body === null) {
-      res.writeHead(413, { Connection: 'close' }).end(() => req.socket.destroy())
-      return
-    }
-    res.writeHead(this.server.isShuttingDown() ? 503 : ingress.submit(source, body)).end()
+    if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') return reply(415)
+    const body = await this.readBytes(req, 64 * 1024)
+    if (body === null) return reply(413)
+    if (this.server.isShuttingDown()) return reply(503)
+    if (version === 2 && !isUtf8(body)) return reply(400)
+    const result = ingress.submit(source, body.toString('utf8'))
+    // A status check is neither a new acceptance nor a rejection.
+    if (result === 'pending' || result === 'saved') res.writeHead(result === 'saved' ? 200 : 202).end()
+    else reply(result)
   }
 
   private async plugins(req: IncomingMessage, res: ServerResponse, admin: boolean): Promise<void> {
@@ -420,8 +436,9 @@ export class HttpRoutes {
       else if (id === null && view) res.end(JSON.stringify({ traces: traces.list(view) }))
       else { res.writeHead(400); res.end() }
     } else if (url.searchParams.get('diagnostics') === '1' && this.options.getDiagnostics) {
-      const diagnostics: OperatorDiagnostics = {
+      const diagnostics: HttpDiagnostics = {
         ...this.options.getDiagnostics(),
+        externalSources: [...this.externalSources.values()],
         modelUrl: this.server.stageSnapshot().modelUrl ?? '',
         obsConnections: this.server.obsConnections(),
         timing: this.options.metrics.timings(),

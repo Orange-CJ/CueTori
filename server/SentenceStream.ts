@@ -12,6 +12,7 @@ function isNumericColon(chars: readonly string[], index: number, eof: boolean): 
 /** 有限生产队列；定时器从第一枚未提交字符开始，追加字符不续期。 */
 export class SentenceStream implements AsyncIterable<Sentence> {
   private buffer = ''
+  private pendingSpace = ''
   private index = 0
   private timer: ReturnType<typeof setTimeout> | null = null
   private firstTimer: ReturnType<typeof setTimeout> | null = null
@@ -48,13 +49,7 @@ export class SentenceStream implements AsyncIterable<Sentence> {
       if (this.cancelled) return
       if (this.emotion === emotion) return
       this.clearTimers()
-      if (this.buffer) {
-        if (/[\p{L}\p{N}]/u.test(this.buffer)) {
-          await this.extract(true, true)
-        } else {
-          this.buffer = ''
-        }
-      }
+      if (this.buffer) await this.extract(true, true)
       this.emotion = emotion
     })
     return this.operation
@@ -173,7 +168,16 @@ export class SentenceStream implements AsyncIterable<Sentence> {
              !isNumericColon(chars, cut, eof)) cut++
       if (!eof && !flushTrailingEllipsis && cut === chars.length && chars[cut - 1] === '.') break
       const piece = chars.slice(0, cut).join('')
-      const text = this.preserveWhitespace ? piece : piece.trim()
+      // Keep the original gap with the next sentence, including when a weak
+      // cut consumed the space. A partial reply then ends at its last word.
+      let text = piece
+      if (!this.preserveWhitespace) {
+        const joined = this.pendingSpace + piece
+        text = joined.trimEnd()
+        this.pendingSpace = joined.slice(text.length)
+        // Retain the existing trimming of leading whitespace on Han phrases.
+        if (!this.index || /^[^\p{L}\p{N}]*\p{Script=Han}/u.test(text)) text = text.trimStart()
+      }
       this.buffer = chars.slice(cut).join('')
       if (/[\p{L}\p{N}]/u.test(text)) {
         const sentence = { id: this.id, index: this.index++, text, emotion: this.emotion }

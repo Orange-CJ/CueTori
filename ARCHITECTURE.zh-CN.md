@@ -21,6 +21,10 @@
 
 接口以 [contracts](contracts/index.ts) 为准。变更事件时同时检查发送方、角色权限、重连快照和前端订阅者。换模型时需要同时验证本机试用、正式提交、失败回退和晚到的 OBS 快照。
 
+- 独立的 Live2D 和 PNG 舞台、OBS 浏览器源与 [VTS 桥接](tools/vts-bridge/README.md)使用只读舞台连接。浏览器控制台内嵌的舞台与面板共用操作员连接。客户端只把思考正文交给思考面板，不转发给舞台或字幕。记忆和操作员回执只发给操作员。订阅者异常按连接隔离，连接、重连快照和页面就绪都不参与播放结算。
+- 直播字幕跟随已放行的正文，试听立即显示。Demo 在本轮设备首次有效起播回执时发布一次正文。设备可提前报告预计起播时间，舞台收到 `playback_start` 不会触发字幕。
+- 只有托管桌面能经 IPC 请求 VTS 换模。[VtsRenderer](server/VtsRenderer.ts) 先取得本次播报暂停的释放函数，停音后复查原桥接进程、IPC 和桥接就绪状态。派发前取消时，待停音结束归还本次暂停。派发后失联保持暂停，恢复原档案须确认模型身份和首帧注入。原有手动暂停保留。
+
 [控制台标志](web/src/components/CueTori.tsx)与舞台口型共用设备回报的播放时间戳和包络。两瓣粉羽按 RMS 电平变化，使用独立的 [EnvelopePlayer](web/src/EnvelopePlayer.ts) 读取帧，避免消耗舞台的口型帧。
 
 ## 实例、权限和数据
@@ -28,7 +32,7 @@
 - 内核监听 `127.0.0.1`，默认端口 `8787`。OBS 以 `?mode=obs` 打开舞台。操作台需要登录。[HTTP 路由](server/transport/HttpRoutes.ts) 负责鉴权和接口分发。控制指令、插件管理 `/plugins/admin` 和诊断 `/metrics?diagnostics=1` 仅对操作员开放。[桌面入口](desktop/main.mjs)负责选择或启动内核。
 - 每个实例独占一个运行目录。设置、舞台状态、历史记忆、会话文件和插件数据都随 `--runtime-dir` 隔离。回放也会写入记忆。升级和回退前应停止使用同一目录的旧实例，详见[运行数据与回放](docs/USAGE.zh-CN.md#运行数据与回放)。
 - [MemoryWriter](server/MemoryWriter.ts)负责记忆落盘。撤回依赖原始事件标识。切换弹幕来源时，请核对付费消息和撤回能否匹配。
-- [插件宿主](server/PluginHost.ts)管理插件进程和调用。[插件配置](server/plugins/config.ts)校验清单并读取启用状态，默认注册梗百科、[本地语音识别](plugins/voice-input/index.py)和[视觉输入](plugins/vision-input/index.py)，首次均停用。语音进程独立采集和推理，按键定稿走普通聊天，监听模式只提供短时文本。显式指定清单时只加载清单项。只运行可信插件，宿主的能力授权无法限制进程本身的操作系统权限。接入和配置见[插件协议](docs/PLUGIN-HOOKS.zh-CN.md)。
+- [插件宿主](server/PluginHost.ts)管理插件进程和调用。[插件配置](server/plugins/config.ts)校验清单并读取启用状态，默认注册梗百科、[本地语音识别](plugins/voice-input/index.py)和[视觉输入](plugins/vision-input/index.py)，首次均停用。语音进程独立采集和推理，按键定稿走普通聊天，监听模式只提供短时文本。单独传 `--plugins-config` 只加载指定清单。新启动的直播或录制内核同时收到 `--with-builtin-plugins` 时，由同一宿主先加载内置插件，再按清单顺序加载外部插件。只运行可信插件，宿主的能力授权无法限制进程本身的操作系统权限。接入和配置见[插件协议](docs/PLUGIN-HOOKS.zh-CN.md)。
 
 ## 扩展和验收
 

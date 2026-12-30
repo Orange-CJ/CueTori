@@ -1,0 +1,6 @@
+{
+  "id": "topic-note",
+  "apiVersion": 1,
+  "entry": "index.mjs",
+  "permissions": ["context.provide"]
+}

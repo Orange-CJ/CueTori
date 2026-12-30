@@ -12,6 +12,24 @@ export const portableDataDir = process.versions.electron &&
 export const defaultConfigPath = join(portableDataDir ?? '', 'config.local.json')
 export const modelImportLock = '.prepare-assets-lock'
 
+// Only the standalone reader needs these, even when launching a live kernel.
+/** @param {string} key */
+export const isReaderCredential = key => /^(TWITCH_ACCESS_TOKEN|CUETORI_EVENT_TOKEN)$/i.test(key)
+
+/** @param {NodeJS.ProcessEnv} env */
+export function stripReaderCredentials(env) {
+  for (const key of Object.keys(env)) if (isReaderCredential(key)) delete env[key]
+  return env
+}
+
+// Only the live kernel needs the HTTP ingress credentials and room bindings.
+export function withoutEventSources(base = process.env) {
+  const env = stripReaderCredentials({ ...base })
+  for (const key of Object.keys(env))
+    if (/^VTUBER_EVENT_(TOKENS|TOKENS_V2|SOURCES_V2)$/i.test(key)) delete env[key]
+  return env
+}
+
 /** @param {string | undefined} configured */
 export function cudaDirectories(configured) {
   const override = process.env.LIVE2D_CUDA_BIN?.trim()
@@ -116,7 +134,7 @@ export function parseOptions(args, names, flags = [], rejectShortOptions = false
 export function parseLaunchArgs(args, mode = 'kernel') {
   const names = ['--config', '--manifest', '--runtime-dir', '--port', '--plugins-config']
   if (mode === 'kernel' || mode === 'desktop') names.push('--renderer', '--native-start')
-  const flags = ['--demo', '--demo-audit']
+  const flags = ['--demo', '--demo-audit', '--with-builtin-plugins']
   if (mode !== 'replay') names.push('--danmaku-source', '--blivechat-config')
   if (mode === 'kernel' || mode === 'replay') names.push('--input', '--speed')
   if (mode === 'kernel') names.push('--record')
@@ -128,6 +146,9 @@ export function parseLaunchArgs(args, mode = 'kernel') {
 
   // The wrappers require --out=-h for a literal -h, then forward it as two kernel arguments.
   const options = parseOptions(args, names, flags, mode === 'record' || mode === 'replay')
+  if (options.has('--with-builtin-plugins') && (!options.has('--plugins-config') ||
+      options.has('--no-kernel') || options.has('--input') || mode === 'replay'))
+    throw new Error('--with-builtin-plugins requires --plugins-config and a new non-replay kernel')
   const renderer = options.get('--renderer')
   if (renderer !== undefined && renderer !== 'live2d' && renderer !== 'vts')
     throw new Error('--renderer must be live2d or vts')
@@ -175,12 +196,21 @@ export function parsePort(value) {
   return value
 }
 
+/** The example config contains the default port even for Web-only users.
+ * @param {{port:number, danmakuSource?:unknown, blivechatConfig?:unknown, blivechatExecutable?:unknown}} config
+ * @param {string} [requested]
+ */
+export function usesBlivechat(config, requested) {
+  return (requested ?? config.danmakuSource) === 'blivechat' ||
+    [config.blivechatConfig, config.blivechatExecutable].some(value => typeof value === 'string' && value.trim())
+}
+
 /** @param {unknown} value @param {number} kernelPort */
-export function resolveBlivechatPort(value, kernelPort) {
+export function resolveBlivechatPort(value, kernelPort, enabled = true) {
   const port = value === undefined ? defaultBlivechatPort : value
   if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535)
     throw new Error('config.blivechatPort invalid')
-  if (port === kernelPort) throw new Error('config.blivechatPort cannot match config.port')
+  if (enabled && port === kernelPort) throw new Error('config.blivechatPort cannot match config.port')
   return port
 }
 

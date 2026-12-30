@@ -2,13 +2,20 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { isVtsStatus, type VtsStatus } from '../contracts/index'
 import { vtsChangeMs } from '../contracts/vts.mjs'
-import type { TurnCoordinator } from './TurnCoordinator'
 import { vtsReleaseUnconfirmed } from '../contracts/shutdown.mjs'
 import { checkVtsProfile } from '../tools/vts-bridge/profile.mjs'
 
-type SpeechGate = Pick<TurnCoordinator, 'holdForModelChange' | 'resumeAfterModelChange'>
 type ChangeState = 'preparing' | 'prepared' | 'unconfirmed' | 'resuming'
 type ChangeReply = 'prepared' | 'unconfirmed' | 'ready' | 'lost'
+type HoldSpeech = () => Promise<() => void>
+
+async function requestHold(hold: HoldSpeech) {
+  try { return await hold() }
+  catch {
+    console.warn('vts.cutoff_failed')
+    return null
+  }
+}
 
 // Only loaded for --renderer vts. The bridge is a read-only stage client, never an audio consumer.
 export class VtsRenderer {
@@ -19,6 +26,7 @@ export class VtsRenderer {
   private closing?: Promise<void | 'unconfirmed'>
   private workerStatus: VtsStatus = { state: 'connecting' }
   private change?: ChangeState
+  private releaseSpeech?: () => void
   private reply?: (state: ChangeReply) => void
 
   get status(): VtsStatus {
@@ -72,43 +80,44 @@ export class VtsRenderer {
     // Even a zero exit before our stop request leaves release unconfirmed.
     this.pendingExit ??= 'unconfirmed'
     this.workerStatus = { state: 'error' }
-    // A replacement would lose the pinned ID and could immediately take over another model.
-    if (this.change) {
+    // Only a dispatched change can have parked the pinned model. Losing the
+    // bridge while waiting for audio is still an ordinary renderer exit.
+    if (this.releaseSpeech) {
       this.change = 'unconfirmed'
       this.reply?.('lost')
       console.error('vts.change_interrupted', reason)
       return
     }
+    this.change = undefined
     console.error('vts.restart', reason)
     this.retry = setTimeout(() => this.start(), 10_000).unref()
   }
 
-  async changeModel(action: 'prepare' | 'resume' | 'check', speech: SpeechGate) {
+  async changeModel(action: 'prepare' | 'resume' | 'check', holdSpeech: HoldSpeech) {
     const child = this.child
     if (this.closing || !child?.connected) return 'lost'
     if (action === 'check') return this.change === 'prepared' ? 'prepared' : 'busy'
     if (action === 'prepare') {
       if (this.status.state !== 'ready') return 'busy'
       this.change = 'preparing'
-      const hold = speech.holdForModelChange().then(() => true, () => {
-        console.warn('vts.cutoff_failed')
-        return false
-      })
+      const hold = requestHold(holdSpeech)
       let timer: NodeJS.Timeout | undefined
-      const stopped = await Promise.race([hold, new Promise<false>(resolve => {
-        timer = setTimeout(() => resolve(false), 4000)
+      const release = await Promise.race([hold, new Promise<null>(resolve => {
+        timer = setTimeout(() => resolve(null), 4000)
       })])
       clearTimeout(timer)
-      if (this.child !== child) return 'lost'
-      if (!stopped) {
-        // Bound the desktop reply, not the cutoff. A late completion can only undo this hold.
-        void hold.then(() => {
-          if (this.child !== child || this.change !== 'preparing') return
-          this.change = undefined
-          speech.resumeAfterModelChange()
+      const connected = this.child === child && child.connected
+      // The process can stay connected while the VTS or stage socket drops.
+      if (!release || !connected || this.workerStatus.state !== 'ready') {
+        // No prepare was sent. A late stop belongs to this request, even after an exit.
+        void hold.then(lateRelease => {
+          if (this.child === child) this.change = undefined
+          lateRelease?.()
         }).catch(() => console.error('vts.speech_resume_failed'))
-        return 'audio'
+        if (!connected) return 'lost'
+        return release ? 'busy' : 'audio'
       }
+      this.releaseSpeech = release
     } else {
       if (this.change !== 'prepared' && this.change !== 'unconfirmed') return 'busy'
       this.change = 'resuming'
@@ -135,7 +144,11 @@ export class VtsRenderer {
       return 'lost'
     }
     this.change = result === 'ready' ? undefined : result
-    if (result === 'ready') speech.resumeAfterModelChange()
+    if (result === 'ready') {
+      const release = this.releaseSpeech
+      this.releaseSpeech = undefined
+      release?.()
+    }
     return result
   }
 

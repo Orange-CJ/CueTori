@@ -2,7 +2,7 @@ import { astraModelPattern } from '../../contracts/index'
 import type { ClientFrame, Settings, StageCalibration, StageSync, ViewportState } from '../../contracts/index'
 import { decodeStageModelPath } from '../../contracts/modelAssets.mjs'
 import { validSummary } from '../../contracts/summary'
-import { isRecognizedViewer } from '../memory/ViewerProfiles'
+import { isRecognizedViewer } from '../../contracts/chatIdentity'
 import { isRecord } from '../types'
 
 const finite = (value: unknown, min: number, max: number): value is number =>

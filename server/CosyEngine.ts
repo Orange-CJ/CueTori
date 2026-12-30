@@ -4,17 +4,17 @@ import { createHash } from 'node:crypto'
 import { resolve, win32 } from 'node:path'
 import type { AudioChunk, EmotionTag, Sentence } from '../contracts/index'
 import { audioFormat, initial } from '../contracts/index'
-import { Channel, type SentenceEngine, type SentenceFailure } from './types'
+import { Channel, notify, notifyCount, SpeechJob, type SentenceEngine, type SentenceFailure } from './types'
 import { WorkerProcess } from './WorkerProcess'
 import { ttsWorkerPath, type Config } from './config'
+import { coldCosySegments, cosyGroupHoldMs, cosySegments } from './CosySegments'
 import { normalizeCosySpeechText } from './CosyTextNormalizer'
 import type { Metrics } from './Metrics'
 
 const MANDARIN_INSTRUCTION = '请用清晰标准的普通话自然聊天，咬字清楚，语气轻松连贯。'
 
-// cosyvoice-tts.cpp (81a67997) strip_emoji drops whole blocks after JS number
-// expansion, including digits like ❶. Its other symbols already fold out of the filter.
-const NATIVE_EMOJI_BLOCKS = /[\u2600-\u27BF\u2B00-\u2BFF\u{1F000}-\u{1FAFF}]/gu
+// Match the remaining strip_emoji ranges after number expansion (including ❶).
+const NATIVE_EMOJI = /(?:[©®™]\uFE0F|[\u231A\u231B\u23E9-\u23EC\u23F0\u23F3\u23F8-\u23FA\u25AA\u25AB\u25B6\u25C0\u25FB-\u25FE\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u{1F000}-\u{1FAFF}])[\u200D\u20E3]*/gu
 
 // Symmetric 47-tap Kaiser-windowed half-band FIR (beta=8.5, 12 odd pairs).
 // Passband: -0.09 dB @ 10 kHz; Stopband: >87 dB @ >=15 kHz; group delay: 11.5 samples (0.48 ms).
@@ -193,10 +193,12 @@ class SynthesisJob {
     await send()
     if (resume) this.resume()
   }
-  async complete(tail?: Float32Array): Promise<void> {
+  markEnded(): void {
     // Native end is final even if the downstream consumer aborts while we enqueue the FIR tail.
     this.phase = 'complete'
     this.stopTimer()
+  }
+  async flushTail(tail?: Float32Array): Promise<void> {
     if (tail?.length) await this.channel.push({ samples: tail, sampleRate: audioFormat.sampleRate })
     this.channel.close()
   }
@@ -228,6 +230,9 @@ export class CosyEngine implements SentenceEngine {
   ready = false
   // Hold background GPU work through native cancellation, including worker recovery.
   onGpuBusy?: (busy: boolean) => void
+  private publishGpuBusy(busy: boolean): void {
+    notify('tts.gpuBusy', () => this.onGpuBusy?.(busy))
+  }
   get workerInfo(): Readonly<CosyWorkerInfo> | null {
     return this._workerInfo
   }
@@ -235,11 +240,11 @@ export class CosyEngine implements SentenceEngine {
   firstGroupSec = 0
   private lastOpening?: { firstMs: number; intervalMs: number }
   private cold = true
-  get coldStart(): boolean { return this.cold }
+  get segments() { return this.cold ? coldCosySegments : cosySegments }
   get firstGroupIntervalMs(): number | undefined {
     return this.lastOpening?.intervalMs
   }
-  get firstGroupTiming(): SentenceEngine['firstGroupTiming'] {
+  get firstGroupTiming() {
     const last = this.lastOpening
     const job = this.active
     if (job?.openingCallbacks.length !== 1) return undefined
@@ -248,30 +253,40 @@ export class CosyEngine implements SentenceEngine {
     const projectedIntervalMs = last && last.firstMs > 0 ? last.intervalMs * (generationMs / last.firstMs) : undefined
     return { generationMs, projectedIntervalMs }
   }
-  readonly segmentText = true
+  firstGroupHoldMs(estimatedSec: number, waitingForText: boolean): number {
+    return cosyGroupHoldMs(this.firstGroupSec, estimatedSec, waitingForText, this.firstGroupIntervalMs, this.firstGroupTiming)
+  }
+  speechText(text: string): string {
+    return normalizeCosySpeechText(text).replace(NATIVE_EMOJI, '')
+  }
+  demoBufferSec(chars: number): number {
+    return Math.min(this.firstBufferSec, chars <= 32 ? 3 : chars <= 64 ? 3.5 : 4)
+  }
   get firstBufferSec(): number {
     return this.config.cosyBufferSeconds
   }
   get initialFirstBufferSec(): number {
     return this.config.cosyFirstBufferSeconds
   }
-  voice: string
+  readonly voice: string
   get pid(): number {
     return this.worker?.child?.pid ?? 0
   }
-  private referenceFor(emotion: EmotionTag) {
-    const voice = this.config.cosyVoices?.find(entry => entry.id === this.voice)
+  private referenceFor(emotion: EmotionTag, voiceId: string) {
+    const voice = this.config.cosyVoices?.find(entry => entry.id === voiceId)
     return voice?.emotions?.[emotion] ?? voice
   }
-  gainDb(emotion: EmotionTag): number {
-    return this.referenceFor(emotion)?.gainDb ?? 0
+  gainDb(emotion: EmotionTag, voice = this.voice): number {
+    return this.referenceFor(emotion, voice)?.gainDb ?? 0
   }
+  private readonly observe: (event: Record<string, unknown>) => void
   constructor(
     private readonly config: Config,
     private readonly metrics: Metrics,
-    private readonly observe: (event: Record<string, unknown>) => void = () => {},
+    observe: (event: Record<string, unknown>) => void = () => {},
     private readonly timeouts: CosyTimeouts = { readyMs: 120_000, progressMs: 15_000 }
   ) {
+    this.observe = event => notify('tts.observe', () => observe(event))
     this.voice = config.voiceId
   }
   async start(): Promise<void> {
@@ -370,6 +385,7 @@ export class CosyEngine implements SentenceEngine {
     if (e === null || typeof e !== 'object' || typeof e.type !== 'string')
       throw new Error('invalid Cosy frame')
     if (e.type === 'ready') {
+      if (this.ready) return
       if (e.sampleRate !== 24000 || e.channels !== 1) throw new Error('Cosy must output 24 kHz mono')
       const { executablePath, cosyLibraryPath, ...ready } = e
       // Never guess which copy of a bare command PATH resolved.
@@ -388,6 +404,7 @@ export class CosyEngine implements SentenceEngine {
         baseRevision: typeof e.baseRevision === 'string' && /^[a-f0-9]{40}$/u.test(e.baseRevision) ? e.baseRevision : null,
       }
       this.observe({ ...ready, ...build })
+      if (this.stopped || this.worker !== worker) return
       this.lastOpening = undefined
       this.cold = true
       this._workerInfo =
@@ -408,7 +425,8 @@ export class CosyEngine implements SentenceEngine {
       }
       this.clearReadyTimer()
       this.ready = true
-      this.onGpuBusy?.(false)
+      this.publishGpuBusy(false)
+      if (this.stopped || this.worker !== worker) return
       this.failures = 0
       this.metrics.faults.delete('tts_exit')
       this.metrics.clearFaultSource('config_io', 'tts_start')
@@ -457,12 +475,12 @@ export class CosyEngine implements SentenceEngine {
       if (out.length) await job.channel.push({ samples: out, sampleRate: audioFormat.sampleRate })
       else await this.returnCredit(worker, job)
     } else if (e.type === 'end' || e.type === 'error') {
-      this.onGpuBusy?.(false)
+      job.markEnded()
       let tail: Float32Array | undefined
       if (e.type === 'error') {
         job.incomplete = job.samples ? 'partial' : 'failed'
         this.metrics.faults.add('tts_sentence')
-        this.metrics.count('tts_sentence')
+        notifyCount(this.metrics, 'tts_sentence')
         console.error(
           JSON.stringify({ type: 'tts.sentence_error', id: e.id, index: e.index, message: String(e.message ?? '') })
         )
@@ -478,7 +496,7 @@ export class CosyEngine implements SentenceEngine {
         ) {
           job.incomplete = job.samples ? 'partial' : 'skipped'
           this.metrics.faults.add('tts_sentence')
-          this.metrics.count('tts_sentence')
+          notifyCount(this.metrics, 'tts_sentence')
           console.error(JSON.stringify({
             type: 'tts.invalid_end', id: e.id, index: e.index, received: job.samples, reported: e.samples,
           }))
@@ -491,15 +509,16 @@ export class CosyEngine implements SentenceEngine {
           if (han >= 12 && audioMs < han * 80) {
             job.incomplete = 'partial'
             this.metrics.faults.add('tts_sentence')
-            this.metrics.count('tts_sentence')
-            this.metrics.count('tts.short_audio')
+            notifyCount(this.metrics, 'tts_sentence')
+            notifyCount(this.metrics, 'tts.short_audio')
             console.error(JSON.stringify({ type: 'tts.short_audio', id: e.id, index: e.index, han, audioMs }))
           } else {
             this.productionRtf = e.activeGenerationMs / audioMs
           }
         }
       }
-      await job.complete(tail)
+      this.publishGpuBusy(false)
+      await job.flushTail(tail)
     }
   }
   private scheduleRestart(): void {
@@ -519,9 +538,9 @@ export class CosyEngine implements SentenceEngine {
     const pending = this.cancelling
     if (!pending) return
     this.cancelling = null
-    if (this.ready) this.onGpuBusy?.(false)
     clearTimeout(pending.timer)
     pending.settled.abort()
+    if (this.ready) this.publishGpuBusy(false)
   }
   private cancelJob(worker: WorkerProcess, job: SynthesisJob): void {
     if (this.active !== job) return
@@ -540,7 +559,7 @@ export class CosyEngine implements SentenceEngine {
   private retire(worker: WorkerProcess): Promise<void> {
     this.worker = null
     this.ready = false
-    this.onGpuBusy?.(true)
+    this.publishGpuBusy(true)
     this._workerInfo = null
     this.clearReadyTimer()
     this.settleCancellation()
@@ -551,7 +570,6 @@ export class CosyEngine implements SentenceEngine {
   private exited(source: WorkerProcess | null, reason: string, readyTimedOut = false): void {
     if (source !== this.worker || this.stopped) return
     console.error(JSON.stringify({ type: 'tts.exit', reason }))
-    this.metrics.count('tts.exit')
     this.metrics.faults.add('tts_exit')
     const job = this.active
     this.active = null
@@ -562,15 +580,16 @@ export class CosyEngine implements SentenceEngine {
       job.discard()
       job.onFatal?.(job.error)
     }
+    notifyCount(this.metrics, 'tts.exit')
     this.observe({ type: 'worker_exit', code: source?.child.exitCode ?? null, readyTimedOut })
   }
   async *synthesize(
-    sentence: Sentence,
+    spoken: SpeechJob,
     signal: AbortSignal,
     onFailure?: (result: SentenceFailure) => void,
     onFatal?: (error: Error) => void,
-    allowSpeech?: (spoken: string) => boolean
   ): AsyncGenerator<AudioChunk> {
+    if (!(spoken instanceof SpeechJob) || spoken.voice === undefined) throw Error('Expected a prepared speech job')
     const worker = this.worker
     if (!worker || !this.ready || signal.aborted) return
     if (this.cancelling) {
@@ -580,24 +599,22 @@ export class CosyEngine implements SentenceEngine {
       if (worker !== this.worker) throw new Error('Cosy worker retired during cancellation')
     }
     if (this.active !== null) throw new Error('Cosy worker busy')
-    const spoken = { ...sentence, text: normalizeCosySpeechText(sentence.text) }
-    if (allowSpeech && !allowSpeech(spoken.text.replace(NATIVE_EMOJI_BLOCKS, ''))) return
-    const reference = this.referenceFor(sentence.emotion)
+    const { id, index, text, emotion, voice } = spoken
+    const reference = this.referenceFor(emotion, voice)
     const command = {
-      type: 'synth',
-      ...spoken,
+      type: 'synth', id, index, text, emotion,
       ...(reference
         ? { promptPath: reference.prompt, instruction: reference.instruction }
-        : this.voice === this.config.voiceId && this.config.cosyPromptMode === 'mandarin'
+        : voice === this.config.voiceId && this.config.cosyPromptMode === 'mandarin'
           ? { instruction: MANDARIN_INSTRUCTION }
           : {}),
     }
     // The native parser cannot return an id/index for these frames. Reject them
     // before arming the progress timer so one bad sentence cannot retire the worker.
-    if (Object.values(command).some(value => typeof value === 'string' && /\p{Surrogate}/u.test(value)) ||
+    if (!text || Object.values(command).some(value => typeof value === 'string' && /[\0\p{Surrogate}]/u.test(value)) ||
         Buffer.byteLength(JSON.stringify(command)) > 65536) {
       this.metrics.faults.add('tts_sentence')
-      this.metrics.count('tts_sentence')
+      notifyCount(this.metrics, 'tts_sentence')
       console.error(JSON.stringify({ type: 'tts.sentence_error', id: spoken.id, index: spoken.index, message: 'invalid Unicode or oversized Cosy command' }))
       onFailure?.('failed')
       return
@@ -609,15 +626,24 @@ export class CosyEngine implements SentenceEngine {
     this.upsampler.reset()
     this.firstGroupSec = 0
     const cancel = () => this.cancelJob(worker, job)
-    signal.addEventListener('abort', cancel, { once: true })
     try {
-      this.onGpuBusy?.(true)
-      await this.sendCommand(worker, command)
-      job.resume()
-      for await (const chunk of job.channel) {
-        if (signal.aborted || job.discarded) break
-        yield chunk
-        await this.returnCredit(worker, job)
+      // Pause background work first. A synchronous stop here owns no native job yet.
+      this.publishGpuBusy(true)
+      if (this.active === job) {
+        if (signal.aborted) {
+          this.active = null
+          job.discard()
+          this.publishGpuBusy(false)
+          return
+        }
+        signal.addEventListener('abort', cancel, { once: true })
+        await this.sendCommand(worker, command)
+        job.resume()
+        for await (const chunk of job.channel) {
+          if (signal.aborted || job.discarded) break
+          yield chunk
+          await this.returnCredit(worker, job)
+        }
       }
       if (signal.aborted) return
       if (job.error !== null) throw job.error

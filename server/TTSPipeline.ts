@@ -1,8 +1,7 @@
 import { addAbortListener } from 'node:events'
-import type { TraceRecorder } from './TraceRecorder'
-import { audioFormat, initial, type AudioChunk, type EmotionTag, type Sentence } from '../contracts/index'
-import { Channel, type SentenceEngine, type Submit } from './types'
-import type { Config } from './config'
+import type { TurnTrace } from './turn/diagnostics'
+import { audioFormat, type AudioChunk, type EmotionTag, type Sentence } from '../contracts/index'
+import { Channel, notifyTrace, SpeechJob, type SegmentPolicy, type SentenceEngine, type Submit } from './types'
 import type { ContentSafetyFilter } from './ContentSafety'
 import {
   DEFAULT_EMOTION_GAIN_DB,
@@ -13,46 +12,22 @@ import {
   PauseSmoother,
   type LoudnessOptions,
 } from './LoudnessNormalizer'
-import { DEFAULT_FIRST_CLAUSE_WEAK_MIN_CHARS, SentenceStream } from './SentenceStream'
 
 // Allow one 100 ms device submission and one 20 ms callback before the preceding PCM runs out.
 const FOLLOW_UP_LEAD_MS = 120
 
-// The device needs the next group at the start of the last 20 ms callback.
-// Reserve two more callbacks for variation in generation and IPC.
-const DEVICE_CALLBACK_MS = 20
-const FIRST_GROUP_JITTER_MS = 2 * DEVICE_CALLBACK_MS
-const FIRST_GROUP_LEAD_MS = DEVICE_CALLBACK_MS + FIRST_GROUP_JITTER_MS
-const START_HOLD_BUDGET_MS = 100
-// Only spend this reserve when a short Cosy opener is still waiting for text.
-const CONTINUATION_HOLD_MS = 260
-
-// Cosy can stop at the first full stop and still report a successful job.
-// Keep interjections together. A continuation filling half the 48-character
-// budget in Han alone gets its own job, regardless of trailing punctuation.
-function splitLongContinuation(text: string): string[] {
-  const parts: string[] = []
-  let start = 0
-  for (const stop of text.matchAll(/(?:[。！？!?；;\n]+|(?<=\p{Script=Han})\.(?!\.))[”’」』）)】\]]*/gu)) {
-    const cut = stop.index + stop[0].length
-    const rest = text.slice(cut)
-    if ((rest.match(/\p{Script=Han}/gu)?.length ?? 0) < initial.maxSentenceChars / 2) break
-    const head = text.slice(start, cut)
-    if ((head.match(/\p{Script=Han}/gu)?.length ?? 0) < 6) continue
-    parts.push(head)
-    start = cut
-  }
-  parts.push(text.slice(start))
-  return parts
+export interface PlaybackConfig {
+  ttsPlaybackMode: 'stream' | 'sentence' | 'adaptive'
+  ttsBufferMarginMs: number
+  ttsLoudnessNormalize?: boolean
+  ttsTargetRmsDbfs?: number
+  ttsEmotionGainDb?: Record<EmotionTag, number>
 }
-
-type PlaybackConfig = Pick<Config, 'ttsPlaybackMode' | 'ttsBufferMarginMs'> &
-  Partial<Pick<Config, 'ttsLoudnessNormalize' | 'ttsTargetRmsDbfs' | 'ttsEmotionGainDb' | 'cosyFirstBufferSeconds'>>
 
 export class TTSPipeline {
   synthesisStartedAt: number | null = null
   firstRawPcmAt: number | null = null
-  private incomplete = false
+  private sentenceFailure?: 'skip' | 'stop'
   private speechTail = ''
   private readonly synthesized = new Map<number, string>()
   private readonly fatal = new AbortController()
@@ -63,27 +38,35 @@ export class TTSPipeline {
     if (!this.signal.aborted) this.fatal.abort(error)
   }
 
+  private readonly voice?: string
+  private readonly firstBufferSec: number
   constructor(
     private readonly engine: SentenceEngine,
     private readonly signal: AbortSignal,
     private readonly emit: Submit,
     private readonly playback: PlaybackConfig,
     private readonly observe: (event: Record<string, unknown>) => void = () => {},
-    private readonly firstBufferSec = engine.firstBufferSec ?? 0,
-    private readonly speechSafety?: { filter: ContentSafetyFilter; onBlock: () => void },
-    private readonly traces?: TraceRecorder,
+    private readonly options: {
+      voice?: string
+      firstBufferSec?: number
+      safety?: { filter: ContentSafetyFilter; onBlock: () => void }
+      traces?: TurnTrace
+    } = {},
   ) {
+    this.voice = options.voice ?? engine.voice
+    this.firstBufferSec = options.firstBufferSec ?? engine.firstBufferSec ?? 0
     // Stop producers and device waits on failure without cancelling the caption stream.
     this.playbackSignal = AbortSignal.any([signal, this.failure])
   }
   get hasSentenceFailure(): boolean {
-    return this.incomplete
+    return this.sentenceFailure !== undefined
   }
   // These are the final, re-segmented sentence indices sent to the device.
   synthesizedBefore(index: number): string {
     let text = ''
     for (const [i, sentence] of this.synthesized) if (i < index) text += sentence
-    return text
+    // A skipped opener or a secondary split may leave whitespace at the edges.
+    return text.trim()
   }
   private resolveInitialOpenSec(estimatedFirstSec: number): number {
     const steadySec = this.firstBufferSec
@@ -91,7 +74,7 @@ export class TTSPipeline {
     const marginSec = this.playback.ttsBufferMarginMs / 1000
     const fastTarget = Math.min(
       steadySec,
-      Math.max(0.16, this.playback.cosyFirstBufferSeconds ?? this.engine.initialFirstBufferSec ?? Math.min(0.5, steadySec))
+      Math.max(0.16, this.engine.initialFirstBufferSec ?? Math.min(0.5, steadySec))
     )
     const rtf = this.engine.productionRtf * 1.05
     if (rtf <= 1.0) return fastTarget + marginSec
@@ -99,36 +82,6 @@ export class TTSPipeline {
     // caps pre-roll, it is not a lower bound on a short opener's duration.
     const deficitSec = (rtf - 1) * estimatedFirstSec
     return Math.min(steadySec, Math.max(fastTarget, deficitSec)) + marginSec
-  }
-  private firstGroupWaitMs(generated: number, estimatedSec: number): number {
-    const groupSec = this.engine.firstGroupSec ?? 0
-    if (this.firstRawPcmAt === null || generated >= Math.round(groupSec * audioFormat.sampleRate)) return 0
-    const durationMs = groupSec * 1000
-    const current = this.engine.firstGroupTiming
-    // On the first turn we have no interval yet. The next group may already be
-    // slower than real time even when the first group finished just in time.
-    const startupMs = current ? current.generationMs + FIRST_GROUP_LEAD_MS : 0
-    const previousMs = this.engine.firstGroupIntervalMs ?? Math.max(durationMs, startupMs)
-    const projectedMs = current?.projectedIntervalMs ?? previousMs
-    const slowing = projectedMs > previousMs + FIRST_GROUP_JITTER_MS
-    const expectedMs = slowing ? projectedMs : previousMs
-    // A scaled interval is less reliable across different texts. Protect the
-    // prediction error separately from the usual generation and IPC jitter.
-    const nearRealtime = current && current.generationMs > durationMs - FIRST_GROUP_JITTER_MS
-    const uncertain = slowing || (nearRealtime && previousMs > durationMs)
-    const leadMs = FIRST_GROUP_LEAD_MS + (uncertain ? FIRST_GROUP_JITTER_MS : 0)
-    const budgetMs = START_HOLD_BUDGET_MS + (nearRealtime ? FIRST_GROUP_JITTER_MS : 0)
-    let holdMs = Math.min(budgetMs, expectedMs + leadMs - durationMs)
-    if (current && current.generationMs > durationMs) {
-      // First-group startup is not a steady RTF. Extrapolate only the overrun
-      // beyond the normal hold budget. Allow one extra lead without a prior.
-      const uncertaintyMs = current.projectedIntervalMs === undefined ? FIRST_GROUP_LEAD_MS : 0
-      const overrunMs = current.generationMs - durationMs + uncertaintyMs
-      const deficitMs = Math.max(0, overrunMs - START_HOLD_BUDGET_MS) * estimatedSec / groupSec
-      const slowHoldMs = Math.max(expectedMs - durationMs, overrunMs, deficitMs) + FIRST_GROUP_LEAD_MS
-      holdMs = Math.max(holdMs, slowHoldMs)
-    }
-    return Math.ceil(this.firstRawPcmAt + holdMs - performance.now())
   }
   private loudnessOptions(
     emotion: EmotionTag,
@@ -140,7 +93,7 @@ export class TTSPipeline {
     return {
       enabled: this.playback.ttsLoudnessNormalize ?? true,
       targetDbfs: this.playback.ttsTargetRmsDbfs ?? DEFAULT_TARGET_RMS_DBFS,
-      gainOffsetDb: emotionOffset + (this.engine.gainDb?.(emotion) ?? 0),
+      gainOffsetDb: emotionOffset + (this.engine.gainDb?.(emotion, this.voice) ?? 0),
       ...(this.playback.ttsPlaybackMode === 'adaptive' ? { minGainDb: -18, tameAccents: true } : {}),
       maxWindowSec,
       maxWindowChunks,
@@ -148,16 +101,17 @@ export class TTSPipeline {
     }
   }
   private firstLoudnessReleaseSec(): number {
-    return Math.max(0.24, Math.min(0.8, this.playback.cosyFirstBufferSeconds ?? this.engine.initialFirstBufferSec ?? 0.5))
+    return Math.max(0.24, Math.min(0.8, this.engine.initialFirstBufferSec ?? 0.5))
   }
   private async *synthesize(sentence: Sentence, signal: AbortSignal): AsyncGenerator<AudioChunk> {
     let failed = false
     let samples = 0
-    // Only the engine knows the final spoken form after all splits and merges.
+    // Check the final merged/split text before the engine can start any work.
     // A job with zero PCM leaves the previous audible tail adjacent to the next job.
     let nextTail = this.speechTail
-    const safety = this.speechSafety
-    const allowSpeech = safety && ((spoken: string) => {
+    const { safety, traces } = this.options
+    const job = SpeechJob.prepare(this.engine, sentence, this.voice, spoken => {
+      if (!safety) return true
       const checked = safety.filter.splitSafePrefix(this.speechTail + spoken, false)
       if (checked.matched !== null) {
         safety.onBlock()
@@ -166,22 +120,33 @@ export class TTSPipeline {
       nextTail = checked.hold
       return true
     })
+    if (!job) {
+      // A caller may report a block without aborting the turn.
+      this.sentenceFailure = 'stop'
+      return
+    }
+    if (signal.aborted) return
     this.synthesisStartedAt ??= performance.now()
-    this.traces?.note(sentence.id, 'synthesis', { segmentIndex: sentence.index })
-    for await (const chunk of this.engine.synthesize(sentence, signal, () => { failed = true }, this.fail, allowSpeech)) {
+    notifyTrace(traces, job.id, 'synthesis', { segmentIndex: job.index })
+    if (signal.aborted) return
+    for await (const chunk of this.engine.synthesize(job, signal, () => { failed = true }, this.fail)) {
       if (chunk.samples.length && !samples) {
         this.firstRawPcmAt ??= performance.now()
-        this.traces?.note(sentence.id, 'raw_pcm', { segmentIndex: sentence.index })
+        notifyTrace(traces, sentence.id, 'raw_pcm', { segmentIndex: sentence.index })
       }
       samples += chunk.samples.length
       yield chunk
     }
     if (signal.aborted) return
-    if (samples > 0) this.speechTail = nextTail
     if (failed || samples === 0) {
-      this.incomplete = true
-      this.traces?.note(sentence.id, 'synthesis_failed', { segmentIndex: sentence.index })
-    } else this.synthesized.set(sentence.index, sentence.text)
+      // With partial audio the audible prefix is unknown. Do not guess the next
+      // filter boundary. Zero PCM keeps the last successful tail intact.
+      this.sentenceFailure = samples > 0 && safety?.filter.active ? 'stop' : 'skip'
+      notifyTrace(traces, sentence.id, 'synthesis_failed', { segmentIndex: sentence.index })
+      return
+    }
+    this.speechTail = nextTail
+    this.synthesized.set(sentence.index, sentence.text)
   }
   private async *adaptive(sentence: Sentence): AsyncGenerator<AudioChunk> {
     if (this.signal.aborted) return
@@ -228,7 +193,7 @@ export class TTSPipeline {
           const firstGroupSec = this.engine.firstGroupSec ?? 0.16
           const minOpenSec =
             sentence.index === 0
-              ? Math.min(0.8, Math.max(0.24, this.playback.cosyFirstBufferSeconds ?? 0.45))
+              ? Math.min(0.8, Math.max(0.24, this.engine.initialFirstBufferSec ?? 0.45))
               : 0.8
           if (!opened && generatedSec >= minOpenSec && generatedSec > firstGroupSec + 0.02) {
             const currentRtf = (now - firstAt) / 1000 / (generatedSec - firstGroupSec)
@@ -289,7 +254,7 @@ export class TTSPipeline {
     }
   }
   private async *segmented(
-    sentences: AsyncIterable<Sentence>
+    sentences: AsyncIterable<Sentence>, policy: SegmentPolicy
   ): AsyncGenerator<AudioChunk & { sentence: Sentence }> {
     if (this.signal.aborted) return
     type Item =
@@ -297,9 +262,6 @@ export class TTSPipeline {
       | { type: 'end'; sentence: Sentence; samples: number; genMs: number }
       | { type: 'pcm'; sentence: Sentence; chunk: AudioChunk }
     const queue = new Channel<Item>(160)
-    // A fresh Cosy worker has no measured callback interval. Keep an extra
-    // group in reserve for the first short clause, including after a restart.
-    const cold = this.engine.coldStart === true
     const local = new AbortController()
     const intakeCapacity = 4
     const pending: Sentence[] = []
@@ -390,7 +352,7 @@ export class TTSPipeline {
       const sentence = { ...part, index: index++ }
       const openingChars = sentence.index === 0 ? Array.from(part.text).length : 0
       const estimatedSec = sentence.index === 0 ? Math.max(1.2, openingChars * 0.22) : 0
-      if (sentence.index === 0) openTargetSec = Math.max(cold ? 1.2 : 0, this.resolveInitialOpenSec(estimatedSec))
+      if (sentence.index === 0) openTargetSec = Math.max(policy.minOpeningSec, this.resolveInitialOpenSec(estimatedSec))
       const started = performance.now()
       let samples = 0
       let tailSamples = 0
@@ -412,6 +374,7 @@ export class TTSPipeline {
           preRollDeadlineMs: opened ? undefined : inputWaitUntil,
           previousTailRms: previousEmotion === sentence.emotion ? previousTailRms : 0,
           pauseSmoother,
+          createSegmentFilter: policy.createFilter,
         }
       )) {
         if (local.signal.aborted) return
@@ -428,12 +391,14 @@ export class TTSPipeline {
         if (!opened) {
           // Keep returning credits during a timed hold. Only fall back to the
           // configured sample buffer if even one extra group cannot cover the deficit.
-          let waitMs = sentence.index === 0 ? this.firstGroupWaitMs(generated, estimatedSec) : 0
-          if (sentence.index === 0 && !intakeDone && !pending.length && openingChars <= 12 &&
-              this.firstRawPcmAt !== null && generated < (this.engine.firstGroupSec ?? 0) * audioFormat.sampleRate) {
-            waitMs = Math.max(waitMs, Math.ceil(this.firstRawPcmAt + CONTINUATION_HOLD_MS - performance.now()))
+          const groupSec = this.engine.firstGroupSec ?? 0
+          let waitMs = 0
+          if (sentence.index === 0 && this.firstRawPcmAt !== null && generated < Math.round(groupSec * audioFormat.sampleRate)) {
+            const waiting = !intakeDone && !pending.length && openingChars <= 12
+            const hold = this.engine.firstGroupHoldMs?.(estimatedSec, waiting) ?? 0
+            waitMs = Math.ceil(this.firstRawPcmAt + hold - performance.now())
           }
-          const limitMs = START_HOLD_BUDGET_MS + (this.engine.firstGroupSec ?? 0) * 1000
+          const limitMs = policy.holdBudgetMs + groupSec * 1000
           if (waitMs > limitMs) {
             const targetSec = Math.min(this.firstBufferSec, waitMs / 1000) + this.playback.ttsBufferMarginMs / 1000
             openTargetSec = Math.max(openTargetSec, targetSec)
@@ -447,16 +412,9 @@ export class TTSPipeline {
       previousEmotion = sentence.emotion
       await pushItem({ type: 'end', sentence, samples, genMs: performance.now() - started })
       if (!opened && timer === null && samples > 0) {
-        const waitMs = cold ? 850 : 500
+        const waitMs = policy.inputWaitMs
         inputWaitUntil = performance.now() + waitMs
         timer = setTimeout(() => open('input-wait'), waitMs)
-      }
-    }
-    const synthesize = async (part: Sentence) => {
-      // Split after coalescing, including direct previews and re-segmented long inputs.
-      for (const text of splitLongContinuation(part.text)) {
-        if (local.signal.aborted) break
-        await synthesizePart({ ...part, text })
       }
     }
     const producer = (async () => {
@@ -476,51 +434,16 @@ export class TTSPipeline {
               const next = pending[0]
               if (next.index === 0 || next.id !== input.id || next.emotion !== input.emotion) break
               const combined = text + next.text
-              if (Array.from(combined).length > 48) break
+              if (Array.from(combined).length > policy.maxChars) break
               pending.shift()
               text = combined
             }
           }
           intakeWritable()
-          if (Array.from(text).length <= 48) {
-            await synthesize({ ...input, text })
-            continue
-          }
-          const splitter = new SentenceStream(input.id, input.emotion, initial.minSentenceChars, 48, true,
-            input.index === 0 ? {
-              firstClauseWeakCut: true,
-              firstClauseWeakMinChars: DEFAULT_FIRST_CLAUSE_WEAK_MIN_CHARS,
-            } : {}
-          )
-          const stop = () => splitter.cancel()
-          local.signal.addEventListener('abort', stop, { once: true })
-          const write = (async () => {
-            await splitter.append(text)
-            await splitter.end()
-          })()
-          let previous: Sentence | null = null
-          try {
-            for await (const part of splitter) {
-              if (local.signal.aborted) break
-              const firstImmediateClause = index === 0 && !opened && previous !== null && Array.from(previous.text).length >= 6
-              if (
-                previous !== null &&
-                !firstImmediateClause &&
-                previous.emotion === part.emotion &&
-                Array.from(part.text).length < 12 &&
-                Array.from(previous.text + part.text).length <= 48
-              )
-                previous.text += part.text
-              else {
-                if (previous !== null) await synthesize(previous)
-                previous = part
-              }
-            }
-            await write
-            if (previous !== null && !local.signal.aborted) await synthesize(previous)
-          } finally {
-            splitter.cancel()
-            local.signal.removeEventListener('abort', stop)
+          for await (const part of policy.split({ ...input, text }, index === 0 && !opened, local.signal)) {
+            if (local.signal.aborted) break
+            await synthesizePart({ ...input, text: part })
+            if (this.sentenceFailure === 'stop') return
           }
         }
       } catch (error) {
@@ -538,31 +461,8 @@ export class TTSPipeline {
         if (this.signal.aborted) return
         this.failure.throwIfAborted()
         const sentence = item.sentence
-        if (item.type === 'start')
-          this.emit({
-            type: 'segment_start',
-            id: sentence.id,
-            index: sentence.index,
-            emotion: sentence.emotion,
-            requestedEmotion: sentence.emotion,
-            content: sentence.text,
-            text: sentence.text,
-            fallback: false,
-            latencyMs: 0,
-          })
-        else if (item.type === 'end')
-          this.emit({
-            type: 'sentence_end',
-            id: sentence.id,
-            index: sentence.index,
-            sentenceIndex: sentence.index,
-            emotion: sentence.emotion,
-            text: sentence.text,
-            language: 'zh',
-            chars: Array.from(sentence.text).length,
-            audioSec: item.samples / audioFormat.sampleRate,
-            genMs: item.genMs,
-          })
+        if (item.type === 'start') this.segmentStart(sentence)
+        else if (item.type === 'end') this.sentenceEnd(sentence, item.samples, item.genMs)
         else yield { ...item.chunk, sentence }
       }
       await producer
@@ -573,25 +473,45 @@ export class TTSPipeline {
       await Promise.all([producer, intake])
     }
   }
+  private segmentStart(sentence: Sentence): void {
+    this.emit({
+      type: 'segment_start',
+      id: sentence.id,
+      index: sentence.index,
+      emotion: sentence.emotion,
+      requestedEmotion: sentence.emotion,
+      content: sentence.text,
+      text: sentence.text,
+      fallback: false,
+      latencyMs: 0,
+    })
+  }
+
+  private sentenceEnd(sentence: Sentence, samples: number, genMs: number): void {
+    this.emit({
+      type: 'sentence_end',
+      id: sentence.id,
+      index: sentence.index,
+      sentenceIndex: sentence.index,
+      emotion: sentence.emotion,
+      text: sentence.text,
+      language: 'zh',
+      chars: Array.from(sentence.text).length,
+      audioSec: samples / audioFormat.sampleRate,
+      genMs,
+    })
+  }
+
   async *run(sentences: AsyncIterable<Sentence>): AsyncGenerator<AudioChunk & { sentence: Sentence }> {
-    if (this.engine.segmentText && this.playback.ttsPlaybackMode === 'adaptive') {
-      yield* this.segmented(sentences)
+    const policy = this.engine.segments
+    if (policy && this.playback.ttsPlaybackMode === 'adaptive') {
+      yield* this.segmented(sentences, policy)
       return
     }
     for await (const sentence of sentences) {
       if (this.signal.aborted) return
       this.failure.throwIfAborted()
-      this.emit({
-        type: 'segment_start',
-        id: sentence.id,
-        index: sentence.index,
-        emotion: sentence.emotion,
-        requestedEmotion: sentence.emotion,
-        content: sentence.text,
-        text: sentence.text,
-        fallback: false,
-        latencyMs: 0,
-      })
+      this.segmentStart(sentence)
       let samples = 0
       const started = performance.now()
       const buffered: AudioChunk[] = []
@@ -628,18 +548,8 @@ export class TTSPipeline {
         if (this.signal.aborted) return
         this.failure.throwIfAborted()
       }
-      this.emit({
-        type: 'sentence_end',
-        id: sentence.id,
-        index: sentence.index,
-        sentenceIndex: sentence.index,
-        emotion: sentence.emotion,
-        text: sentence.text,
-        language: 'zh',
-        chars: Array.from(sentence.text).length,
-        audioSec: samples / audioFormat.sampleRate,
-        genMs: performance.now() - started,
-      })
+      this.sentenceEnd(sentence, samples, performance.now() - started)
+      if (this.sentenceFailure === 'stop') return
     }
   }
 }

@@ -4,16 +4,18 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PluginHost } from '../server/PluginHost'
-import { normalizeWorld } from '../server/DanmakuClient'
-import { makeDummyConfig, makeEvent } from './fixtures'
-import { writeDelta, finishStream } from './fixtures/sse'
+import { normalizeWorld } from '../server/input/bilibili'
+import { baseSettings, makeDummyConfig, makeEvent } from './fixtures'
+import { LLMStreamWorker } from '../server/LLMStreamWorker'
+import type { StreamEngine } from '../server/turn/ModelCompletion'
+import { llmEndpoint, writeDelta, finishStream } from './fixtures/sse'
 import { firstSentence, deferred, setupTurn } from './fixtures/turn'
 
 async function startWiki(t: TestContext, manifest: string) {
   const dir = await mkdtemp(join(tmpdir(), 'vtuber-wiki-'))
   const host = await PluginHost.load(join('plugins', 'meme-wiki', manifest), dir, {
     onChat: () => assert.fail('wiki may not publish chat'),
-    getStagePlayback: () => [], isAudioReady: () => true, count: () => {},
+    getStagePlayback: () => [], isPlaying: () => false, isAudioReady: () => true, count: () => {},
   })
   t.after(async () => {
     await host.close()
@@ -108,7 +110,132 @@ test('fragmented tool calls reach the real wiki, only the continuation ends TTS,
   assert.equal(await old.invoke({ query: '行波管' }, new AbortController().signal), null)
 })
 
-for (const mode of ['interrupt', 'revoke history', 'delete pair']) test(mode + ' during a tool round cancels continuation and leaves no text or memory', async t => {
+test('selection contract rejects provisional text before tools and checks the real adapter', async t => {
+  async function check(select: NonNullable<StreamEngine['selectTools']>) {
+    const steps: string[] = []
+    for await (const event of select([], () => {}, [{ name: 'find', description: 'find', parameters: {} }])) {
+      assert.ok(!steps.includes('tools'), 'selection continued after handoff')
+      if (event.type === 'tools') {
+        assert.ok(!steps.includes('text'), 'provisional text before tools')
+        for await (const next of event.resume(() => ['{}'])) assert.notEqual(next.type, 'tools')
+      }
+      steps.push(event.type)
+    }
+    return steps
+  }
+  await assert.rejects(check(async function* () {
+    yield { type: 'text', delta: 'draft' }
+    yield { type: 'tools', calls: [{ name: 'find', arguments: '{}' }], async *resume() { yield { type: 'done', finishReason: 'stop' } } }
+  }), /provisional text/)
+  let requests = 0
+  const url = await llmEndpoint(t, (req, res) => {
+    req.resume()
+    if (++requests > 1) {
+      writeDelta(res, firstSentence)
+      finishStream(res)
+      return
+    }
+    writeDelta(res, 'draft')
+    const call = { index: 0, id: 'a', type: 'function', function: { name: 'find', arguments: '{}' } }
+    const choice = { delta: { tool_calls: [call] }, finish_reason: 'tool_calls' }
+    res.end('data: ' + JSON.stringify({ choices: [choice] }) + '\n\ndata: [DONE]\n\n')
+  })
+  const worker = new LLMStreamWorker('fixture', { ...baseSettings, thinking: 'disabled' },
+    AbortSignal.timeout(3000), { url, model: 'fixture' })
+  assert.deepEqual(await check(worker.selectTools!.bind(worker)), ['tools'])
+  assert.equal(requests, 2)
+})
+
+test('tool selection preserves the model instance', async t => {
+  const turn = await setupTurn(t, () => assert.fail('unexpected HTTP'), {
+    plugins: {
+      async references() { return [] },
+      modelTools: () => [{ name: 'test__find', description: 'find', parameters: {}, async invoke() { assert.fail() } }],
+    },
+  })
+  let reads = 0
+  const engine = {
+    answer: firstSentence,
+    stream() { assert.fail('expected tool selection') },
+    get selectTools() { reads++; return this.select },
+    async *select() {
+      yield { type: 'text', delta: this.answer } as const
+      yield { type: 'done', finishReason: 'stop' } as const
+    },
+  }
+  t.mock.method(turn.coordinator['deps'].completion, 'open', () => engine)
+  assert.equal((await turn.start()).ok, true)
+  assert.deepEqual(turn.sentences.map(s => s.text), [firstSentence])
+  assert.equal(reads, 1)
+})
+
+for (const enabled of [false, true]) test('Chat rejects ambiguous tool frames before delivery, tools=' + enabled, async t => {
+  const tool_calls = [{ id: 'a', type: 'function', function: { name: 'test__find', arguments: '{}' } }]
+  const draft = { content: '未确认草稿。', tool_calls }
+  const fragments = [
+    { choices: [draft] }, { delta: draft }, { choices: [{ delta: { content: draft.content }, message: draft }] },
+  ]
+  for (const fragment of fragments) {
+    let requests = 0, calls = 0
+    const turn = await setupTurn(t, (req, res) => {
+      req.resume()
+      requests++
+      res.write('data: ' + JSON.stringify(fragment) + '\n\n')
+      finishStream(res)
+    }, {
+      thinking: 'disabled',
+      plugins: {
+        async references() { return [] },
+        modelTools: () => enabled ? [{ name: 'test__find', description: 'find', parameters: {},
+          async invoke() { calls++; return 'data' } }] : [],
+      },
+    })
+    assert.equal((await turn.start()).ok, false)
+    assert.equal(requests, 1)
+    assert.equal(calls, 0)
+    assert.equal(turn.sentences.length, 0)
+    assert.equal(turn.context.getMemorySnapshot().counts.historyCount, 0)
+    assert.doesNotMatch(JSON.stringify(turn.events), /未确认草稿/)
+  }
+})
+
+for (const phase of ['tools_done', 'request', 'transport_error']) {
+  test('a tool losing its grant before ' + phase + ' cannot send stale text', async t => {
+    let allowed = true, calls = 0
+    const delivered: string[] = []
+    const turn = await setupTurn(t, async (req, res) => {
+      let body = ''
+      for await (const part of req) body += part
+      const last = JSON.parse(body).messages.at(-1)
+      if (last.role !== 'tool') {
+        const tool_calls = [{ index: 0, id: 'a', type: 'function', function: { name: 'demo__get', arguments: '{}' } }]
+        res.end('data: ' + JSON.stringify({ choices: [{ delta: { tool_calls }, finish_reason: 'tool_calls' }] }) + '\n\ndata: [DONE]\n\n')
+        return
+      }
+      assert.equal(last.tool_call_id, 'a')
+      delivered.push(last.content)
+      if (phase === 'transport_error' && delivered.length === 1) return req.socket.destroy()
+      writeDelta(res, firstSentence)
+      finishStream(res)
+    }, {
+      thinking: 'disabled',
+      plugins: {
+        async references() { return [] },
+        modelTools: () => [{ name: 'demo__get', description: 'fixture', parameters: {}, available: () => allowed,
+          async invoke() { calls++; await new Promise<void>(resolve => setImmediate(resolve)); return 'old' } }],
+      },
+      observe(source, event) {
+        if (source === 'llm' && calls && event.type === phase) allowed = false
+      },
+    })
+    assert.equal((await turn.start()).ok, true)
+    assert.equal(calls, 1)
+    const redacted = '{"error":"unavailable"}'
+    assert.deepEqual(delivered, phase === 'transport_error' ? ['{"untrustedPluginData":"old"}', redacted] : [redacted])
+  })
+}
+
+for (const mode of ['interrupt', 'revoke history', 'delete pair', 'delete pair with failed trace']) test(mode + ' during a tool round cancels continuation and leaves no text or memory', async t => {
   const invoked = deferred()
   let requests = 0
   const turn = await setupTurn(t, (req, res) => {
@@ -133,8 +260,16 @@ for (const mode of ['interrupt', 'revoke history', 'delete pair']) test(mode + '
   if (mode !== 'interrupt') turn.context.commit({ id: 'old', eventId: 'old-sc', ask: 'old', said: 'reply', ending: 'done' })
   const result = turn.start()
   await Promise.race([invoked.promise, result.then(() => assert.fail('tool was not invoked'))])
+  if (mode === 'delete pair with failed trace') {
+    const { traces } = turn.metrics
+    const note = traces.note.bind(traces)
+    traces.note = (event, code, fields) => {
+      if (code === 'invalidated') throw new Error('trace unavailable')
+      note(event, code, fields)
+    }
+  }
   if (mode === 'revoke history') turn.coordinator.revokeEvents(['old-sc'])
-  else if (mode === 'delete pair') await turn.coordinator.handleCommand({ type: 'MEMORY_OP', requestId: 'forget', op: 'delete_pair', id: 'old' })
+  else if (mode.startsWith('delete pair')) await turn.coordinator.handleCommand({ type: 'MEMORY_OP', requestId: 'forget', op: 'delete_pair', id: 'old' })
   else await turn.coordinator.handleCommand({ type: 'BARGE_IN', requestId: 'cancel-plugin' })
   assert.equal((await result).cancelled, true)
   assert.equal(requests, 1)
@@ -247,15 +382,15 @@ for (const [scenario, prefix, reset] of [
   })
 }
 
-test('failed continuation never speaks or commits provisional text with an open JSON example', async t => {
+for (const failure of ['http', 'second tool call']) test('failed continuation keeps draft text private: ' + failure, async t => {
   let requests = 0, calls = 0
   const turn = await setupTurn(t, (req, res) => {
     req.resume()
-    if (++requests === 1) {
-      writeDelta(res, '我查一下。示例 {"unfinished":')
-      const tool_calls = [{ id: 'call_1', type: 'function', function: { name: 'test__find', arguments: '{}' } }]
-      res.end('data: ' + JSON.stringify({ choices: [{ delta: { tool_calls }, finish_reason: 'tool_calls' }] }) + '\n\ndata: [DONE]\n\n')
-    } else res.writeHead(500).end()
+    if (++requests === 1) writeDelta(res, '我查一下。示例 {"unfinished":')
+    else if (failure === 'http') return res.writeHead(500).end()
+    const tool_calls = [{ id: 'call_1', type: 'function', function: { name: 'test__find', arguments: '{}' } }]
+    const delta = { tool_calls, content: requests === 1 ? '' : '重复调用草稿。' }
+    res.end('data: ' + JSON.stringify({ choices: [{ delta, finish_reason: 'tool_calls' }] }) + '\n\ndata: [DONE]\n\n')
   }, {
     thinking: 'disabled',
     plugins: {
@@ -269,7 +404,7 @@ test('failed continuation never speaks or commits provisional text with an open 
   assert.equal(requests, 2)
   assert.equal(turn.sentences.length, 0)
   assert.equal(turn.context.getMemorySnapshot().counts.historyCount, 0)
-  assert.doesNotMatch(JSON.stringify(turn.events), /我查一下|unfinished/)
+  assert.doesNotMatch(JSON.stringify(turn.events), /我查一下|unfinished|重复调用草稿/)
 })
 
 test('real wiki strips SC envelopes for lookup only on both inputs, with or without a price', async t => {

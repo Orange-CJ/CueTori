@@ -17,6 +17,12 @@ export interface Message {
   role: 'system' | 'user' | 'assistant'
   content: string
 }
+export type ToolArguments = Record<string, string | number | boolean>
+export interface ToolDefinition {
+  name: string
+  description: string
+  parameters: Record<string, { type: 'string' | 'number' | 'boolean'; description: string }>
+}
 export interface Usage {
   prompt_tokens?: number
   completion_tokens?: number
@@ -136,7 +142,18 @@ export function normalizeChunk(raw: unknown, onProviderUsage?: (usage: object) =
   return events
 }
 
+export interface Gift {
+  room: string
+  id?: string
+  name: string
+  count: number
+}
+export const giftText = (gift: Gift): string => '送出 ' + (gift.name || '礼物') + ' ×' + gift.count
+
 export interface WorldEvent {
+  gift?: Gift
+  membership?: { name: string; months?: number }
+  paidMessage?: { text: string; price?: number }
   source: string
   id: string
   ts: number
@@ -191,11 +208,7 @@ export interface BliveChatHostStatus {
   pid?: number | null
   error?: string
 }
-// Optional local output filter. The operator can inspect exactly what the switch adds.
-export const basicReplyWords = [
-  '你去死', '赶紧去死', '全家去死', '人肉他', '人肉她', '开盒他', '开盒她', '一起网暴',
-  '去骂他', '去骂她', '抵制他们', '滚出直播间',
-] as const
+export { basicReplyWords } from './replyWords'
 
 export interface Settings {
   revision: number

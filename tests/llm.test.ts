@@ -5,7 +5,7 @@ import { createServer, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { setTimeout as delay } from 'node:timers/promises'
 import { normalizeChunk, promptCacheRate } from '../contracts/wire'
-import { sumUsage } from '../server/PluginTools'
+import { sumUsage, toolSelector, withTools } from '../server/turn/ModelCompletion'
 import { summaryUpdate, SummaryFormatError } from '../server/Summary'
 import { summaryText, supportsPlan } from '../server/SummaryFilter'
 import { formatSummary, parseSummary } from '../contracts/summary'
@@ -437,6 +437,13 @@ test('an explicit attempt budget is shared across turns and caps the requested c
     for await (const event of worker.stream([{ role: 'user', content: 'hi' }])) last = event.type
     return last
   }
+  // Invalidation during request dispatch must leave the single attempt available.
+  const abort = new AbortController()
+  const cancelled = new LLMStreamWorker('test', baseSettings, abort.signal, endpoint, event => {
+    if (event.type === 'request') abort.abort()
+  })
+  assert.equal((await cancelled.stream([]).next()).done, true)
+  assert.equal(endpoint.budget.remaining, 1)
   assert.equal(await run(), 'done')
   assert.equal(await run(), 'error')
   assert.deepEqual(limits, [384])
@@ -497,11 +504,11 @@ test('tool selection releases a direct answer once at stop before waiting for us
   assert.ok(address && typeof address === 'object')
   const worker = new LLMStreamWorker('test', { ...baseSettings, thinking: 'disabled' }, AbortSignal.timeout(3000), {
     url: 'http://127.0.0.1:' + address.port, model: 'fixture',
-  }, undefined, [{ name: 'test__find', description: 'find', parameters: {}, async invoke() { assert.fail() } }])
-  const stream = worker.stream([], () => {
+  })
+  const stream = withTools(toolSelector(worker)!, [], () => {
     waiting = true
     tail.end('data: {"choices":[],"usage":{"completion_tokens":5}}\n\ndata: [DONE]\n\n')
-  })
+  }, [{ name: 'test__find', description: 'find', parameters: {}, async invoke() { assert.fail() } }], AbortSignal.timeout(3000), () => {})
   assert.deepEqual((await stream.next()).value, { type: 'text', delta: '直接回答' })
   assert.equal(waiting, false)
   assert.deepEqual((await stream.next()).value, { type: 'done', finishReason: 'stop', usage: { completion_tokens: 5 } })
@@ -516,6 +523,7 @@ test('invalid tool selection never executes a call or leaks unfinished text on E
     'data: ' + JSON.stringify({ choices: [{ delta: { content, tool_calls }, finish_reason }] }) + '\n\ndata: [DONE]\n\n'
   const cases = ['data: "只说半句"\n\n', frame('未完成', 'stop'), frame('字'.repeat(8193), 'tool_calls')]
   const fragment = 'data: ' + JSON.stringify({ choices: [{ delta: { tool_calls } }] }) + '\n\n'
+  cases.push('data: ' + JSON.stringify({ content: '草稿', tool_calls }) + '\n\n' + frame('', 'tool_calls'))
   cases.push('data: "我查一下。"\n\n' + fragment + 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n')
   cases.push('data: "前言\n\ndata: ' + JSON.stringify({ choices: [{ delta: {
     content: '结束"。', tool_calls: [{ ...tool_calls[0], id: 'first' }],
@@ -532,10 +540,11 @@ test('invalid tool selection never executes a call or leaks unfinished text on E
   assert.ok(address && typeof address === 'object')
   const worker = new LLMStreamWorker('test', { ...baseSettings, thinking: 'disabled' }, AbortSignal.timeout(3000), {
     url: 'http://127.0.0.1:' + address.port, model: 'fixture',
-  }, undefined, [{ name: 'test__find', description: 'find', parameters: {}, async invoke() { invocations++; return 'ok' } }])
+  })
+  const tools = [{ name: 'test__find', description: 'find', parameters: {}, async invoke() { invocations++; return 'ok' } }]
   while (cases.length) {
     const events = []
-    for await (const event of worker.stream([])) events.push(event.type)
+    for await (const event of withTools(toolSelector(worker)!, [], () => {}, tools, AbortSignal.timeout(3000), () => {})) events.push(event.type)
     assert.deepEqual(events, ['error'])
     assert.equal(invocations, 0)
   }
@@ -579,10 +588,10 @@ test('native tools reject a truncated terminal, replaced final arguments and uns
   for (const [dialect, data] of [['responses', done.trimEnd()], ['responses', empty + done], ['anthropic', unsigned]] as const) {
     const port = await loopback(t, (req, res) => { req.resume(); res.end(data) })
     const worker = new LLMStreamWorker('fixture', baseSettings, AbortSignal.timeout(3000),
-      { url: 'http://127.0.0.1:' + port, model: 'fixture', dialect }, undefined,
-      [{ name: 'lookup', description: 'lookup', parameters: {}, async invoke() { calls++; return 'ok' } }])
+      { url: 'http://127.0.0.1:' + port, model: 'fixture', dialect })
+    const tools = [{ name: 'lookup', description: 'lookup', parameters: {}, async invoke() { calls++; return 'ok' } }]
     const events = []
-    for await (const e of worker.stream(prompt)) events.push(e.type)
+    for await (const e of withTools(toolSelector(worker)!, prompt, () => {}, tools, AbortSignal.timeout(3000), () => {})) events.push(e.type)
     assert.deepEqual(events, ['error'])
     assert.equal(calls, 0)
   }

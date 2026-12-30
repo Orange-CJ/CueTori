@@ -5,24 +5,176 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { type Payload, type ServerPayloads } from '../contracts/index'
-import { Window } from '../server/Window'
 import { ContextManager } from '../server/ContextManager'
 import { Metrics } from '../server/Metrics'
 import { DeviceSink } from '../server/DeviceSink'
-import { TurnCoordinator } from '../server/TurnCoordinator'
+import { TurnRuntime } from '../server/TurnRuntime'
 import { baseSettings, makeDummyConfig, makeEvent } from './fixtures'
 import { writeDelta, finishStream, useTestKey } from './fixtures/sse'
 import { setupCoordinator } from './fixtures/coordinator'
+import { deferred, firstSentence, setupTurn } from './fixtures/turn'
+
+for (const active of ['idle', 'chat', 'gift'] as const) for (const flushFirst of [true, false]) {
+  test(`queue resume rechecks ${active} preemption once, flush first=${flushFirst}`, async t => {
+    const started = deferred()
+    const stop = deferred()
+    const cut: string[] = []
+    const submitted: string[] = []
+    let requests = 0
+    const turn = await setupTurn(t, (req, res) => {
+      req.resume()
+      if (++requests === 1) return started.resolve()
+      writeDelta(res, firstSentence)
+      finishStream(res)
+    }, { device: {
+      ready: true, pid: 1, filler: () => false,
+      async submit(_, { id }) { submitted.push(id) }, async end() {},
+      async cutoff(id) { cut.push(id); await stop.promise },
+    } })
+    t.after(stop.resolve)
+    const { coordinator: c, window } = turn
+    if (active === 'idle') {
+      t.mock.timers.enable({ apis: ['setTimeout'] })
+      c.currentSettings.idleTalkEnabled = true
+      c.currentSettings.idleTalkIntervalSec = 30
+      c.resetIdleTimer()
+      t.mock.timers.tick(30_000)
+    } else {
+      window.accept(makeEvent({ uid: 'A', tags: [active] }))
+      window.flush()
+    }
+    await started.promise
+    const original = turn.events.find(e => e.type === 'STATE_THINKING')!.id
+    await c.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+    window.accept(makeEvent({ uid: 'B', tags: [active === 'idle' ? 'chat' : 'sc'] }))
+    if (flushFirst) window.flush()
+    assert.deepEqual(cut, [])
+    await c.handleCommand({ type: 'QUEUE_CONTROL', op: 'resume', requestId: 'r' })
+    if (!flushFirst) window.flush()
+    await c.handleCommand({ type: 'QUEUE_CONTROL', op: 'resume', requestId: 'again' })
+    assert.deepEqual(cut, [original])
+    assert.deepEqual(turn.events.filter(e => e.type === 'BARGE_IN').map(e => e.id), [original])
+    assert.equal(requests, 1)
+    assert.equal(submitted.length, 0)
+    const next = once(turn.notices, 'speak_done', { signal: AbortSignal.timeout(2500) })
+    stop.resolve()
+    assert.equal((await next)[0].cancelled, true)
+    await c.waitForActiveTurn()
+    if (active === 'gift') await c.waitForActiveTurn()
+    const expected = active === 'idle' ? ['chat'] : active === 'gift' ? ['sc', 'gift'] : ['sc']
+    assert.deepEqual(turn.context.getMemorySnapshot().pairs.map(p => p.kind), expected)
+    assert.equal(requests, expected.length + 1)
+    assert.equal(submitted.length, expected.length)
+    assert.ok(!submitted.includes(original))
+    assert.equal(c.pendingCount, 0)
+  })
+}
+
+for (const [cause, stop, keep] of [
+  ['revoke', false, false], ['skip', false, false], ['expiry', false, false],
+  ['clear', true, false], ['shutdown', true, false], ['model change', true, true], ['backoff', false, true],
+] as const) test('idle resume respects ' + cause, async t => {
+  const started = deferred()
+  let requests = 0, cuts = 0
+  let finishIdle!: () => void
+  const { coordinator: c, window, events, context } = await setupTurn(t, (req, res) => {
+    req.resume()
+    const reply = () => { writeDelta(res, firstSentence); finishStream(res) }
+    if (++requests > 1) return reply()
+    finishIdle = reply
+    started.resolve()
+  }, { device: {
+    ready: true, pid: 1, filler: () => false, async submit() {}, async end() {}, async cutoff() { cuts++ },
+  } })
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+  c.currentSettings.idleTalkEnabled = true
+  c.currentSettings.idleTalkIntervalSec = 30
+  c.resetIdleTimer()
+  t.mock.timers.tick(30_000)
+  await started.promise
+  let now = Math.ceil(performance.now())
+  t.mock.method(performance, 'now', () => now)
+  const resume = () => c.handleCommand({ type: 'QUEUE_CONTROL', op: 'resume', requestId: 'resume' })
+  await c.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'pause' })
+  window.accept(makeEvent({ id: 'B' }))
+  window.flush()
+  assert.equal(c.pendingCount, 1)
+  let release: (() => void) | undefined
+  const actions = {
+    revoke: () => c.revokeEvents(['B']),
+    skip: () => c.handleCommand({ type: 'QUEUE_CONTROL', op: 'skip', id: c.operatorStatus.waiting[0].id, requestId: 'skip' }),
+    expiry: () => { now += 15_000 },
+    clear: () => c.handleCommand({ type: 'BARGE_IN', scope: 'all', requestId: 'all' }),
+    shutdown: () => c.close(),
+    'model change': async () => { release = await c.holdSpeech() },
+    backoff: () => { Object.assign(c, { mutedUntil: now + 1000 }) },
+  }
+  await actions[cause]()
+  await resume()
+  assert.equal(cuts, stop ? 1 : 0)
+  assert.deepEqual(events.flatMap(e => e.type === 'BARGE_IN' ? [e.reason] : []), stop ? ['operator'] : [])
+  assert.equal(requests, 1)
+  assert.equal(c.pendingCount, keep ? 1 : 0)
+  if (cause === 'model change') {
+    assert.ok(release)
+    release()
+    assert.equal(c.operatorStatus.paused, true)
+    await resume()
+  } else if (cause === 'backoff') {
+    now += 1000
+    t.mock.timers.tick(1000)
+    assert.equal(cuts, 1)
+  } else if (!stop) finishIdle()
+  await c.waitForActiveTurn()
+  await c.waitForActiveTurn()
+  assert.equal(requests, keep ? 2 : 1)
+  assert.equal(cuts, stop || cause === 'backoff' ? 1 : 0)
+  assert.equal(c.pendingCount, 0)
+  assert.deepEqual(context.getMemorySnapshot().pairs.map(p => p.kind), keep ? ['chat'] : stop ? [] : ['idle'])
+})
+
+test('resumed chat keeps only the interrupted marker for an idle caption before PCM', async t => {
+  let requests = 0
+  const { window, notices, coordinator, context, submissions } = await setupTurn(t, (req, res) => {
+    req.resume()
+    if (++requests === 1) return writeDelta(res, '今天聊聊这场')
+    writeDelta(res, firstSentence)
+    finishStream(res)
+  })
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  coordinator.currentSettings.idleTalkEnabled = true
+  coordinator.currentSettings.idleTalkIntervalSec = 30
+  coordinator.resetIdleTimer()
+  const caption = deferred()
+  notices.on('control', event => { if (event.text_chunk) caption.resolve() })
+  t.mock.timers.tick(30_000)
+  await caption.promise
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  window.accept(makeEvent())
+  window.flush()
+  assert.equal(submissions.length, 0)
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'resume', requestId: 'r' })
+  await coordinator.waitForActiveTurn()
+  await coordinator.waitForActiveTurn()
+  const [idle, chat] = context.getMemorySnapshot().pairs
+  assert.deepEqual([idle.kind, idle.delivery, idle.ending, idle.said], ['idle', 'unconfirmed', 'interrupted', ''])
+  assert.equal(chat.kind, 'chat')
+  assert.equal(submissions.length, 1)
+})
 
 test('a dropped keyword does not interrupt the active reply', async t => {
   const turn = await setupCoordinator(t, (_req, res) => { writeDelta(res, '好的。'); finishStream(res) })
-  const decision = (id: string, priority: number, rank = priority) => ({
-    id, arrived: performance.now(), selected: makeEvent({ id }), others: [], priority, rank,
-  })
+  const send = (id: string, tag: 'chat' | 'keyword') => {
+    turn.window.accept(makeEvent({ id, uid: id === 'active' ? 'A' : 'B', tags: [tag], text: id }))
+    turn.window.flush()
+  }
   const done = once(turn.notices, 'speak_done', { signal: AbortSignal.timeout(2500) })
-  turn.coordinator.schedule(decision('active', 0))
-  turn.coordinator.schedule(decision('waiting', 0, 2))
-  turn.coordinator.schedule(decision('keyword', 1))
+  send('active', 'chat')
+  send('waiting', 'chat')
+  await turn.coordinator.handleCommand({
+    type: 'QUEUE_CONTROL', op: 'pin', id: turn.coordinator.operatorStatus.waiting[0].id, requestId: 'pin',
+  })
+  send('keyword', 'keyword')
   assert.equal(turn.metrics.counters.get('drop.pending_lower_priority'), 1)
   assert.equal(turn.events.some(e => e.type === 'BARGE_IN'), false)
   turn.coordinator.revokeEvents(['waiting'])
@@ -66,12 +218,33 @@ test('a paid turn waiting for first device credit can still be preempted and rep
   assert.equal(sc.steps.find(s => s.code === 'preempt')?.relatedTraceId, gift.traceId)
 })
 
+test('a successful gift write racing priority preemption cannot requeue the gift', async t => {
+  let submissions = 0
+  const turn = await setupTurn(t, (_, res) => { writeDelta(res, firstSentence); finishStream(res) }, {
+    device: { ready: true, filler: () => false, async end() {}, async cutoff() {},
+      async submit() {
+        if (++submissions === 1) queueMicrotask(() => {
+          turn.window.accept(makeEvent({ tags: ['sc'], uid: '102' }))
+          turn.window.flush()
+        })
+        return true
+      } },
+  })
+  const gift = await turn.start(makeEvent({ tags: ['gift'], uid: '101' }))
+  assert.equal(gift.cancelled, true)
+  assert.equal(typeof gift.firstAudioMs, 'number')
+  await turn.coordinator.waitForActiveTurn()
+  assert.equal(submissions, 2)
+  assert.equal(turn.coordinator.operatorStatus.recentPaid.find(row => row.kind === 'gift')?.outcome, 'interrupted')
+})
+
 test('a gift with a partially written PCM chunk finishes before the waiting SC', async t => {
   const writes = new EventEmitter()
+  let giftId: string | undefined
   const turn = await setupCoordinator(t, (_req, res) => { writeDelta(res, '谢谢你的支持！'); finishStream(res) }, {
     device: { ready: true, pid: 0, filler: () => false, async cutoff() {}, async end() { return true },
       async submit(_chunk, sentence, _signal, onFirstWrite) {
-        if (sentence.id === 'gift') {
+        if (sentence.id === giftId) {
           onFirstWrite!()
           writes.emit('partial')
           await once(writes, 'finish', { signal: AbortSignal.timeout(2500) })
@@ -80,13 +253,16 @@ test('a gift with a partially written PCM chunk finishes before the waiting SC',
       } },
   })
   const partial = once(writes, 'partial', { signal: AbortSignal.timeout(2500) })
-  turn.coordinator.schedule({ id: 'gift', arrived: performance.now(), selected: makeEvent({ tags: ['gift'] }), others: [], priority: 3 })
+  turn.window.accept(makeEvent({ tags: ['gift'] }))
+  turn.window.flush()
+  giftId = turn.coordinator.operatorStatus.current!.id
   await partial
-  turn.coordinator.schedule({ id: 'sc', arrived: performance.now(), selected: makeEvent({ tags: ['sc'] }), others: [], priority: 5 })
+  turn.window.accept(makeEvent({ tags: ['sc'] }))
+  turn.window.flush()
   const completed = once(turn.notices, 'speak_done', { signal: AbortSignal.timeout(2500) })
   writes.emit('finish')
   const [gift] = await completed
-  assert.equal(gift.id, 'gift')
+  assert.equal(gift.id, giftId)
   assert.equal(gift.ok, true)
   assert.equal(typeof gift.firstAudioMs, 'number')
   assert.equal(turn.events.some(e => e.type === 'BARGE_IN'), false)
@@ -368,7 +544,7 @@ for (const revoke of [false, true]) test(revoke
   const fillerIds: string[] = []
   const cutoffIds: string[] = []
   const metrics = new Metrics()
-  const coordinator = new TurnCoordinator({
+  const coordinator = new TurnRuntime({
     config: makeDummyConfig(),
     runtimeDirectory: dir,
     metrics,
@@ -394,18 +570,13 @@ for (const revoke of [false, true]) test(revoke
     observe: () => {},
     auditDirectory: null,
   })
-  const window = new Window(metrics, coordinator.schedule, coordinator.canTriggerFiller)
-  t.after(() => {
-    window.close()
-    coordinator.close()
-  })
-  coordinator.attach(
+  t.after(() => coordinator.close())
+  const window = coordinator.attach(
     {
       publish: event => published.push(event),
       updateSettings: () => {},
       updateStageState: () => {},
-    },
-    window
+    }
   )
 
   window.accept(makeEvent({ id: 'dm-filler-1', uid: '501', text: '测试弹幕', tags: [revoke ? 'sc' : 'chat'] }))
@@ -424,4 +595,29 @@ for (const revoke of [false, true]) test(revoke
 
   await new Promise(resolve => setTimeout(resolve, 460))
   assert.equal(published.some(e => e.type === 'STATE_THINKING'), false)
+})
+
+for (const first of ['expired', 'revoked', 'absent']) test('first valid SC preempts once after ' + first, async t => {
+  const { window, coordinator, events, deviceCalls } = await setupCoordinator(t, (req, res) => {
+    req.resume(); writeDelta(res, '谢谢。'); finishStream(res)
+  })
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  window.accept(makeEvent({ id: 'gift', tags: ['gift'], uid: 'G' }))
+  window.flush()
+  now += 500
+  if (first !== 'absent') window.accept(makeEvent({ id: 'sc1', tags: ['sc'], uid: 'A' }))
+  now += 200
+  window.accept(makeEvent({ id: 'sc2', tags: ['sc'], uid: 'B', text: 'valid' }))
+  if (first === 'revoked') coordinator.revokeEvents(['sc1'])
+  now += 59_200
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'resume', requestId: 'r' })
+  assert.equal(coordinator.operatorStatus.current?.kind, 'gift')
+  now += 600
+  window.flush()
+  assert.equal(coordinator.operatorStatus.waiting[0].text, 'valid')
+  assert.equal(events.filter(event => event.type === 'BARGE_IN').length, 1)
+  assert.equal(deviceCalls.filter(call => call === 'cutoff').length, 1)
+  await coordinator.handleCommand({ type: 'BARGE_IN', scope: 'all', requestId: 'stop' })
 })

@@ -16,6 +16,7 @@ operator-token.*
 vts-token
 vts-token.*
 vts-token-*
+.vts-setup-*/
 vts.json
 vts.json.*
 vts-profiles.json

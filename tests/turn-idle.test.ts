@@ -19,8 +19,8 @@ test('idle talk wakes at quota expiry without a viewer after fallback auth failu
     get ready() { return now >= readyAt },
     recover() { recoveries++; return readyAt },
     invalidate() {},
-    async *stream(prompt, _selected, _signal, _trace, fallback, tail) {
-      if (now < readyAt) return yield* fallback.stream(prompt, tail)
+    async *stream() {
+      if (now < readyAt) return yield { type: 'unavailable' }
       yield { type: 'text', delta: '聊聊今天吧。' }
       yield { type: 'done', finishReason: 'stop' }
     },
@@ -84,7 +84,42 @@ test('idle SSE request follows the spoken chat and unselected question once, the
   assert.equal(prompts[2].proactiveIdleTopic, '换个话题')
 })
 
-test('a topic change preserves queued replies without carrying their old peers into the next topic', async t => {
+test('a carried question from a previous discussion cannot become a new peer or idle question', async t => {
+  const prompts: { otherViewers: { nickname: string }[] }[] = []
+  const { coordinator, window, context } = await setupCoordinator(t, async (req, res) => {
+    let body = ''
+    for await (const part of req) body += part
+    prompts.push(JSON.parse(JSON.parse(body).messages.at(-1).content))
+    writeDelta(res, '收到。'); finishStream(res)
+  }, { settingsOverrides: { streamTopic: '老街' } })
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  const send = (id: string, uid: string, text: string) => window.accept(makeEvent({ id, uid, nickname: uid, text }))
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  window.markReplied(makeEvent({ uid: 'B' }))
+  now += 9000
+  send('B', 'B', '几点？')
+  window.flush()
+  now += 500
+  await coordinator.handleCommand({ type: 'SETTINGS_SET', requestId: 'new', revision: 0, patch: { streamTopic: '太空' } })
+  assert.equal(coordinator.currentSettings.streamTopic, '太空')
+  now += 500
+  send('A', 'A', '几点？')
+  send('C', 'C', '月亮')
+  window.flush()
+  now += 500
+  send('A2', 'A', '太空')
+  window.flush()
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'resume', requestId: 'r' })
+  for (let i = 0; i < 2 && coordinator.operatorStatus.busy; i++) await coordinator.waitForActiveTurn()
+  assert.equal(coordinator.operatorStatus.busy, false)
+  assert.deepEqual(context.getMemorySnapshot().pairs.map(pair => pair.eventId), ['A2', 'C'])
+  assert.deepEqual(prompts.map(p => p.otherViewers), [[], []])
+  const idle = context.assemble(makeEvent(), [], coordinator.currentSettings, { proactiveTopic: '暖场' })
+  assert.equal(JSON.parse(idle.at(-1)!.content).unselectedQuestions, undefined)
+})
+
+for (const paid of [false, true]) test('topic changes exclude old peers, paid after change=' + paid, async t => {
   const prompts: Record<string, unknown>[] = []
   const { coordinator, window, context, notices } = await setupCoordinator(t, async (req, res) => {
     let body = ''
@@ -95,10 +130,18 @@ test('a topic change preserves queued replies without carrying their old peers i
     finishStream(res)
   }, { settingsOverrides: { streamTopic: '老街' } })
   await coordinator.handleCommand({ type: 'QUEUE_CONTROL', requestId: 'p', op: 'pause' })
-  window.accept(makeEvent({ uid: 'a', text: '在吗？', tags: ['chat', 'mention'] }))
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  if (!paid) window.accept(makeEvent({ uid: 'a', text: '在吗？', tags: ['chat', 'mention'] }))
   window.accept(makeEvent({ uid: 'b', text: '小店几点打烊？' }))
-  window.flush()
+  if (!paid) window.flush()
+  now += 10
   await coordinator.handleCommand({ type: 'SETTINGS_SET', requestId: 'new', revision: 0, patch: { streamTopic: '太空' } })
+  if (paid) {
+    now += 10
+    window.accept(makeEvent({ uid: 'a', text: '在吗？', tags: ['sc'] }))
+    window.flush()
+  }
   const done = once(notices, 'speak_done', { signal: AbortSignal.timeout(2500) })
   await coordinator.handleCommand({ type: 'QUEUE_CONTROL', requestId: 'r', op: 'resume' })
   assert.ok((await done)[0].ok)
@@ -314,4 +357,38 @@ test('R2-P2-3: Active idle talk emits BARGE_IN immediately on viewer arrival wit
   const done = await viewerDone
   assert.equal(done.ok, true)
   assert.equal(turn.spokenSentences.some(s => s.text === '马上回复你！'), true)
+})
+
+test('promoting an old speaker preserves new peers without claiming a new topic answer', async t => {
+  const prompts: { otherViewers: { nickname: string }[] }[] = []
+  const { coordinator, window, context } = await setupCoordinator(t, async (req, res) => {
+    let body = ''
+    for await (const part of req) body += part
+    prompts.push(JSON.parse(JSON.parse(body).messages.at(-1).content))
+    writeDelta(res, prompts.length === 1 ? '这是新话题。' : '这是旧回复。'); finishStream(res)
+  }, { settingsOverrides: { streamTopic: '老街' } })
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  const send = (id: string, uid: string, text: string) => window.accept(makeEvent({ id, uid, nickname: uid, text }))
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  send('B', 'B', '几点？')
+  window.flush()
+  now += 500
+  await coordinator.handleCommand({ type: 'SETTINGS_SET', requestId: 'new', revision: 0, patch: { streamTopic: '太空' } })
+  now += 100
+  send('A', 'A', '几点？')
+  send('C', 'C', '月亮？')
+  window.flush()
+  now += 500
+  send('A2', 'A', '太空')
+  window.flush()
+  await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'resume', requestId: 'r' })
+  for (let i = 0; i < 2 && coordinator.operatorStatus.busy; i++) await coordinator.waitForActiveTurn()
+  assert.deepEqual(context.getMemorySnapshot().pairs.map(pair => pair.eventId), ['A2', 'B'])
+  assert.deepEqual(prompts.map(p => p.otherViewers.map(peer => peer.nickname)), [[], ['C']])
+  const idle = () => JSON.parse(context.assemble(makeEvent(), [], coordinator.currentSettings, { proactiveTopic: '暖场' }).at(-1)!.content)
+  assert.deepEqual(idle().unselectedQuestions, [{ text: '月亮？', occurrences: 1 }])
+  assert.equal(idle().lastHostReply, '这是新话题。')
+  coordinator.revokeEvents(['C'])
+  assert.equal(idle().unselectedQuestions, undefined)
 })

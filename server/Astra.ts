@@ -3,9 +3,8 @@ import { homedir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { Writable } from 'node:stream'
 import { astraModelPattern, promptCacheCounts, type AstraStatus, type StreamEvent, type Usage } from '../contracts/index'
-import type { RequestTrace } from './LLMStreamWorker'
 import { record } from './NativeStream'
-import { Channel, type Prompt, type StreamEngine } from './types'
+import { Channel, notify, type AttachProviderSession, type Prompt, type RequestProgress } from './types'
 import { WorkerProcess } from './WorkerProcess'
 
 type AstraOptions = { home: string; model: string; keywords: string[] }
@@ -97,8 +96,7 @@ const textItem = (text: string) => ({ type: 'text', text, text_elements: [] })
 const object = (value: unknown) => record(value) ? value : {}
 const count = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : undefined
 type Frame = Record<string, unknown>
-type Lane = { id: string; uses: number; revision?: number; persona?: string; scene?: string }
-type Trace = (e: RequestTrace) => void
+type Lane = { id: string; uses: number; persona?: string; scene?: string }
 export type GameFrames = { scene: string; images: string[]; valid: () => boolean }
 
 export function gameRoute(text: string, keywords: readonly string[] = []): 0 | 1 | 2 {
@@ -182,7 +180,7 @@ class Connection {
     if (value.error || (value.method === 'error' && !p.willRetry)) throw Error('rpc')
   }
 
-  async call(method: string, params: object) {
+  async call(method: string, params: object, onFlushed?: () => void) {
     if (this.stopped) throw Error('closed')
     const id = ++this.seq
     const channel = new Channel<Frame>(1)
@@ -190,6 +188,7 @@ class Connection {
     const timer = setTimeout(() => channel.close(), 10000)
     try {
       await this.worker.send({ id, method, params })
+      onFlushed?.()
       for await (const reply of channel) {
         this.check(reply)
         return object(reply.result)
@@ -259,14 +258,14 @@ class Connection {
     }
   }
 
-  async *turn(threadId: string, input: object[], preheat = false): AsyncGenerator<StreamEvent> {
+  async *turn(threadId: string, input: object[], preheat = false, onFlushed?: () => void): AsyncGenerator<StreamEvent> {
     if (this.exhaustedUntil > Date.now()) throw new Limit()
     if (this.routes.has(threadId)) throw Error('busy')
     const channel = new Channel<Frame>(128)
     this.routes.set(threadId, channel)
     const timer = preheat ? setTimeout(() => channel.close(), 15000) : undefined
     try {
-      const start = await this.call('turn/start', { threadId, model: this.options.model, effort: 'low', environments: [], input })
+      const start = await this.call('turn/start', { threadId, model: this.options.model, effort: 'low', environments: [], input }, onFlushed)
       yield* this.readTurn(channel, start)
     } finally {
       clearTimeout(timer)
@@ -319,23 +318,28 @@ export class Astra {
   private blockedUntil = 0
   private quotaUntil = 0
   private closed = false
-  private revision = 0
+  private warmupRevision = 0
   private retiring = Promise.resolve()
 
+  readonly trace = 'astra'
   readonly firstClauseChars = 7
+  private readonly countMetric: (name: string) => void
   constructor(private readonly options: AstraOptions, private readonly frames: (pair: boolean, signal: AbortSignal) => Promise<GameFrames | null>,
-    private readonly countMetric: (name: string) => void,
-    private readonly onStateChange?: (state: AstraStatus['state']) => void) {}
+    countMetric: (name: string) => void,
+    private readonly onStateChange?: (state: AstraStatus['state']) => void) {
+    this.countMetric = name => notify(name, () => countMetric(name))
+  }
 
-  invalidate() { this.revision++ }
+  invalidate() { this.warmupRevision++ }
 
   get ready(): boolean { return this.state === 'ready' }
+  private get retryAt(): number { return Math.max(this.blockedUntil, this.quotaUntil) }
 
   // Called only with work waiting and no usable HTTP fallback. A warmup notifies
   // the scheduler on completion. While rate-limited, wake at the next retry instead.
   recover(persona: string): number {
     if (this.closed || this.warming || this.ready) return Infinity
-    const wait = Math.max(this.blockedUntil, this.connection?.exhaustedUntil ?? 0) - Date.now()
+    const wait = this.retryAt - Date.now()
     if (wait > 0) return performance.now() + wait
     this.retire()
     void this.warm(persona)
@@ -344,14 +348,13 @@ export class Astra {
 
   get state(): AstraStatus['state'] {
     if (this.closed) return 'off'
-    if (Math.max(this.quotaUntil, this.connection?.exhaustedUntil ?? 0) > Date.now()) return 'quota'
+    if (this.quotaUntil > Date.now()) return 'quota'
     if (this.warming) return 'warming'
     return this.connection && !this.connection.disconnected ? 'ready' : 'fallback'
   }
 
   private notify() {
-    try { this.onStateChange?.(this.state) }
-    catch { console.error('astra.status.publish_failed') }
+    notify('astra.status.publish_failed', () => this.onStateChange?.(this.state))
   }
 
   reload(persona: string) {
@@ -370,9 +373,9 @@ export class Astra {
   }
 
   private fail(error: unknown) {
-    const quota = error instanceof Limit || (this.connection?.exhaustedUntil ?? 0) > Date.now()
-    this.blockedUntil = Math.max(this.connection?.exhaustedUntil ?? 0, Date.now() + (quota ? 300000 : 30000))
-    if (quota) this.quotaUntil = this.blockedUntil
+    const quota = error instanceof Limit || this.quotaUntil > Date.now()
+    if (quota) this.quotaUntil = Math.max(this.quotaUntil, Date.now() + 300000)
+    else this.blockedUntil = Date.now() + 30000
     this.countMetric(quota ? 'astra.quota' : 'astra.unavailable')
     if (!quota && error instanceof Error && error.message === 'timeout') this.countMetric('astra.timeout')
     console.warn('astra.fallback', quota ? 'quota' : error instanceof Error &&
@@ -382,31 +385,32 @@ export class Astra {
   }
 
   async warm(persona: string) {
-    if (this.closed || this.warming || Date.now() < this.blockedUntil) return
+    if (this.closed || this.warming || Date.now() < this.retryAt) return
     if (this.connection) {
-      if (!this.connection.disconnected || this.connection.exhaustedUntil > Date.now()) return
+      if (!this.connection.disconnected) return
       this.retire()
     }
     this.warming = true
     this.notify()
-    const revision = this.revision
+    const revision = this.warmupRevision
     const timeout = setTimeout(() => this.retire(), 30000)
     try {
       await this.retiring
       if (this.closed) return
       const c = this.connection = new Connection(this.options, source => {
-        // Late events from a replaced worker must not change the new session's badge.
-        if (this.connection === source && !this.warming) this.notify()
+        // Account quota survives cancellation and worker retirement. Ignore late updates from old workers.
+        if (this.connection !== source) return
+        this.quotaUntil = Math.max(this.quotaUntil, source.exhaustedUntil)
+        if (!this.warming) this.notify()
       })
       await c.initialize()
       for (const game of [false, true]) {
         const lane = await c.lane(persona, game)
         for await (const _ of c.turn(lane.id, warmup(), true)) { /* no audio or memory */ }
         if (c.exhaustedUntil > Date.now()) throw new Limit()
-        lane.revision = revision
         this.lanes.set(game, lane)
       }
-      if (revision !== this.revision) this.retire()
+      if (revision !== this.warmupRevision) this.retire()
       else this.countMetric('astra.ready')
     } catch (error) {
       if (!this.closed) this.fail(error)
@@ -425,74 +429,81 @@ export class Astra {
     await this.retiring
   }
 
-  private async prepareLane(c: Connection, persona: string, revision: number, scene?: string) {
+  private reusableLane(persona: string, attach: AttachProviderSession, scene?: string) {
     const game = scene !== undefined
     const lane = this.lanes.get(game)
-    if (lane) {
-      if (lane.uses < (game ? 10 : 24) && (!lane.scene || lane.scene === scene) &&
-          lane.revision === revision && lane.persona === persona) return lane
-      await c.call('thread/unsubscribe', { threadId: lane.id })
-    }
+    if (lane && lane.uses < (game ? 10 : 24) && (!lane.scene || lane.scene === scene) &&
+        lane.persona === persona && (!lane.uses || attach(lane, true))) return lane
+  }
+
+  private async rotateLane(c: Connection, persona: string, game: boolean) {
+    const lane = this.lanes.get(game)
+    if (lane) await c.call('thread/unsubscribe', { threadId: lane.id })
     const spare = game ? c.takeSpare(persona) : undefined
     const next = spare ?? await c.lane(persona, game)
     if (game) this.countMetric(spare ? 'astra.scene.warm' : 'astra.scene.cold')
-    next.revision = revision
+    if (this.connection !== c) throw Error('closed')
     this.lanes.set(game, next)
     return next
   }
 
-  async *stream(prompt: Prompt, selectedText: string | undefined, signal: AbortSignal, trace: Trace,
-    fallback: StreamEngine, tail: (reason: string) => void): AsyncGenerator<StreamEvent> {
+  async *stream(prompt: Prompt, selectedText: string | undefined, signal: AbortSignal, progress: (event: RequestProgress) => void,
+    tail: (reason: string) => void, attach: AttachProviderSession): AsyncGenerator<StreamEvent | { type: 'unavailable' }> {
     const persona = prompt[0].content
     const c = this.connection
     if (signal.aborted || this.closed) return
     if (!c || c.disconnected || this.warming) {
       void this.warm(persona)
-      yield* fallback.stream(prompt, tail)
+      yield { type: 'unavailable' }
       return
     }
-    const revision = this.revision
-    let sent = false, done = false, timedOut = false
+    let done = false, timedOut = false
     const abort = () => this.retire()
     signal.addEventListener('abort', abort, { once: true })
     const deadline = setTimeout(() => { timedOut = true; abort() }, 6500)
     try {
-      trace({ type: 'request', attempt: 1 })
-      trace({ type: 'request_flushed' })
+      progress({ type: 'request', attempt: 1 })
       if (c.exhaustedUntil > Date.now()) throw new Limit()
       const route = selectedText ? gameRoute(selectedText, this.options.keywords) : 0
       let view = route ? await this.frames(route === 2, signal) : null
-      let lane = await this.prepareLane(c, persona, revision, view?.scene)
-      // Rotation can outlive the frame. Use the text thread so older images cannot stand in for it.
-      if (view && !view.valid()) {
+      if (signal.aborted || this.closed) return
+      // Bind only the final thread. A frame can expire while a new scene is warming.
+      if (view && !view.valid()) view = null
+      let lane = this.reusableLane(persona, attach, view?.scene)
+      if (!lane) {
+        lane = await this.rotateLane(c, persona, !!view)
         if (signal.aborted || this.closed) return
-        view = null
-        lane = await this.prepareLane(c, persona, revision)
+        if (view && !view.valid()) {
+          view = null
+          lane = this.reusableLane(persona, attach) ?? await this.rotateLane(c, persona, false)
+        }
       }
-      lane.scene = view?.scene
-      lane.uses++
       const input: object[] = [textItem(JSON.stringify({
         rules: prompt.slice(1).filter(m => m.role === 'system').map(m => m.content),
         sharedHistory: prompt.slice(1, -1).filter(m => m.role !== 'system').slice(-8),
         current: prompt.at(-1)!.content, frames: view?.images.length ?? 0,
       }))]
       for (const jpeg of view?.images ?? []) input.push({ type: 'image', url: 'data:image/jpeg;base64,' + jpeg })
-      // The coordinator aborts affected prompts. An unrelated edit only rotates the next turn.
       if (signal.aborted || this.closed) return
       if (this.connection !== c) throw Error('timeout')
-      this.countMetric('astra.frames.' + (view?.images.length ?? 0))
-      for await (const event of c.turn(lane.id, input)) {
-        if (signal.aborted || this.closed) return
-        if (this.connection !== c) throw Error('timeout')
-        clearTimeout(deadline)
-        if (event.type === 'text') sent = true
-        if (event.type === 'done') {
-          done = true
-          trace({ type: 'content_finished' })
-          tail('stop')
-          if (view) void c.refill(persona, this.countMetric)
+      if (!lane.uses) attach(lane, false)
+      lane.scene = view?.scene
+      lane.uses++
+      // Nothing optional can run between the final frame check and dispatch.
+      try {
+        for await (const event of c.turn(lane.id, input, false, () => progress({ type: 'request_flushed' }))) {
+          if (signal.aborted || this.closed) return
+          if (this.connection !== c) throw Error('timeout')
+          clearTimeout(deadline)
+          if (event.type === 'done') {
+            done = true
+            tail(event.finishReason)
+            if (view) void c.refill(persona, this.countMetric)
+          }
+          yield event
         }
-        yield event
+      } finally {
+        this.countMetric('astra.frames.' + (view?.images.length ?? 0))
       }
       return
     } catch (error) {
@@ -503,7 +514,6 @@ export class Astra {
       signal.removeEventListener('abort', abort)
       if (!done) this.retire()
     }
-    if (sent) yield { type: 'error', status: null, code: 'llm_cut', message: 'astra interrupted', retriable: false }
-    else if (!signal.aborted && !this.closed) yield* fallback.stream(prompt, tail)
+    if (!signal.aborted && !this.closed) yield { type: 'unavailable' }
   }
 }

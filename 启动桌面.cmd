@@ -1,11 +1,23 @@
 @echo off
 setlocal DisableDelayedExpansion
-chcp 65001 >nul
+rem Keep reader credentials out of both preflight and the desktop after endlocal.
+set "TWITCH_ACCESS_TOKEN="
+set "CUETORI_EVENT_TOKEN="
 cd /d "%~dp0"
 
 set "NODE_BIN=node"
 if defined NODE_EXE set "NODE_BIN=%NODE_EXE:"=%"
 if defined NODE_EXE for %%I in ("%NODE_BIN%") do set "PATH=%%~dpI;%PATH%"
+rem The npm Electron shim may download a missing binary. Launch only a local executable.
+set "ELECTRON_BIN=node_modules\electron\dist\electron.exe"
+if defined ELECTRON_OVERRIDE_DIST_PATH set "ELECTRON_BIN=%ELECTRON_OVERRIDE_DIST_PATH:"=%\electron.exe"
+
+rem Keep source credentials and room bindings out of preflight and the web build.
+setlocal
+set "VTUBER_EVENT_TOKENS="
+set "VTUBER_EVENT_TOKENS_V2="
+set "VTUBER_EVENT_SOURCES_V2="
+chcp 65001 >nul
 "%NODE_BIN%" --version >nul 2>&1
 if errorlevel 1 (
   echo [ERROR] 无法运行 Node.js。需要 Node.js 22.12+ 或 24.x，请核对 PATH 和 NODE_EXE。
@@ -15,15 +27,12 @@ if errorlevel 1 (
 
 rem 2026-11-25: TTS is CosyVoice3-only. Fail fast on removed Vox/DSP configuration.
 rem The kernel still performs the authoritative validation; this is only an early, readable error.
-"%NODE_BIN%" --input-type=module -e "import { parseDesktopArgs } from './desktop/cli.mjs';import { readConfigSource } from './server/config-source.mjs';try{const {noKernel,configPath}=parseDesktopArgs(process.argv.slice(1));if(!noKernel){const c=await readConfigSource(configPath);if(c.ttsEngine!==undefined&&c.ttsEngine!=='cosy')throw new Error('TTS 已收口为 CosyVoice3；请删除 ttsEngine='+c.ttsEngine+'，请参考 config.example.json。');if(c.ttsDspEnabled===true)throw new Error('Vox DSP 入口已移除；请删除 ttsDspEnabled=true。')}}catch(e){console.error('[ERROR] '+e.message);process.exit(20)}" -- %*
+"%NODE_BIN%" --input-type=module -e "import { parseDesktopArgs } from './desktop/cli.mjs';import { readConfigSource } from './server/config-source.mjs';try{const {noKernel,configPath,playground}=parseDesktopArgs(process.argv.slice(1));if(!noKernel&&!playground){const c=await readConfigSource(configPath);if(c.ttsEngine!==undefined&&c.ttsEngine!=='cosy')throw new Error('TTS 已收口为 CosyVoice3；请删除 ttsEngine='+c.ttsEngine+'，请参考 config.example.json。');if(c.ttsDspEnabled===true)throw new Error('Vox DSP 入口已移除；请删除 ttsDspEnabled=true。')}}catch(e){console.error('[ERROR] '+e.message);process.exit(20)}" -- %*
 if errorlevel 1 (
   pause
   exit /b 1
 )
 
-rem The npm Electron shim may download a missing binary. Launch only a local executable.
-set "ELECTRON_BIN=node_modules\electron\dist\electron.exe"
-if defined ELECTRON_OVERRIDE_DIST_PATH set "ELECTRON_BIN=%ELECTRON_OVERRIDE_DIST_PATH:"=%\electron.exe"
 if not exist "%ELECTRON_BIN%" (
   echo [ERROR] 缺少 Electron 桌面程序 "%ELECTRON_BIN%"。请按 docs/USAGE.zh-CN.md 的「环境准备」安装 Electron。
   pause
@@ -57,6 +66,7 @@ if "%NEED_BUILD%"=="1" (
     exit /b 1
   )
 )
+endlocal
 
 "%ELECTRON_BIN%" desktop/main.mjs %*
 set "DESKTOP_EXIT=%ERRORLEVEL%"

@@ -1,0 +1,7 @@
+{
+  "plugins": [
+    { "manifest": "stage-caption/plugin.json", "grant": ["stage.read"] },
+    { "manifest": "topic-note/plugin.json", "grant": ["context.provide"] },
+    { "manifest": "chat-rewrite/plugin.json", "grant": ["event.filter"] }
+  ]
+}

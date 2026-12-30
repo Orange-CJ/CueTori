@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
-import { once } from 'node:events'
+import { spawn, spawnSync } from 'node:child_process'
+import { EventEmitter, once } from 'node:events'
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, rmdir, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, parse, resolve } from 'node:path'
 import test from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { buildManagedKernelArgs, buildRelaunchArgs, desktopAppArgs, parseDesktopArgs, vtsCheckMessage } from '../desktop/cli.mjs'
+import { bindLocale, initLocale } from '../desktop/locale.mjs'
 import { checkSetup, probe } from '../desktop/setupCheck.mjs'
 import { runVoiceProcess } from '../desktop/voiceProcess.mjs'
 import { isVoiceChoice, voicePreviewText, voiceTranscript } from '../contracts/rehearsal.mjs'
@@ -15,6 +16,124 @@ import { readNativeStage } from '../server/nativeStage'
 import { fixtureDir } from './fixtures/workspace'
 import { runPrepareAssets } from '../tools/prepare-assets.mjs'
 import { localPathParts, parseLaunchArgs, parseSpeakArgs, readConfigSource } from '../server/config-source.mjs'
+
+test('interactive test has its own profile and cannot inherit live arguments', () => {
+  const isolated = parseDesktopArgs(['--playground', '--runtime-dir', 'example'])
+  assert.equal(isolated.playground, true)
+  assert.equal(isolated.runtimeDir, resolve('example', 'playground'))
+  assert.equal(isolated.userDataDir, resolve('example', 'playground', 'desktop-profile'))
+  assert.equal(isolated.localeDir, parseDesktopArgs(['--rehearsal', '--runtime-dir=example']).localeDir)
+  assert.equal(parseDesktopArgs(['--playground']).localeDir, parseDesktopArgs(['--runtime-dir', 'runtime']).localeDir)
+  assert.throws(() => buildManagedKernelArgs(isolated, 8787), /playground/)
+  for (const opt of ['--config=x', '--demo', '--no-kernel', '--port=8787', '--token-file=x', '--rehearsal',
+    '--voice-setup', '--renderer=vts', '--manifest=x', '--plugins-config=x', '--danmaku-source=web', '--playground'])
+    assert.throws(() => parseDesktopArgs([opt, '--playground']), opt)
+  assert.throws(() => parseDesktopArgs(['--playground=1']))
+})
+
+test('interactive commands reject stray fields and preserve queued and unflushed inputs on Stop current', async t => {
+  const { openSession } = await import('../server/playground/session')
+  const stop = new AbortController()
+  const lab = await openSession({}, await fixtureDir(t), stop.signal)
+  t.after(async () => { stop.abort(); await lab.stop() })
+  for (const action of [{ op: 'pause', viewer: 'Sam' }, { op: 'playback_start' }, { op: 'MEMORY_OP' }])
+    await assert.rejects(lab.send(action), /invalid_action/)
+  assert.equal(lab.snapshot().inputs.length, 0)
+  await lab.send({ op: 'pause' })
+  await lab.send({ op: 'sc', viewer: 'Kai', text: 'private example' })
+  await new Promise(resolve => setTimeout(resolve, 550))
+  assert.equal(lab.snapshot().status.waiting.length, 1)
+  await lab.send({ op: 'chat', viewer: 'Sam', text: 'second input' })
+  await lab.send({ op: 'current' })
+  assert.equal(lab.snapshot().status.waiting.length, 1)
+  await new Promise(resolve => setTimeout(resolve, 550))
+  assert.equal(lab.snapshot().status.waiting.length, 2)
+  const { inputs, feedback } = lab.snapshot()
+  assert.doesNotMatch(feedback, /private example|second input/)
+  await lab.send({ op: 'revoke', id: inputs[0].id })
+  assert.equal(lab.snapshot().status.waiting[0].nickname, 'Kai')
+  assert.equal(lab.snapshot().status.waiting.length, 1)
+})
+
+test('desktop language survives relaunch and the bridge only accepts the original main frame', async t => {
+  const dir = await fixtureDir(t)
+  const page = 'file:///rehearsal.html'
+  const view = { ipc: new EventEmitter(), mainFrame: { url: page } }
+  let changes = 0
+  bindLocale(view, page, () => changes++)
+  const send = (lang?: string, senderFrame = view.mainFrame) => {
+    const event = { sender: view, senderFrame, returnValue: undefined }
+    view.ipc.emit('desktop:locale', event, lang)
+    return event.returnValue
+  }
+  initLocale(dir)
+  assert.equal(send(), 'zh-CN')
+  assert.equal(send('en', { url: page }), false)
+  assert.equal(send('unknown'), false)
+  assert.equal(changes, 0)
+  assert.deepEqual(await readdir(dir), [])
+  const target = join(dir, 'ui-language.local.txt')
+  await mkdir(target) // Simulate a rename conflict, then retry in the same process.
+  assert.equal(send('en'), false)
+  await rmdir(target)
+  assert.deepEqual(await readdir(dir), [])
+  assert.equal(send('zh-CN'), true)
+  assert.equal(send('en'), true)
+  assert.equal(changes, 3)
+  initLocale(dir)
+  assert.equal(send(), 'en')
+  assert.match(vtsCheckMessage('timeout'), /timed out/)
+  assert.deepEqual(await readdir(dir), ['ui-language.local.txt'])
+  assert.equal(send('zh-CN'), true)
+  initLocale(dir)
+  assert.equal(send(), 'zh-CN')
+})
+
+test('source launcher hides event bindings from the build and restores them for desktop', { skip: process.platform !== 'win32' }, async t => {
+  const dir = await fixtureDir(t)
+  await mkdir(join(dir, 'desktop'))
+  await mkdir(join(dir, 'server'))
+  await copyFile('启动桌面.cmd', join(dir, 'launch.cmd'))
+  for (const file of ['desktop/cli.mjs', 'desktop/locale.mjs', 'desktop/launch.mjs', 'server/config-source.mjs'])
+    await copyFile(file, join(dir, file))
+  // Preload the same probe in the config check and the two stand-ins for npm and Electron.
+  const keys = ['VTUBER_EVENT_TOKENS', 'VTUBER_EVENT_TOKENS_V2', 'VTUBER_EVENT_SOURCES_V2']
+  const readerKeys = ['TWITCH_ACCESS_TOKEN', 'Cuetori_Event_Token']
+  await copyFile(process.execPath, join(dir, 'electron.exe'))
+  await writeFile(join(dir, 'npm.cmd'), '@"%NODE_BIN%" desktop/main.mjs build\r\n')
+  await writeFile(join(dir, 'desktop/main.mjs'), `
+    const keys = ${JSON.stringify(keys)}
+    if (${JSON.stringify(readerKeys)}.some(key => key in process.env)) throw Error('reader credentials inherited')
+    console.log(process.argv[2] ?? (process.argv[1] ? 'desktop' : 'preflight'), keys.filter(k => k in process.env).length)
+  `)
+  const env = { SystemRoot: process.env.SystemRoot, PATH: process.env.PATH, PATHEXT: process.env.PATHEXT,
+    NODE_EXE: process.execPath, ELECTRON_OVERRIDE_DIST_PATH: dir,
+    ...Object.fromEntries([...keys, ...readerKeys].map(key => [key, 'fixture'])) }
+  const launch = (...args: string[]) => spawnSync('cmd.exe', ['/d', '/c', 'launch.cmd', ...args], {
+    cwd: dir, windowsHide: true, encoding: 'utf8', timeout: 10000, input: '',
+    env: { ...env, NODE_OPTIONS: '--import=./desktop/main.mjs' },
+  })
+  const result = launch()
+  assert.equal(result.status, 0, result.stderr)
+  assert.match(result.stdout, /preflight 0.*build 0\r?\ndesktop 3/s)
+  const direct = spawnSync(process.execPath, ['desktop/launch.mjs'], {
+    cwd: dir, env, windowsHide: true, encoding: 'utf8', timeout: 10000,
+  })
+  assert.equal(direct.status, 0, direct.stderr)
+  assert.match(direct.stdout, /desktop 3/)
+
+  await writeFile(join(dir, 'config.local.json'), '{')
+  for (const flag of ['--playground', '--no-kernel']) {
+    const isolated = launch(flag)
+    assert.equal(isolated.status, 0, isolated.stderr)
+    assert.ok(isolated.stdout.includes(flag + ' 3'), isolated.stdout)
+  }
+  for (const args of [[], ['--playground', '--config=x']]) {
+    const rejected = launch(...args)
+    assert.equal(rejected.status, 1, rejected.stderr)
+    assert.doesNotMatch(rejected.stdout, /build 0|desktop 3/)
+  }
+})
 
 test('only an omitted --config tolerates a missing config.local.json in desktop and kernel', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'vtuber-cli-config-'))
@@ -40,6 +159,20 @@ test('only an omitted --config tolerates a missing config.local.json in desktop 
     assert.equal((await loadConfig('config.local.json')).port, 19080)
     await writeFile(path, '{')
     await assert.rejects(loadConfig(), SyntaxError)
+
+    // A complete override must stand alone, even with a broken default file.
+    const file = join(dir, 'isolated config.json')
+    const audio = { mentions: ['viewer'], python: 'chosen-python', ttsModel: 'model.gguf',
+      ttsSha256: 'a'.repeat(64), cosyPrompt: 'base.gguf', cosyPromptMode: 'mandarin', voiceId: 'primary',
+      cosyVoices: [{ id: 'second', prompt: 'alt.gguf', instruction: 'read',
+        emotions: { happy: { prompt: 'happy.gguf', instruction: 'smile', gainDb: 1 } } }], device: 0 }
+    await writeFile(file, JSON.stringify(audio))
+    const direct = ['--config', file]
+    const managed = buildManagedKernelArgs(parseDesktopArgs(direct), 8787).slice(3)
+    for (const args of [direct, managed]) {
+      const config = await loadConfig(parseLaunchArgs(args).options.get('--config'))
+      assert.deepEqual(Object.fromEntries((Object.keys(audio) as (keyof typeof audio)[]).map(k => [k, config[k]])), audio)
+    }
   } finally {
     process.chdir(original)
   }
@@ -124,9 +257,9 @@ test('renderer selection is opt-in and survives managed desktop launch', () => {
 
 test('native preflight checks the saved character and only requires Core for Live2D', async t => {
   const dir = await fixtureDir(t)
-  const check = async (expected: string, start?: 'config' | 'bird') => {
+  const check = async (expected: string, start?: 'config' | 'bird', ...args: string[]) => {
     const child = spawn(process.execPath, ['--import', import.meta.resolve('tsx'), resolve('server/checkNativeStage.ts'),
-      '--runtime-dir', dir, '--config', 'test.json', ...(start ? ['--renderer', 'live2d', '--native-start', start] : [])],
+      '--runtime-dir', dir, '--config', 'test.json', ...args, ...(start ? ['--renderer', 'live2d', '--native-start', start] : [])],
       { cwd: dir, windowsHide: true, timeout: 8000 })
     let output = ''
     child.stdout.on('data', chunk => { output += chunk })
@@ -137,6 +270,8 @@ test('native preflight checks the saved character and only requires Core for Liv
   await writeFile(join(dir, 'test.json'), '{}')
   await check('empty')
   await check('ready', 'bird')
+  await writeFile(join(dir, 'test.json'), JSON.stringify({ danmakuSource: 'blivechat', port: 12450 }))
+  await check('ready', 'bird', '--danmaku-source', 'web')
   assert.deepEqual(await readNativeStage(dir, '', 'bird'), { modelUrl: 'builtin:cuetori' })
   await writeFile(join(dir, 'test.json'), JSON.stringify({ modelUrl: 'builtin:cuetori' }))
   await check('ready')
@@ -653,6 +788,9 @@ test('P2-4 desktop forwards --port to managed kernel and loadConfig / server enf
   const cfgPath = join(dir, 'config.json')
   await writeFile(cfgPath, JSON.stringify({ port: 8787, blivechatPort: 12450 }))
   assert.equal((await loadConfig(cfgPath, 19888)).port, 19888)
+  assert.equal((await loadConfig(cfgPath, 12450)).port, 12450)
+  await assert.rejects(loadConfig(cfgPath, 12450, 'blivechat'), /cannot match/u)
+  await writeFile(cfgPath, JSON.stringify({ port: 8787, blivechatPort: 12450, blivechatExecutable: 'fixture.exe' }))
   await assert.rejects(loadConfig(cfgPath, 12450), /cannot match/u)
 
   // Keep main's chdir inside the fixture so its dotenv lookup cannot reach the checkout.
@@ -660,7 +798,7 @@ test('P2-4 desktop forwards --port to managed kernel and loadConfig / server enf
     'process.chdir = () => {}; await import(process.argv[1])',
     new URL('../server/main.ts', import.meta.url).href, '--config', cfgPath, '--port', '12450'], {
     cwd: dir, windowsHide: true, timeout: 10000, stdio: ['ignore', 'ignore', 'pipe'],
-    env: { ...process.env, VTUBER_EVENT_TOKENS: '' },
+    env: { ...process.env, VTUBER_EVENT_TOKENS: '', VTUBER_EVENT_TOKENS_V2: '', VTUBER_EVENT_SOURCES_V2: '' },
   })
   let stderr = ''
   child.stderr.setEncoding('utf8').on('data', text => { stderr += text })

@@ -12,8 +12,8 @@ import { generateToken, saveMemory, writeStageReady, writeTokenFile } from '../s
 import { ContextManager } from '../server/ContextManager'
 import { Metrics } from '../server/Metrics'
 import { decodeControl, StandaloneWSServer } from '../server/StandaloneWSServer'
-import { TurnCoordinator } from '../server/TurnCoordinator'
-import { Window } from '../server/Window'
+import { TurnRuntime } from '../server/TurnRuntime'
+import { MemoryWriter } from '../server/MemoryWriter'
 import { BypassClient } from '../web/src/BypassClient'
 import { Bus } from '../web/src/bus'
 import { defaultCalibration } from '../web/src/calibration'
@@ -89,12 +89,12 @@ test('recaps require operator access, reject stale or untrusted marks and stop w
   assert.equal((await post({ action: 'start', id })).status, 503)
 })
 
-test('VTS mode publishes external renderer health, hides native modelUrl and rejects STAGE_SYNC writes', async t => {
+test('VTS mode publishes external renderer health, hides native modelUrl and rejects STAGE_SYNC writes', { timeout: 5000 }, async t => {
   const vts = { state: 'ready', fps: 60 } as const
   let writes = 0
   const server = new StandaloneWSServer({
     settings: baseSettings, token: 'test', metrics: new Metrics(), voices: [], modelUrl: '/models/native.model3.json',
-    getVtsStatus: () => vts,
+    stageState: { viewport: { panX: 0, panY: 0, zoom: 2 } }, getVtsStatus: () => vts,
     onCommand: async frame => { if (frame.type === 'STAGE_SYNC') writes++ },
   })
   await server.listen(0)
@@ -106,8 +106,10 @@ test('VTS mode publishes external renderer health, hides native modelUrl and rej
   const token = await exchangeSession(origin, 'test')
   const ws = new WebSocket(`ws://${host}/ws?role=operator`, { headers: { Authorization: `Bearer ${token}` } })
   const messages = on(ws, 'message', { signal: t.signal })
+  const stage = new WebSocket(`ws://${host}/ws?role=stage`)
+  const updates = on(stage, 'message', { signal: t.signal })
   try {
-    await once(ws, 'open')
+    await Promise.all([once(ws, 'open'), once(stage, 'open')])
     // A live source switch publishes a metrics-only health frame between regular ticks.
     server.publish({ type: 'health', ...new Metrics().health(), danmakuSource: 'blivechat' })
     ws.send(JSON.stringify({ type: 'STAGE_SYNC', requestId: 'old-control', modelUrl: '' }))
@@ -125,7 +127,30 @@ test('VTS mode publishes external renderer health, hides native modelUrl and rej
     assert.deepEqual(frames.find(f => f.type === 'health' && f.danmakuSource === 'blivechat')?.vts, vts)
     assert.equal(frames.find(f => f.type === 'stage_sync')?.modelUrl, '')
     assert.equal(writes, 0)
-  } finally { ws.terminate() }
+    for await (const [data] of updates) {
+      const frame = JSON.parse(data.toString())
+      if (frame.type === 'health' && frame.danmakuSource === 'blivechat') {
+        assert.deepEqual(frame.vts, vts)
+        return
+      }
+    }
+    assert.fail('stage health frame missing')
+  } finally { ws.terminate(); stage.terminate() }
+})
+
+test('an unprintable diagnostics failure ends the HTTP request and leaves the next one usable', async t => {
+  const server = new StandaloneWSServer({
+    settings: baseSettings, token: 'bootstrap', metrics: new Metrics(), onCommand: async () => {}, voices: [], modelUrl: '',
+    getDiagnostics() { throw Object.create(null) },
+  })
+  await server.listen(0)
+  t.after(() => server.close())
+  const origin = 'http://127.0.0.1:' + server.boundPort
+  const headers = { Authorization: 'Bearer ' + await exchangeSession(origin, 'bootstrap') }
+  const response = await fetch(origin + '/metrics?diagnostics=1', { headers, signal: AbortSignal.timeout(2000) })
+  assert.equal(response.status, 500)
+  assert.equal(await response.text(), '')
+  assert.equal((await fetch(origin + '/metrics', { headers })).status, 200)
 })
 
 test('diagnostics require operator auth and count only connected self-reported OBS pages', async t => {
@@ -401,13 +426,12 @@ test('StandaloneWSServer keeps memory commands and events operator-only', { time
   const commands: ClientFrame[] = []
   const context = new ContextManager(async () => '', undefined, undefined, undefined,
     dirty => server.publish({ type: 'memory_dirty', ...dirty }, 'operator'))
-  const coordinator = new TurnCoordinator({
+  const coordinator = new TurnRuntime({
     config: makeDummyConfig(), runtimeDirectory: '.', metrics, context,
     tts: { ready: false, voice: 'bench', productionRtf: 1, async *synthesize() { assert.fail('unexpected TTS') } },
     device: { ready: false, pid: 0, filler: () => false, submit: async () => {}, end: async () => {}, cutoff: async () => {} },
     voices: [], initialSettings: baseSettings, initialStageState: {},
     shutdownSignal: new AbortController().signal, observe() {}, auditDirectory: null,
-    flushMemory: async () => true,
   })
   const server = new StandaloneWSServer({
     settings: baseSettings, metrics, token: 'memory-bootstrap', voices: [], modelUrl: '',
@@ -417,12 +441,9 @@ test('StandaloneWSServer keeps memory commands and events operator-only', { time
       return coordinator.handleCommand(frame, admittedByHub)
     },
   })
-  const window = new Window(metrics, coordinator.schedule, coordinator.canTriggerFiller)
-  coordinator.attach(server, window)
+  coordinator.attach(server)
   t.after(async () => {
-    window.close()
-    coordinator.close()
-    await server.close()
+    try { coordinator.close() } finally { await server.close() }
   })
   await server.listen(0)
   const host = `127.0.0.1:${server.boundPort}`
@@ -463,6 +484,9 @@ test('StandaloneWSServer keeps memory commands and events operator-only', { time
   assert.deepEqual(operatorFrames.filter(frame => frame.type === 'memory_dirty').map(frame => frame.version),
     snapshots.map(frame => frame.version))
 
+  // Even an accidental default audience must keep memory out of stage delivery.
+  server.publish(snapshots[0])
+  server.publish({ type: 'memory_dirty', ...context.getDirtyPayload() })
   // This marker arrives after every preceding server frame on the stage connection.
   server.publish({ type: 'tick', at: 0 }, 'stage')
   for await (const [message] of stageMessages) {
@@ -537,6 +561,49 @@ test('StandaloneWSServer reassembles multi-byte Chinese UTF-8 split across HTTP 
   } finally {
     await server.close()
   }
+})
+
+test('a failing counter cannot prevent slow client termination', async t => {
+  const metrics = new Metrics()
+  const server = new StandaloneWSServer({
+    settings: baseSettings, token: 'test', metrics, voices: [], modelUrl: '', onCommand: async () => {},
+  })
+  const calls: string[] = []
+  t.mock.method(metrics, 'count', () => {
+    calls.push('count')
+    if (calls.length === 2) throw Error('offline')
+    return Promise.reject(Error('offline'))
+  })
+  const client = { readyState: WebSocket.OPEN, bufferedAmount: Infinity,
+    terminate() { calls.push('terminate') } } as WebSocket
+  server['clients'].set(client, { role: 'stage', obs: true, seq: 0 })
+  for (let at = 0; at < 2; at++) server.publish({ type: 'tick', at })
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.deepEqual(calls, ['terminate', 'count', 'terminate', 'count'])
+})
+
+test('stage subscribers are isolated and a nested cutoff follows its control', async t => {
+  const errors = t.mock.method(console, 'error', (..._args: unknown[]) => {})
+  const server = new StandaloneWSServer({
+    settings: baseSettings, token: 'test', metrics: new Metrics(), voices: [], modelUrl: '',
+    onCommand: async () => {},
+    onStageEvent(event) {
+      if (event.type !== 'control') return
+      server.publish({ type: 'BARGE_IN', id: event.id, reason: 'operator' })
+      return Promise.reject(Error('listener'))
+    },
+  })
+  const received: string[] = []
+  for (const send of [() => { throw Error('socket') }, (raw: string) => { received.push(JSON.parse(raw).type) }]) {
+    const client = { readyState: WebSocket.OPEN, bufferedAmount: 0, send } as WebSocket
+    server['clients'].set(client, { role: 'stage', obs: true, seq: 0 })
+  }
+  server.publish({ type: 'control', id: 'nested', emotion_tag: 'happy', text_chunk: 'hello',
+    ...baseSettings.mood_baseline, mood_baseline: baseSettings.mood_baseline, gaze_target: 'camera', half_life_ms: 1000 })
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.deepEqual(received, ['control', 'BARGE_IN'])
+  assert.deepEqual(server.stagePlaybackSnapshot(), [])
+  assert.deepEqual(errors.mock.calls.map(call => call.arguments[0]), ['ws.send', 'ws.send', 'ws.stage_event'])
 })
 
 test('StandaloneWSServer replays active playback to both roles and clears it on turn end', { timeout: 5000 }, async () => {
@@ -631,6 +698,35 @@ test('StandaloneWSServer replays active playback to both roles and clears it on 
     }
   } finally {
     await server.close()
+  }
+})
+
+test('an empty stage is explicit in both HTTP and the initial OBS snapshot', { timeout: 4000 }, async t => {
+  const server = new StandaloneWSServer({
+    settings: baseSettings, metrics: new Metrics(), token: 'test', onCommand: async () => {}, voices: [], modelUrl: '',
+  })
+  await server.listen(0)
+  t.after(() => server.close())
+  const host = '127.0.0.1:' + server.boundPort
+  for (const state of [{}, { viewport: { panX: 7, panY: 0, zoom: 1 } }]) {
+    server.updateStageState(state)
+    const expected = { modelUrl: '', ...state }
+    assert.deepEqual(await (await fetch('http://' + host + '/stage-config')).json(), expected)
+    const ws = new WebSocket('ws://' + host + '/ws?role=stage&source=obs')
+    try {
+      const messages = on(ws, 'message', { signal: t.signal })
+      await once(ws, 'open')
+      server.publish({ type: 'tick', at: 0 })
+      const snapshots = []
+      for await (const [data] of messages) {
+        const frame = JSON.parse(data.toString())
+        if (frame.type === 'tick' && frame.at === 0) break
+        if (frame.type === 'stage_sync') snapshots.push({ modelUrl: frame.modelUrl, ...(frame.viewport && { viewport: frame.viewport }) })
+      }
+      assert.deepEqual(snapshots, [expected])
+    } finally {
+      ws.close()
+    }
   }
 })
 
@@ -1308,14 +1404,9 @@ test('control commands admitted before shutdown still persist through TurnCoordi
   const modelValidation = new EventEmitter()
   const validatingModel = once(modelValidation, 'started')
   const releaseValidation = once(modelValidation, 'release')
-  const context = new ContextManager(async () => '')
-  context.importState({ schemaVersion: 1, summary: '旧摘要' })
-  const coordinator = new TurnCoordinator({
-    config: makeDummyConfig(), runtimeDirectory: dir, metrics, context,
-    async flushMemory() {
-      await saveMemory(context.exportState(), dir)
-      return true
-    },
+  const coordinator = new TurnRuntime({
+    config: makeDummyConfig(), runtimeDirectory: dir, metrics, summarize: async () => '',
+    memory: new MemoryWriter(snapshot => saveMemory(snapshot, dir), metrics),
     tts: { ready: false, voice: 'bench', productionRtf: 1, async *synthesize() { assert.fail('unexpected TTS') } },
     device: { ready: false, pid: 0, filler: () => false, submit: async () => {}, end: async () => {}, cutoff: async () => {} },
     voices: ['bench'], initialSettings: baseSettings, initialStageState: {},
@@ -1330,8 +1421,8 @@ test('control commands admitted before shutdown still persist through TurnCoordi
     settings: baseSettings, metrics, token: 'shutdown-bootstrap', voices: ['bench'],
     modelUrl: '', onCommand: coordinator.handleCommand,
   })
-  const window = new Window(metrics, coordinator.schedule, coordinator.canTriggerFiller)
-  coordinator.attach(server, window)
+  coordinator.context.importState({ schemaVersion: 1, summary: '旧摘要' })
+  coordinator.attach(server)
   try {
     await server.listen(0)
     const origin = `http://127.0.0.1:${server.boundPort}`
@@ -1352,7 +1443,6 @@ test('control commands admitted before shutdown still persist through TurnCoordi
     }
     server.beginShutdown()
     shutdown.abort()
-    window.close()
     coordinator.close()
     const closed = server.close()
     modelValidation.emit('release')

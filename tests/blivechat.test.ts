@@ -15,7 +15,8 @@ import { BliveChatHostManager, resolveBliveChatExecutable } from '../server/Bliv
 import { ContextManager } from '../server/ContextManager'
 import { resolveRuntimeDirectory } from '../server/config'
 import { DanmakuInputManager } from '../server/DanmakuInputManager'
-import { normalizeWorld, Recorder, ReplayInput } from '../server/DanmakuClient'
+import { Recorder, ReplayInput } from '../server/DanmakuClient'
+import { normalizeWorld } from '../server/input/bilibili'
 import { Metrics } from '../server/Metrics'
 import { priority } from '../server/Window'
 import { baseSettings, makeDummyConfig, waitForWorker } from './fixtures'
@@ -122,6 +123,11 @@ test('replay isolates live state and keeps the recorded room on SC deletes', asy
     raw: { kind: 'sc_del', ids: ['9981'] } }))
   const slow = new ReplayInput(path, 0.001, makeDummyConfig(), () => assert.fail('early delete'))
   await assert.rejects(slow.events(AbortSignal.timeout(100)).next(), { name: 'AbortError' })
+
+  await writeFile(path, JSON.stringify({ schemaVersion: 1, offsetMs: 0, ts: 1, source: 'external:one',
+    raw: { cmd: 'SUPER_CHAT_MESSAGE_DELETE', data: { ids: [1] } } }))
+  const forged = new ReplayInput(path, 1, makeDummyConfig(), () => assert.fail('wrong source'))
+  await assert.rejects(forged.events(new AbortController().signal).next(), /invalid recording/u)
 })
 
 test('BliveChat viewer identity survives loading persisted profiles', () => {
@@ -175,6 +181,39 @@ test('BliveChatInput handles failed rejection writes and listener errors after b
   assert.equal(destroyed, true)
   server.emit('error', new Error('listener failed'))
   assert.equal(server.listening, true)
+})
+
+test('BliveChat backpressure drains only same-room SC deletes from the received batch', async t => {
+  const room = '123', token = 'a'.repeat(64)
+  const metrics = new Metrics(), revoked: string[] = []
+  const input = new BliveChatInput(makeDummyConfig({ room }), metrics, () => {},
+    { room, port: 0, token }, null, ids => revoked.push(...ids))
+  const port = await input.listen()
+  const stop = new AbortController()
+  const inbox = input.events(stop.signal)
+  const first = inbox.next()
+  const socket = new WebSocket(`ws://127.0.0.1:${port}/events`, { headers: { Authorization: 'Bearer ' + token } })
+  t.after(async () => { socket.terminate(); stop.abort(); await inbox.return(undefined) })
+  await once(socket, 'open')
+  const closed = once(socket, 'close', { signal: AbortSignal.timeout(2500) })
+  // Deliver one decoded batch synchronously, independent of TCP packet boundaries.
+  const [peer] = input['ws']!.clients
+  const send = (raw: object, target = room, type = 'event') =>
+    peer.emit('message', Buffer.from(JSON.stringify({ type, room: target, raw })), false)
+  send({}, room, 'room_ready')
+  const common = { open_id: 'u', nickname: 'n', text: 'hello' }
+  send({ ...common, kind: 'sc', id: 'paid' })
+  for (let i = 1; i <= 64; i++) send({ ...common, kind: 'chat', id: String(i) })
+  send({ kind: 'sc_del', ids: ['wrong'] }, '456')
+  send({ kind: 'sc_del', ids: ['paid'] })
+  send({ ...common, kind: 'chat', id: 'late' })
+  send({}, room, 'room_closed')
+  send({}, room, 'room_ready')
+  send({ kind: 'sc_del', ids: ['stale'] })
+  assert.equal((await first).value?.id, 'blivechat-open:123:paid')
+  assert.equal((await closed)[0], 1013)
+  assert.deepEqual(revoked, ['blivechat-open:123:paid'])
+  assert.equal(metrics.counters.get('input.blivechat_backpressure'), 1)
 })
 
 test('BliveChatInput ignores frames after invalid JSON close and recovers on reconnect', async t => {
@@ -349,10 +388,17 @@ test('M36 pre-bound bridge ignores events until ownership passes, then delivers 
     config, metrics, recorder, observe() {}, blivechatConfigPath: path,
     createWeb: () => ({ async *events(signal) { await once(signal, 'abort'); await draining } }),
     createBliveChat: bridge => new BliveChatInput(config, metrics,
-      (_, e) => notices.emit(String(e.type), e), { ...bridge, port: 0 }, recorder, revoke),
+      (_, e) => {
+        notices.emit(String(e.type), e)
+        if (e.type === 'revoked') throw new Error('injected revoke observer failure')
+        if (e.type === 'received' && Array.isArray(e.tags)) {
+          e.tags[0] = 'sc'
+          return Promise.reject(new Error('injected receive observer failure'))
+        }
+      }, { ...bridge, port: 0 }, recorder, revoke),
     onEvent(event) {
       if (event.id.endsWith(':fail')) throw new Error('injected delivery failure')
-      notices.emit('delivered', event.id)
+      notices.emit('delivered', event.id, event.tags[0])
     },
   })
   t.after(async () => {
@@ -386,7 +432,7 @@ test('M36 pre-bound bridge ignores events until ownership passes, then delivers 
   send({ kind: 'sc_del', ids: ['b'] })
   chat('fail')
   chat('late')
-  assert.deepEqual(await delivered, [`blivechat-open:${room}:late`])
+  assert.deepEqual(await delivered, [`blivechat-open:${room}:late`, 'chat'])
   assert.equal(metrics.counters.get('input.delivery_failed'), 1)
   assert.equal(metrics.faults.has('bili_down'), false)
   assert.equal(record.mock.callCount(), 3)
@@ -525,11 +571,32 @@ test('DanmakuInputManager supports hot-switching round-trip, preserves active so
     recorder: null,
     onEvent: () => {},
     blivechatConfigPath: bridgePath,
-    replay: { path: replayPath, speed: 10 },
+    replay: { path: replayPath, speed: 10, signal: new AbortController().signal },
   })
   t.after(() => replayManager.close())
   assert.equal(await replayManager.start('web', false), 'replay')
   await assert.rejects(() => replayManager.switchTo('blivechat'), /回放模式/)
+})
+
+test('replay shutdown stops the clock before the control plane drains', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'vtuber-replay-stop-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const path = join(dir, 'replay.jsonl')
+  const raw = { cmd: 'SUPER_CHAT_MESSAGE', data: { id: '42', uid: 7, uname: 'n', message: 'hello' } }
+  await writeFile(path, [raw, { cmd: 'SUPER_CHAT_MESSAGE_DELETE', data: { ids: ['42'] } }, raw]
+    .map((raw, offsetMs) => JSON.stringify({ schemaVersion: 1, source: 'bilibili', room: '123', ts: 1, offsetMs, raw }))
+    .join('\n'))
+  const stop = new AbortController(), seen: string[] = []
+  const manager = new DanmakuInputManager({
+    config: makeDummyConfig(), metrics: new Metrics(), observe() {}, recorder: null, blivechatConfigPath: null,
+    replay: { path, speed: 1, signal: stop.signal },
+    onEvent(event) { seen.push(event.id); stop.abort() },
+    onRevoke(ids) { seen.push(...ids) },
+  })
+  t.after(() => manager.close())
+  await manager.start('web', false)
+  await manager['activeLoop']
+  assert.deepEqual(seen, ['bilibili:123:sc:42'])
 })
 
 test('diagnostics distinguish replay EOF from an unreadable recording', async t => {
@@ -541,7 +608,7 @@ test('diagnostics distinguish replay EOF from an unreadable recording', async t 
     const metrics = new Metrics()
     const manager = new DanmakuInputManager({
       config: makeDummyConfig(), metrics, observe() {}, recorder: null, onEvent() {},
-      blivechatConfigPath: null, replay: { path, speed: 1 },
+      blivechatConfigPath: null, replay: { path, speed: 1, signal: new AbortController().signal },
     })
     metrics.readDanmakuState = () => manager.state
     try {

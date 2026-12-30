@@ -1,3 +1,5 @@
+import { getLocale, t } from '../locale'
+import { operatorError, operatorLabel } from '../operatorText'
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { ChevronRight, Monitor, Play, Puzzle, RotateCw, Square } from 'lucide-react'
 import {
@@ -64,30 +66,30 @@ function WikiSwitches({ plugin, locked, control }: { plugin: PluginStatus; locke
   const passive = granted.includes('context.provide')
   const tools = granted.includes('tool.provide')
   return <div className="plugin-features">
-    <StudioSwitch label="被动匹配" checked={passive} disabled={locked}
-      hint="只查本轮选中的弹幕或醒目留言，不增加模型请求。"
+    <StudioSwitch label={t('被动匹配', 'Automatic lookup')} checked={passive} disabled={locked}
+      hint={t('只查本轮选中的弹幕或醒目留言，不增加模型请求。', 'Match only the selected chat or Super Chat message, with no extra model requests.')}
       onChange={checked => control(id, checked ? 'enableContext' : 'disableContext')} />
     {context && plugin.enabled && <p className="plugin-help">
-      命中 {context.hits} · 未命中 {context.misses} · 超时 {context.timeouts}
+      {t('命中', 'Hits')} {context.hits} {t('· 未命中', '· Misses')} {context.misses} {t('· 超时', '· Timeouts')} {context.timeouts}
     </p>}
-    <StudioSwitch label="模型主动查询" checked={tools} disabled={locked}
-      hint="授权查询梗义和例句。首句可能变慢，调用时多一次模型请求。"
+    <StudioSwitch label={t('模型主动查询', 'Model tool lookup')} checked={tools} disabled={locked}
+      hint={t('授权查询梗义和例句。首句可能变慢，调用时多一次模型请求。', 'Allow lookups of definitions and examples. Each call adds one model request and may delay the first sentence.')}
       onChange={checked => control(id, checked ? 'enableTools' : 'disableTools')} />
-    {toolBlock && <p className="plugin-help" role="status">{toolBlocks[toolBlock]}</p>}
-    {!passive && !tools && <p className="plugin-help">仅管理词库，不参与回复。</p>}
+    {toolBlock && <p className="plugin-help" role="status">{operatorLabel(toolBlocks[toolBlock])}</p>}
+    {!passive && !tools && <p className="plugin-help">{t('仅管理词库，不参与回复。', 'Dictionary management only. Entries stay out of replies.')}</p>}
   </div>
 }
 
 function PluginInfo({ plugin }: { plugin: PluginStatus }) {
   return <>
     <div className="plugin-grants">
-      {plugin.granted.map(g => <span key={g}>{capabilityLabels[g]} · {g}</span>)}
-      {!plugin.granted.length && '未授予接口权限'}
+      {plugin.granted.map(g => <span key={g}>{operatorLabel(capabilityLabels[g])} · {g}</span>)}
+      {!plugin.granted.length && t('未授予接口权限', 'No permissions granted')}
     </div>
-    {!!plugin.tools?.length && <p className="plugin-help">授权工具 · {plugin.tools.join(' / ')}</p>}
-    {plugin.admin && <p className="plugin-help">管理操作 · {plugin.admin.actions.join(' / ')}</p>}
+    {!!plugin.tools?.length && <p className="plugin-help">{t('授权工具 ·', 'Granted tools ·')} {plugin.tools.join(' / ')}</p>}
+    {plugin.admin && <p className="plugin-help">{t('管理操作 ·', 'Admin actions ·')} {plugin.admin.actions.join(' / ')}</p>}
     {plugin.context && <p className="plugin-help">
-      本次内核启动后 · 命中 {plugin.context.hits} · 未命中 {plugin.context.misses} · 超时 {plugin.context.timeouts}
+      {t('本次内核启动后 · 命中', 'Since startup · Hits')} {plugin.context.hits} {t('· 未命中', '· Misses')} {plugin.context.misses} {t('· 超时', '· Timeouts')} {plugin.context.timeouts}
     </p>}
   </>
 }
@@ -95,11 +97,11 @@ function PluginInfo({ plugin }: { plugin: PluginStatus }) {
 function PluginLog({ plugin, expanded }: { plugin: PluginStatus; expanded?: boolean }) {
   const { pid, restarts, events } = plugin
   return <details className="plugin-log" open={expanded}>
-    <summary>运行记录 <span>{pid !== null && `PID ${pid} · `}连续重试 {restarts} 次</span></summary>
-    {events.length === 0 && <p>本次内核启动后暂无记录。</p>}
+    <summary>{t('运行记录', 'Activity log')} <span>{pid !== null && `PID ${pid} · `}{t('连续重试', 'Consecutive retries')} {restarts} {t('次', '')}</span></summary>
+    {events.length === 0 && <p>{t('本次内核启动后暂无记录。', 'No activity since startup.')}</p>}
     {events.map((event, i) => <div key={i}>
-      <time>{new Date(event.at).toLocaleTimeString('zh-CN', { hour12: false })}</time>
-      <span>{event.message}</span>
+      <time>{new Date(event.at).toLocaleTimeString(getLocale(), { hour12: false })}</time>
+      <span>{operatorError(event.message)}</span>
     </div>)}
   </details>
 }
@@ -111,37 +113,37 @@ export function PluginCard({ plugin, locked, busy, control, select, detail, bann
   const { id, enabled, state, granted, events } = plugin
   const voice = plugin.builtin && id === 'voice-input'
   const vision = plugin.builtin && id === 'vision-input'
-  const name = voice ? '语音识别' : vision ? '本地识图' : '梗百科'
+  const name = voice ? t('语音识别', 'Speech recognition') : vision ? t('本地识图', 'Local vision') : t('梗百科', 'Meme dictionary')
   const [label, tone] = labels[state]
   const running = state === 'starting' || state === 'ready' || state === 'retrying'
   return (
     <StudioCard title={plugin.builtin ? name + ' · ' + id : id} className="plugin-card" badge={
-      <StatusPill label={busy ? '处理中' : enabled ? label : '已停用'} tone={busy ? 'info' : enabled ? tone : 'muted'} />
+      <StatusPill label={busy ? t('处理中', 'Working') : enabled ? operatorLabel(label) : t('已停用', 'Disabled')} tone={busy ? 'info' : enabled ? tone : 'muted'} />
     }>
       {detail ? <StudioButton autoFocus size="xs" variant="ghost" className="self-start" onClick={() => select(null)}>
-        ← 返回插件列表
+        {t('← 返回插件列表', '← Back to plugins')}
       </StudioButton> : !plugin.builtin && <PluginInfo plugin={plugin} />}
       {banner}
-      {(state === 'failed' || state === 'retrying') && <p className="studio-error">{events[0]?.message}</p>}
+      {(state === 'failed' || state === 'retrying') && <p className="studio-error">{operatorError(events[0]?.message ?? '')}</p>}
       <div className="plugin-actions">
-        <StudioSwitch label={vision ? '启用窗口采集组件' : plugin.builtin ? '启用' + name : '启用'} checked={enabled} disabled={locked}
+        <StudioSwitch label={vision ? t('启用窗口采集组件', 'Enable window capture') : plugin.builtin ? t('启用', 'Enable ') + name : t('启用', 'Enable')} checked={enabled} disabled={locked}
           onChange={value => control(id, value ? 'enable' : 'disable')} />
         {enabled && <div className="flex gap-1">
           {running && <StudioButton size="xs" variant="ghost" disabled={locked} onClick={() => control(id, 'stop')}>
-            <Square size={14} />停止
+            <Square size={14} />{t('停止', 'Stop')}
           </StudioButton>}
           <StudioButton size="xs" variant={running ? 'default' : 'primary'} disabled={locked}
             onClick={() => control(id, running ? 'restart' : 'start')}>
-            {running ? <><RotateCw size={14} />重启</> : <><Play size={14} />启动</>}
+            {running ? <><RotateCw size={14} />{t('重启', 'Restart')}</> : <><Play size={14} />{t('启动', 'Start')}</>}
           </StudioButton>
         </div>}
       </div>
-      {voice ? <p className="plugin-help">本地识别，支持按键对话和仅监听。启用插件不会自动打开麦克风。</p>
-        : vision ? <p className="plugin-help">Qwen3.5-0.8B · GPU 自动避让。启用组件不会自动采集。云端看图在「路由 → Astra」单独开启。停止此组件也会停止云端采集。</p>
+      {voice ? <p className="plugin-help">{t('本地识别，支持按键对话和仅监听。启用插件不会自动打开麦克风。', 'On-device recognition supports push to talk and listen only. Enabling the plugin leaves the mic off.')}</p>
+        : vision ? <p className="plugin-help">{t('Qwen3.5-0.8B · GPU 自动避让。启用组件不会自动采集。云端看图在「路由 → Astra」单独开启。停止此组件也会停止云端采集。', 'Qwen3.5-0.8B · Yields the GPU automatically. Enabling this component leaves capture off. Start cloud vision under Routing → Astra. Stopping this component also stops cloud capture.')}</p>
         : plugin.builtin && <WikiSwitches plugin={plugin} locked={locked} control={control} />}
       {!detail && <>
         <StudioButton size="sm" onClick={() => select(id)}>
-          {voice ? '麦克风与对话' : vision ? '窗口与识图' : granted.includes('admin.provide') ? '管理明细' : '查看详情'}<ChevronRight size={15} />
+          {voice ? t('麦克风与对话', 'Mic and chat') : vision ? t('窗口与识图', 'Window and vision') : granted.includes('admin.provide') ? t('管理明细', 'Manage') : t('查看详情', 'Details')}<ChevronRight size={15} />
         </StudioButton>
         <PluginLog plugin={plugin} />
       </>}
@@ -226,12 +228,12 @@ function usePluginControls(ctx: PanelContext, active: boolean) {
   const locked = !!busy || notice !== null || !active
   const selected = data?.plugins.find(p => p.id === selectedId)
   const banner = postError !== undefined ? <p role="alert" className="studio-error">
-    <span>{postError === 409 ? '插件状态已变化或有操作正在进行，正在刷新。' :
-      postError === 500 ? '操作失败，请检查插件运行记录、运行目录写入权限和内核日志。' :
-        postError === 0 ? '操作结果未知，请核对刷新后的状态。' : '操作失败，请确认连接和插件状态。'}</span>
+    <span>{postError === 409 ? t('插件状态已变化或有操作正在进行，正在刷新。', 'Plugin state changed or an action is pending. Refreshing…') :
+      postError === 500 ? t('操作失败，请检查插件运行记录、运行目录写入权限和内核日志。', 'Action failed. Check the plugin log, runtime directory permissions and core logs.') :
+        postError === 0 ? t('操作结果未知，请核对刷新后的状态。', 'Result unknown. Check the refreshed status.') : t('操作失败，请确认连接和插件状态。', 'Action failed. Check the connection and plugin status.')}</span>
     {keepPostError(postError) && <StudioButton variant="ghost" size="xs" className="ml-auto"
-      aria-label="关闭操作提示" onClick={() => setPostError(undefined)}>关闭</StudioButton>}
-  </p> : notice && <p role="status">{notices[notice]}</p>
+      aria-label={t('关闭操作提示', 'Dismiss notice')} onClick={() => setPostError(undefined)}>{t('关闭', 'Close')}</StudioButton>}
+  </p> : notice && <p role="status">{operatorLabel(notices[notice])}</p>
 
   return { data, selected, setSelectedId, locked, busy, control, banner, notice }
 }
@@ -274,17 +276,17 @@ export function AstraVisionPanel({ ctx }: { ctx: PanelContext }) {
     return <VisionInputView key={capture.pid} cloud locked={locked} callAdmin={callAdmin} />
 
   const canStart = capture && (!capture.enabled || capture.state === 'stopped' || capture.state === 'failed')
-  return <StudioCard title="Astra · 云端看图" icon={<Monitor />}>
+  return <StudioCard title={t('Astra · 云端看图', 'Astra · Cloud vision')} icon={<Monitor />}>
     {banner}
-    {!notice && (!capture ? <p className="plugin-help">当前内核没有加载内置窗口采集组件。</p>
+    {!notice && (!capture ? <p className="plugin-help">{t('当前内核没有加载内置窗口采集组件。', 'The built-in window capture component is unavailable in this session.')}</p>
       : canStart ? <>
-        <p className="plugin-help">与本地识图共用窗口采集组件，无需加载本地模型。
-          {!capture.enabled && '启用状态会保存。'}选择窗口并开启看图后才会采集。</p>
-        {capture.state === 'failed' && <p role="alert" className="studio-error">{capture.events[0]?.message}</p>}
+        <p className="plugin-help">{t('与本地识图共用窗口采集组件，无需加载本地模型。', 'Shares window capture with local vision. No local model needed. ')}
+          {!capture.enabled && t('启用状态会保存。', 'Enabling it is saved. ')}{t('选择窗口并开启看图后才会采集。', 'Capture starts only after you select a window and turn vision on.')}</p>
+        {capture.state === 'failed' && <p role="alert" className="studio-error">{operatorError(capture.events[0]?.message ?? '')}</p>}
         <StudioButton disabled={locked} onClick={() => control(capture.id, capture.enabled ? 'start' : 'enable')}>
-          {capture.enabled ? '启动窗口采集组件' : '启用窗口采集组件'}
+          {capture.enabled ? t('启动窗口采集组件', 'Start window capture') : t('启用窗口采集组件', 'Enable window capture')}
         </StudioButton>
-      </> : <p role="status">正在启动窗口采集组件…</p>)}
+      </> : <p role="status">{t('正在启动窗口采集组件…', 'Starting window capture…')}</p>)}
   </StudioCard>
 }
 
@@ -306,13 +308,13 @@ export function PluginsPanel({ ctx, active }: { ctx: PanelContext; active: boole
         select={setSelectedId} detail banner={banner} />
       {microphone}
       {showVoice && voice && voice.state !== 'ready' &&
-        <p className="plugin-help">启用语音识别并等待插件就绪后，可选择输入设备。需安装本地 Vosk 中文模型。</p>}
+        <p className="plugin-help">{t('启用语音识别并等待插件就绪后，可选择输入设备。需安装本地 Vosk 中文模型。', 'Enable and start speech recognition. Once ready, choose an input device. Install the Vosk Chinese model locally.')}</p>}
       {selected.builtin && selected.id === 'vision-input' && active && notice === null &&
         (selected.state === 'ready'
           ? <VisionInputView key={selected.pid} locked={locked} callAdmin={callAdmin} />
-          : <p className="plugin-help">请先启用并启动窗口采集组件，等待就绪后再选择游戏窗口。</p>)}
+          : <p className="plugin-help">{t('请先启用并启动窗口采集组件，等待就绪后再选择游戏窗口。', 'Enable and start window capture. Once ready, choose the game window.')}</p>)}
       {View && <View key={selected.id} plugin={selected} locked={locked} callAdmin={callAdmin} />}
-      <StudioCard title="接口与运行记录" className="plugin-card">
+      <StudioCard title={t('接口与运行记录', 'Permissions and activity')} className="plugin-card">
         <PluginInfo plugin={selected} />
         <PluginLog plugin={selected} expanded={!View} />
       </StudioCard>
@@ -320,23 +322,24 @@ export function PluginsPanel({ ctx, active }: { ctx: PanelContext; active: boole
   }
   return <div className="contents">
     {microphone}
-    <StudioCard title="本地插件" icon={<Puzzle />} badge={data?.config &&
-      <StatusPill tone="info" label={`${data.plugins.filter(p => p.state === 'ready').length} / ${data.plugins.length} 运行中`} />}>
+    <StudioCard title={t('本地插件', 'Local plugins')} icon={<Puzzle />} badge={data?.config &&
+      <StatusPill tone="info" label={`${data.plugins.filter(p => p.state === 'ready').length} / ${data.plugins.length} ${t('运行中', 'running')}`} />}>
       {banner}
       {data && (data.config ? <>
-        {data.plugins.some(p => p.builtin) ? <>
-          <p>内置插件默认停用。语音识别需在「麦克风与对话」中单独开启采集。</p>
-          <p className="plugin-help">开关自动保存。变更功能会重启运行中的梗百科。停止仅对本次运行生效。</p>
-          <details className="plugin-log">
-            <summary>使用自定义清单</summary>
-            <p>新内核启动时加 <code>--plugins-config 清单路径</code>，仅加载该清单。插件以本机用户权限运行，请只加载可信代码。</p>
-          </details>
-        </> : <p className="plugin-help">清单 · {data.config}　启用开关会保存。停止仅对本次运行生效。</p>}
-        {!data.plugins.length && !data.errors.length && <p>清单中还没有插件。</p>}
-        {data.errors.map((error, i) => <p className="studio-error" key={i}>{error}</p>)}
-        {!!data.errors.length && <p>修正配置后请重启内核。</p>}
+        <p className="plugin-help">{t('清单 ·', 'Manifest ·')} <span title={data.config}>{data.config === '内置插件' ? t('内置插件', 'Built-in plugins') : data.config}</span></p>
+        <p>{t('启用开关会保存。停止仅对本次运行生效。', 'Enable settings are saved. Stop only affects this session.')}</p>
+        {voice && <p className="plugin-help">{t('语音识别需在「麦克风与对话」中单独开启采集。', 'Start microphone capture separately under Mic and chat.')}</p>}
+        {data.plugins.some(p => p.builtin && p.id === 'meme-wiki') &&
+          <p className="plugin-help">{t('变更功能会重启运行中的梗百科。', 'Changing features restarts a running meme dictionary.')}</p>}
+        <details className="plugin-log">
+          <summary>{t('使用自定义清单', 'Use a custom manifest')}</summary>
+          <p>{t('未指定清单时，内置插件默认停用。新内核启动时加', 'Without a custom manifest, built-in plugins are off by default. Start the core with')} <code>{t('--plugins-config 清单路径', '--plugins-config PATH')}</code>{t('，仅加载该清单。要同时保留内置插件，再加', ' to load only that manifest. To keep the built-in plugins too, add')} <code>--with-builtin-plugins</code>{t('。插件以本机用户权限运行，请只加载可信代码。', '. Plugins run with your local user permissions. Load only trusted code.')}</p>
+        </details>
+        {!data.plugins.length && !data.errors.length && <p>{t('清单中还没有插件。', 'This manifest has no plugins.')}</p>}
+        {data.errors.map((error, i) => <p className="studio-error" key={i}>{operatorError(error)}</p>)}
+        {!!data.errors.length && <p>{t('修正配置后请重启内核。', 'Fix the configuration and restart the core.')}</p>}
       </> : <>
-        <p>当前内核未加载插件。回放模式默认不启动内置插件。</p>
+        <p>{t('当前内核未加载插件。回放模式默认不启动内置插件。', 'No plugins loaded. Replay mode skips built-in plugins by default.')}</p>
       </>)}
     </StudioCard>
     {data?.plugins.map(plugin => <PluginCard key={plugin.id} plugin={plugin} control={control}

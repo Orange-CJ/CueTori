@@ -68,6 +68,7 @@ class BliveChatBridgeTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(event_from_command(DEL_SUPER_CHAT, {'ids': []}))
 
     def test_gift_keeps_paid_and_free_coin_totals_separate(self):
+        self.assertEqual(event_from_command(GIFT, {'id': 'event', 'giftId': 2**53 + 1})['giftId'], str(2**53 + 1))
         for gold, free in [(1000, 0), (0, 100), (0, 0)]:
             with self.subTest(gold=gold, free=free):
                 raw = event_from_command(GIFT, {

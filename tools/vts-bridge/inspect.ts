@@ -1,7 +1,8 @@
 // Read-only model inspection tool for users and coding agents adapting a VTS model.
 // Connects only to 127.0.0.1, never writes files or prints authentication tokens.
-import { join, resolve } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { existsSync, realpathSync } from 'node:fs'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { isRecord } from '../../server/types'
 import { checkResponseModel, Vts } from './api'
@@ -137,7 +138,8 @@ async function runCli() {
   console.log(JSON.stringify(report, null, 2))
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+const entry = process.argv[1]
+if (entry && existsSync(entry) && realpathSync.native(entry) === realpathSync.native(fileURLToPath(import.meta.url))) {
   runCli().catch(error => {
     console.error('vts.inspect', String(error))
     process.exitCode = 1

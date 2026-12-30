@@ -6,8 +6,9 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import type { ServerPayloads, Usage } from '../contracts/index'
 import { ReplayInput } from './DanmakuClient'
-import { digest } from './Window'
-import { normalizeEventId, sanitizeChildEnv } from './types'
+import { digest } from './input/bilibili'
+import { normalizeEventId } from './types'
+import { sanitizeChildEnv } from './childEnv'
 import { computeQuantiles } from './acceptance'
 import { openBench, withHardware, type HardwareOptions, type HardwareRun } from './acceptanceRuntime'
 
@@ -105,7 +106,7 @@ async function exercise(run: HardwareRun, options: SoakOptions) {
   const { coordinator, events, window, metrics } = bench
   const started = performance.now()
   const elapsed = () => Math.round(performance.now() - started)
-  const counters = { cycles: 0, inputs: 0, revoked: 0, completed: 0, failed: 0, cancelled: 0 }
+  const counters = { cycles: 0, inputs: 0, revoked: 0, revokeRejected: 0, completed: 0, failed: 0, cancelled: 0 }
   const usageAt: Record<number, Usage | null> = {}
   const rawUsageAt: Record<number, object | null> = {}
   const promptTokens: (number | undefined)[] = []
@@ -206,8 +207,9 @@ async function exercise(run: HardwareRun, options: SoakOptions) {
       const previous = counters.inputs
       const completedBefore = counters.completed
       const replay = new ReplayInput(input, speed, run.config, ids => {
-        counters.revoked += ids.length
-        coordinator.revokeEvents(ids.map(id))
+        const { added, rejected } = coordinator.revokeEvents(ids.map(id))
+        counters.revoked += added.size
+        counters.revokeRejected += rejected.size
         watchProgress()
       })
       for await (const event of replay.events(signal)) {

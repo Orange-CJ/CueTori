@@ -1,7 +1,7 @@
 import test, { type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { on, once } from 'node:events'
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -11,14 +11,18 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { WebSocket } from 'ws'
 import type { Payload, ServerPayloads } from '../contracts/index'
 import type { PluginCapability, PluginHostFrame } from '../contracts/plugin'
-import { buildManagedKernelArgs, parseDesktopArgs } from '../desktop/cli.mjs'
-import { normalizePluginChat } from '../server/DanmakuClient'
+import { buildManagedKernelArgs, buildRelaunchArgs, parseDesktopArgs } from '../desktop/cli.mjs'
+import { parseLaunchArgs } from '../server/config-source.mjs'
+import { normalizePluginChat } from '../server/input/published'
+import { ExternalEvents, externalTokens } from '../server/ExternalEvents'
 import { Metrics } from '../server/Metrics'
 import { loadPluginConfig, PluginHost } from '../server/PluginHost'
 import { StandaloneWSServer } from '../server/StandaloneWSServer'
 import { WorkerProcess } from '../server/WorkerProcess'
 import { baseSettings, makeDummyConfig, makeEvent } from './fixtures'
-import { Window, type Decision } from '../server/Window'
+import { deferred, firstSentence, observedWindow, setupTurn, waitingWindow } from './fixtures/turn'
+import { finishStream, writeDelta } from './fixtures/sse'
+import { isChat, type PendingReply } from '../server/ReplyCandidates'
 import { PluginRPC } from '../server/PluginRPC'
 
 const ready = { type: 'ready', apiVersion: 1 }
@@ -68,6 +72,7 @@ async function hostFixture(t: TestContext, granted: PluginCapability[], onFrame:
   const load = (path = configPath, directory = runtime) => PluginHost.load(path, directory, {
     onChat: () => null,
     getStagePlayback: () => [],
+    isPlaying: () => false,
     isAudioReady: () => false,
     count: name => metrics.count(name),
     ...options,
@@ -444,7 +449,7 @@ test('Windows plugins never launch unsupervised when Python is missing', { skip:
   const runtime = await tempDir(t)
   const wiki = await PluginHost.load(undefined, runtime, {
     python, count: name => metrics.count(name), onChat: () => assert.fail(),
-    getStagePlayback: () => [], isAudioReady: () => false,
+    getStagePlayback: () => [], isPlaying: () => false, isAudioReady: () => false,
   })
   t.after(() => wiki.close())
   wiki.start()
@@ -491,7 +496,7 @@ test('Windows plugin jobs retire detached helpers on restart, disable, crash, st
     }
     await host.control('fixture', 'enable')
     const crashed = await generation()
-    await host.beforeEvent(makeEvent(), config)
+    await host.beforeEvent(makeEvent(), config)?.ready
     await retired(crashed)
     const restarted = await generation()
     await host.control('fixture', 'stop')
@@ -517,7 +522,7 @@ test('built-in wiki opts in per runtime and retires old tools without waking sto
   const runtime = await tempDir(t)
   const load = async (path?: string) => {
     const host = await PluginHost.load(path, runtime, {
-      onChat: () => assert.fail(), getStagePlayback: () => [], isAudioReady: () => false, count() {},
+      onChat: () => assert.fail(), getStagePlayback: () => [], isPlaying: () => false, isAudioReady: () => false, count() {},
     })
     t.after(() => host.close())
     host.start()
@@ -574,7 +579,7 @@ test('built-in preferences fail closed and never commit a failed grant change', 
   const runtime = await tempDir(t)
   const file = join(runtime, 'plugins-builtin.json')
   const load = () => PluginHost.load(undefined, runtime, {
-    onChat: () => assert.fail(), getStagePlayback: () => [], isAudioReady: () => false, count() {},
+    onChat: () => assert.fail(), getStagePlayback: () => [], isPlaying: () => false, isAudioReady: () => false, count() {},
   })
   const host = await load()
   t.after(() => host.close())
@@ -594,9 +599,142 @@ test('built-in preferences fail closed and never commit a failed grant change', 
   assert.match(corrupt.status().errors[0], /plugins-builtin.json/)
 })
 
+test('combined manifests reserve even unavailable built-ins and isolate errors by source', async t => {
+  const { root, runtime, configPath, load, host } = await hostFixture(t, ['stage.read'], [sendReady], { includeBuiltins: true })
+  const builtins = ['meme-wiki', 'voice-input', 'vision-input']
+  assert.deepEqual(host.status().plugins.map(p => p.id), [...builtins, 'fixture'])
+  const reload = async () => {
+    const copy = await load()
+    t.after(() => copy.close())
+    return copy.status()
+  }
+  await mkdir(runtime)
+  await writeFile(join(runtime, 'plugins-builtin.json'), '{')
+  const fixture = { manifest: 'plugin.json', grant: ['stage.read'] }
+  await writeFile(join(root, 'shadow.json'), JSON.stringify({
+    id: 'meme-wiki', apiVersion: 1, entry: 'plugin.mjs', permissions: ['stage.read'],
+  }))
+  await writeFile(configPath, JSON.stringify({ plugins: [
+    { ...fixture, manifest: 'shadow.json' },
+    { manifest: join(process.cwd(), 'plugins/voice-input/plugin.json'), grant: ['admin.provide', 'chat.publish', 'context.provide'] },
+    { ...fixture, grant: ['chat.publish'] }, fixture, { ...fixture, grant: [] },
+  ] }))
+  const partial = await reload()
+  assert.deepEqual(partial.plugins.map(p => p.id), ['voice-input', 'vision-input', 'fixture'])
+  assert.deepEqual(partial.plugins.at(-1)?.granted, ['stage.read'])
+  assert.equal(partial.errors.length, 5)
+  await writeFile(configPath, '{')
+  const broken = await reload()
+  assert.deepEqual(broken.plugins.map(p => p.id), ['voice-input', 'vision-input'])
+  assert.equal(broken.errors.length, 2)
+})
+
+for (const [id, filename] of [
+  ['meme-wiki', 'plugins-builtin.json'], ['voice-input', 'plugins-voice.json'], ['vision-input', 'plugins-vision.json'],
+] as const) {
+  test(`combined plugins never overwrite a launch list in ${filename}`, async t => {
+    const runtime = await tempDir(t)
+    const file = join(runtime, filename)
+    const list = JSON.stringify({
+      ...(id === 'meme-wiki' ? { enabled: false, context: true, tools: false } : { enabled: true }),
+      plugins: [{ manifest: join(process.cwd(), 'plugins/examples/stage-caption/plugin.json'), grant: ['stage.read'] }],
+    })
+    await writeFile(file, list)
+    const host = await PluginHost.load(file, runtime, {
+      includeBuiltins: true, onChat: () => assert.fail(), getStagePlayback: () => [],
+      isPlaying: () => false, isAudioReady: () => false, count() {},
+    })
+    t.after(() => host.close())
+    const action = await host.control(id, id === 'meme-wiki' ? 'enableTools' : 'disable')
+    assert.equal(await readFile(file, 'utf8'), list)
+    assert.equal(action, 'unknown')
+    assert.ok(host.status().errors.some(error => error.includes(filename)))
+    assert.deepEqual(host.status().plugins.map(p => p.id),
+      ['meme-wiki', 'voice-input', 'vision-input', 'stage-caption'].filter(key => key !== id))
+    assert.equal(await host.control('stage-caption', 'disable'), 'ok')
+    assert.equal(await readFile(file, 'utf8'), list)
+  })
+}
+
+test('combined plugins never overwrite an external plugin manifest in a preference file', async t => {
+  const { root, configPath, load } = await hostFixture(t, ['stage.read'], [sendReady], { includeBuiltins: true })
+  const file = join(root, 'plugins-voice.json')
+  const manifest = JSON.stringify({ apiVersion: 1, id: 'fixture', entry: 'plugin.mjs', permissions: ['stage.read'], enabled: true })
+  await writeFile(file, manifest)
+  await writeFile(configPath, JSON.stringify({ plugins: [{ manifest: 'plugins-voice.json', grant: ['stage.read'] }] }))
+  const host = await load(configPath, root)
+  t.after(() => host.close())
+  assert.equal(await host.control('voice-input', 'disable'), 'unknown')
+  assert.equal(await host.control('fixture', 'disable'), 'ok')
+  assert.equal(await readFile(file, 'utf8'), manifest)
+})
+
+test('combined plugins keep grants, data paths and disabled IDs with their original owners', async t => {
+  const { root, runtime, configPath, load, frames, host } = await hostFixture(t, ['stage.read'], [
+    "if (frame.type === 'hello') appendFileSync(new URL('./dir', import.meta.url), process.env.VTUBER_PLUGIN_DATA_DIR)",
+    sendReady,
+  ], { includeBuiltins: true })
+  const wiki = 'meme-wiki'
+  const external = 'fixture'
+  const canonical = process.platform === 'win32' ? configPath.toLowerCase() : configPath
+  const file = join(runtime, 'plugins-' + createHash('sha256').update(canonical).digest('hex').slice(0, 16) + '.json')
+  const prefs = join(runtime, 'plugins-builtin.json')
+  assert.equal(await host.control(wiki, 'enableTools'), 'ok')
+  await host.close()
+  await writeFile(file, JSON.stringify({ disabled: [wiki, 'absent'] }))
+  const combined = await load()
+  t.after(() => combined.close())
+  assert.equal(await combined.control(external, 'enableTools'), 'forbidden')
+  assert.equal(await combined.control(wiki, 'enable'), 'ok')
+  combined.start()
+  await until(() => combined.status().plugins.filter(p => p.state === 'ready').length === 2)
+  assert.deepEqual((await frames())[0], { type: 'hello', apiVersion: 1, id: external, granted: ['stage.read'] })
+  assert.equal(await readFile(join(root, 'dir'), 'utf8'), join(runtime, 'plugins', external))
+  assert.equal(combined.modelTools().length, 2)
+  const saved = await readFile(prefs, 'utf8')
+  assert.equal(await combined.control(external, 'disable'), 'ok')
+  assert.equal(await readFile(prefs, 'utf8'), saved)
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')).disabled.sort(), ['absent', external, wiki])
+  await combined.close()
+  const again = await load()
+  t.after(() => again.close())
+  assert.deepEqual(again.status().plugins.filter(p => p.enabled).map(p => p.id), [wiki])
+  await rm(file)
+  await mkdir(file)
+  await assert.rejects(again.control(external, 'enable'))
+  assert.equal(again.status().plugins.find(p => p.id === external)?.enabled, false)
+  assert.equal(await again.control(wiki, 'disable'), 'ok')
+  assert.equal(JSON.parse(await readFile(prefs, 'utf8')).enabled, false)
+})
+
+test('explicit inputs require the bundled entry, interpreter and complete protections', async t => {
+  const root = await tempDir(t)
+  const path = join(root, 'plugins.json')
+  const voice = { manifest: join(process.cwd(), 'plugins', 'voice-input', 'plugin.json'),
+    grant: ['admin.provide', 'context.provide', 'chat.publish'] }
+  const vision = { manifest: join(process.cwd(), 'plugins', 'vision-input', 'plugin.json'),
+    grant: ['admin.provide', 'context.provide'] }
+  await writeFile(join(root, 'fake.json'), JSON.stringify({
+    id: 'voice-input', entry: 'fake.json', apiVersion: 1, permissions: [],
+  }))
+  await writeFile(path, JSON.stringify({ plugins: [
+    { manifest: 'fake.json', grant: [] }, { ...voice, grant: ['chat.publish'] },
+    { ...vision, adminActions: ['begin'] }, { ...vision, interpreter: 'other' }, voice, vision,
+  ] }))
+  const rejected: number[] = []
+  const loaded = await loadPluginConfig(path, { python: 'my-python', onError: index => rejected.push(index) })
+  assert.deepEqual(rejected, [0, 1, 2, 3])
+  assert.deepEqual(loaded.map(p => [p.builtinInput, p.interpreter]), [['voice', 'my-python'], ['vision', 'my-python']])
+  await writeFile(path, JSON.stringify({ plugins: [{ ...voice, interpreter: 'my-python' }] }))
+  const explicit = await loadPluginConfig(path, { python: 'my-python' })
+  assert.deepEqual(explicit.map(p => p.interpreter), ['my-python'])
+})
+
 test('voice playback edges precede finish even with audio_ready queued during a stalled write', async t => {
+  let playing = false
   const host = await PluginHost.load(undefined, await tempDir(t), {
-    onChat: () => assert.fail(), getStagePlayback: () => [], isAudioReady: () => true, count() {},
+    onChat: () => assert.fail(), getStagePlayback: () => assert.fail(), isPlaying: () => playing,
+    isAudioReady: () => true, count() {},
   })
   let resume!: () => void
   const stalled = new Promise<void>(resolve => { resume = resolve })
@@ -611,9 +749,10 @@ test('voice playback edges precede finish even with audio_ready queued during a 
   await host.control('voice-input', 'enable')
   await until(() => writes.length === 2)
   const finish = host.adminCall('voice-input', 'finish', {})
-  for (let i = 0; i < 100; i++)
-    host.publishStage({ type: 'playback_start', id: 'test', ts: Date.now(), latencyMs: 0 })
-  host.publishStage({ type: 'speech_end', id: 'test', ts: Date.now() })
+  playing = true
+  host.playbackChanged()
+  playing = false
+  host.playbackChanged()
   resume()
   assert.equal((await finish).status, 'ok')
   await until(() => writes.includes('chat.audio_ready'))
@@ -625,7 +764,7 @@ test('vision worker opts in independently, receives Cosy gates and shares one co
     const runtime = await tempDir(t)
     const load = async () => {
       const host = await PluginHost.load(undefined, runtime, {
-        onChat: () => assert.fail(), getStagePlayback: () => [], isAudioReady: () => false, count() {},
+        onChat: () => assert.fail(), getStagePlayback: () => [], isPlaying: () => false, isAudioReady: () => false, count() {},
       })
       t.after(() => host.close())
       host.start()
@@ -665,14 +804,27 @@ test('vision worker opts in independently, receives Cosy gates and shares one co
     await restored.control('voice-input', 'enable')
     await until(() => restored.status().plugins.some(p => p.id === 'voice-input' && p.state === 'ready'))
     const voice = '🎤'.repeat(160), screen = '画面观察：' + '游'.repeat(64)
-    const replies = [voice, screen]
-    t.mock.method(PluginRPC.prototype, 'request', async (request: unknown) => {
+    const slow = deferred()
+    const stop = deferred()
+    const replies = [voice, screen, slow.promise.then(() => 'new voice'), 'old screen']
+    t.mock.method(PluginRPC.prototype, 'request', async (request: { type: string }) => {
+      if (request.type === 'admin.call') {
+        await stop.promise
+        return { type: 'admin.result', ok: true }
+      }
       assert.deepEqual(request, { type: 'context.request', text: '', tags: [] })
-      return { type: 'context.result', entries: [replies.shift()] }
+      return { type: 'context.result', entries: [await replies.shift()] }
     })
     const refs = await restored.references(makeEvent(), new AbortController().signal)
     assert.deepEqual(refs, ['🎤'.repeat(90) + '｜' + screen])
     assert.equal(Array.from(refs![0]).length, 160)
+    // A live read can pass a queued stop, then wait for another lookup past its acknowledgement.
+    const stopping = restored.adminCall(id, 'stop')
+    const reading = restored.references(makeEvent(), new AbortController().signal)
+    stop.resolve()
+    assert.equal((await stopping).status, 'ok')
+    slow.resolve()
+    assert.deepEqual(await reading, ['new voice'])
     await restored.control(id, 'disable')
     assert.deepEqual(JSON.parse(await readFile(join(runtime, 'plugins-voice.json'), 'utf8')), { enabled: true })
     assert.deepEqual(JSON.parse(await readFile(join(runtime, 'plugins-vision.json'), 'utf8')), { enabled: false })
@@ -683,7 +835,7 @@ test('voice worker is opt-in, isolated from wiki grants and never opens input on
   const id = 'voice-input'
   const load = async () => {
     const host = await PluginHost.load(undefined, runtime, {
-      onChat: () => assert.fail(), getStagePlayback: () => [], isAudioReady: () => true, count() {},
+      onChat: () => assert.fail(), getStagePlayback: () => [], isPlaying: () => false, isAudioReady: () => true, count() {},
     })
     t.after(() => host.close())
     host.start()
@@ -820,10 +972,10 @@ test('PluginHost replies to invalid chat and replay without losing the worker, a
     { type: 'chat.result', requestId: 'replay', ok: false, error: 'replay_read_only' },
     { type: 'chat.result', requestId: 'request', ok: true },
   ])
-  assert.deepEqual(admitted, ['plugin:fixture:test:message'])
+  assert.deepEqual(admitted, ['plugin:fixture::message'])
   audioReady = true
-  host.publishStage(health)
-  host.publishStage(health)
+  host.audioReady()
+  host.audioReady()
   await until(async () => (await frames()).length >= messages.length + 2)
   await host.close()
   assert.deepEqual((await frames()).filter(frame => frame.type === 'chat.audio_ready'), [{ type: 'chat.audio_ready' }])
@@ -1027,7 +1179,126 @@ test('desktop CLI validates and forwards --plugins-config to the managed kernel'
   assert.equal(args.pluginsConfig, path)
   assert.deepEqual(buildManagedKernelArgs(args, 8787).slice(-2), ['--plugins-config', path])
   assert.ok(!buildManagedKernelArgs(parseDesktopArgs([]), 8787).includes('--plugins-config'))
+  const combined = ['--plugins-config', path, '--with-builtin-plugins']
+  assert.deepEqual(buildManagedKernelArgs(parseDesktopArgs(combined), 8787).slice(-3), combined)
+  assert.ok(parseLaunchArgs(combined, 'record').options.has('--with-builtin-plugins'))
+  assert.throws(() => parseDesktopArgs(['--with-builtin-plugins']), /--plugins-config/)
+  assert.throws(() => parseDesktopArgs([...combined, '--no-kernel']), /--with-builtin-plugins/)
+  assert.throws(() => parseDesktopArgs([...combined, '--playground']), /--plugins-config/)
+  assert.throws(() => parseDesktopArgs([...combined, '--rehearsal']), /--rehearsal/)
+  assert.deepEqual(buildRelaunchArgs(combined, 'vts', true), [...combined, '--renderer', 'vts'])
+  assert.throws(() => parseLaunchArgs(combined, 'replay'), /--with-builtin-plugins/)
+  assert.throws(() => parseLaunchArgs([...combined, '--input', 'test']), /--with-builtin-plugins/)
+  assert.ok(parseLaunchArgs(['--plugins-config', path, '--input', 'test'], 'replay').options.has('--plugins-config'))
 })
+
+test('plugin preflight reports skipped entries without starting the subject', async t => {
+  const root = await tempDir(t)
+  const configPath = join(root, 'plugins.json')
+  await writeFile(join(root, 'plugin.mjs'), "import { writeFileSync } from 'node:fs'; writeFileSync('started', 'yes')")
+  await writeFile(join(root, 'plugin.json'), JSON.stringify({
+    id: 'fixture', apiVersion: 1, entry: 'plugin.mjs', permissions: ['stage.read'],
+  }))
+  await writeFile(configPath, JSON.stringify({ plugins: [{ manifest: 'plugin.json', grant: ['stage.read'] }] }))
+  const before = await readdir(root)
+  const check = (...args: string[]) => spawnSync(process.execPath, ['--import', 'tsx', 'tools/check-plugins.ts',
+    '--plugins-config', configPath, ...args], { encoding: 'utf8', timeout: 10_000 })
+  const clean = check('--with-builtin-plugins')
+  assert.equal(clean.status, 0, clean.stderr)
+  const report = JSON.parse(clean.stdout)
+  assert.equal(report.check, 'configuration-only')
+  assert.deepEqual(report.plugins.map((p: { id: string }) => p.id), ['meme-wiki', 'voice-input', 'vision-input', 'fixture'])
+  assert.deepEqual(report.plugins.at(-1), { id: 'fixture', granted: ['stage.read'] })
+  const list = JSON.stringify({ plugins: [
+    { manifest: 'plugin.json', grant: ['event.filter'] }, { manifest: 'plugin.json', grant: [] },
+  ] })
+  await writeFile(configPath, list)
+  const partial = check('--with-builtin-plugins')
+  assert.equal(partial.status, 1, partial.stderr)
+  const { plugins, errors } = JSON.parse(partial.stdout)
+  assert.match(errors[0], /1 .*exceeds manifest/)
+  assert.deepEqual(plugins.at(-1), { id: 'fixture', granted: [] })
+  assert.deepEqual(await readdir(root), before)
+  assert.equal(await readFile(configPath, 'utf8'), list)
+
+  if (process.platform === 'win32') {
+    const manifest = join(process.cwd(), 'plugins/voice-input/plugin.json')
+    const grant = ['context.provide', 'chat.publish', 'admin.provide']
+    await writeFile(configPath, JSON.stringify({ plugins: [{ manifest, grant, interpreter: 'python' }] }))
+    assert.equal(check().status, 1)
+    assert.equal(check('--python', 'other-python').status, 1)
+    assert.equal(check('--python', 'python').status, 0)
+  }
+})
+
+test('V1 examples explicitly pass SC and return no topic note', () => {
+  // Read the plugins' own replies before the host can ignore a rewrite or supply empty context.
+  const run = (id: string, grant: PluginCapability, request: PluginHostFrame) => {
+    const hello = { type: 'hello', apiVersion: 1, id, granted: [grant] }
+    const output = execFileSync(process.execPath, [join('plugins', 'examples', id, 'index.mjs')], {
+      input: JSON.stringify(hello) + '\n' + JSON.stringify(request) + '\n', encoding: 'utf8', timeout: 3000,
+    })
+    return output.trim().split(/\r?\n/u).map(line => JSON.parse(line))
+  }
+  const tags = ['sc'] as const
+  const event = { source: 'demo', id: '1', ts: 1, nickname: 'Guest', text: '!topic', tags, intensity: 1 }
+  assert.deepEqual(run('chat-rewrite', 'event.filter', { type: 'event.filter', requestId: 'f1', event }),
+    [ready, { type: 'event.result', requestId: 'f1', action: 'pass' }])
+  assert.deepEqual(run('topic-note', 'context.provide', {
+    type: 'context.request', requestId: 'c1', text: "What is today's topic?", tags,
+  }), [ready, { type: 'context.result', requestId: 'c1', entries: [] }])
+})
+
+test('V1 examples rewrite ordinary chat once and attach a note only to the selected turn', async t => {
+  const runtime = await tempDir(t)
+  const plugins = await PluginHost.load(join('plugins', 'examples', 'hooks.json'), runtime, {
+    onChat: () => assert.fail(), getStagePlayback: () => [control],
+    isPlaying: () => false, isAudioReady: () => true, count() {},
+  })
+  t.after(() => plugins.close())
+  assert.deepEqual(plugins.status().errors, [])
+  assert.deepEqual(plugins.status().plugins.map(p => [p.id, p.granted]), [
+    ['stage-caption', ['stage.read']], ['topic-note', ['context.provide']], ['chat-rewrite', ['event.filter']],
+  ])
+  const sent = t.mock.method(WorkerProcess.prototype, 'send')
+  const lookup = t.mock.method(plugins, 'references')
+  plugins.start()
+  await until(() => plugins.status().plugins.every(p => p.state === 'ready'))
+  plugins.publishStage(control)
+  const requests: { selected: { text: string }; untrustedPluginData?: string[] }[] = []
+  const rules = { ...config, keywords: ['topic?'] }
+  const turn = await setupTurn(t, async (req, res) => {
+    let body = ''
+    for await (const part of req) body += part
+    requests.push(JSON.parse(JSON.parse(body).messages.at(-1).content))
+    writeDelta(res, firstSentence)
+    finishStream(res)
+  }, { plugins, thinking: 'disabled', beforeEvent: (event, signal) => plugins.beforeEvent(event, rules, false, signal) })
+  const input = makeEvent({ text: '!topic' })
+  assert.ok((await turn.start(input)).ok)
+  const frames = sent.mock.calls.map(call => (call.arguments[0] as PluginHostFrame).type)
+  assert.deepEqual(frames.filter(type => type.startsWith('stage.')), ['stage.snapshot', 'stage.event'])
+  assert.deepEqual(frames.filter(type => type === 'event.filter' || type === 'context.request'),
+    ['event.filter', 'context.request'])
+  assert.deepEqual(lookup.mock.calls.map(call => call.arguments[0]), [
+    { ...input, text: "What is today's topic?", tags: ['chat', 'keyword'] },
+  ])
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].selected.text, "What is today's topic?")
+  assert.deepEqual(requests[0].untrustedPluginData, ["Today's topic is the night sky."])
+  assert.ok(!JSON.stringify(turn.context.exportState()).includes('night sky'))
+  assert.equal(await plugins.control('chat-rewrite', 'disable'), 'ok')
+  assert.ok((await turn.start(makeEvent({ text: '!topic', uid: '1002' }))).ok)
+  assert.equal(requests.length, 2)
+  assert.equal(requests[1].selected.text, '!topic')
+  assert.equal(requests[1].untrustedPluginData, undefined)
+})
+
+async function completeFilter(filter: ReturnType<PluginHost['beforeEvent']>) {
+  assert.ok(filter)
+  await filter.ready
+  return filter.decide('complete')
+}
 
 test('event observers and filters get projected input, never raw UID or mutable paid metadata', { timeout: 10_000 }, async t => {
   const { host, frames, metrics } = await hostFixture(t, ['event.read', 'event.filter'], [
@@ -1043,14 +1314,14 @@ test('event observers and filters get projected input, never raw UID or mutable 
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const config = makeDummyConfig()
   const chat = makeEvent()
-  assert.deepEqual(await host.beforeEvent(chat, config), {
+  assert.deepEqual(await completeFilter(host.beforeEvent(chat, config)), {
     ...chat, text: '@主播 请问', tags: ['chat', 'mention', 'keyword'],
   })
   for (const tag of ['gift', 'sc', 'guard'] as const) {
     const paid = makeEvent({ tags: [tag], id: 'bilibili:12345:upstream-' + tag })
-    assert.deepEqual(await host.beforeEvent(paid, config), paid)
+    assert.deepEqual(await completeFilter(host.beforeEvent(paid, config)), paid)
   }
-  assert.equal(await host.beforeEvent(makeEvent({ text: 'skip' }), config), null)
+  assert.equal(await completeFilter(host.beforeEvent(makeEvent({ text: 'skip' }), config)), null)
   assert.equal(metrics.counters.get('drop.plugin_filter'), 1)
   assert.equal(metrics.counters.get('plugin.fixture.event.filter.ignored'), 3)
   assert.equal(metrics.counters.has('plugin.fixture.event.filter.timeout'), false)
@@ -1065,6 +1336,163 @@ test('event observers and filters get projected input, never raw UID or mutable 
   }
   assert.equal(await host.references(chat, new AbortController().signal), undefined)
   assert.deepEqual(host.modelTools(), [])
+})
+
+test('V2 filters skip only over-limit rewrites in manifest order and preserve the input identity', { timeout: 10_000 }, async t => {
+  const { root, configPath, load } = await hostFixture(t, ['event.filter'], [
+    "if (frame.type === 'hello') input.first = frame.id === 'fixture'",
+    sendReady,
+    "if (frame.type === 'event.filter') send({type:'event.result', requestId:frame.requestId, action:'replace', text:input.first?'＠主\\u200b播 请问':'请问'})",
+  ])
+  await writeFile(join(root, 'second.json'), JSON.stringify({
+    id: 'second', apiVersion: 1, entry: 'plugin.mjs', permissions: ['event.filter'],
+  }))
+  await writeFile(configPath, JSON.stringify({
+    plugins: ['plugin.json', 'second.json'].map(manifest => ({ manifest, grant: ['event.filter'] })),
+  }))
+  const host = await load()
+  try {
+    host.start()
+    await until(() => host.status().plugins.filter(p => p.state === 'ready').length === 2)
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const rules = makeDummyConfig()
+    const input = makeEvent({ source: 'external:test', text: 'original', tags: ['chat'] })
+    for (const [maxPriority, text] of ['original', '请问', '@主播 请问'].entries()) {
+      const tokens = externalTokens('', JSON.stringify({ test: 'x'.repeat(32) }),
+        JSON.stringify([{ source: 'test', room: 'r', grants: ['chat.publish'], maxPriority }]))
+      const ingress = new ExternalEvents(tokens, rules, () => assert.fail('no second delivery'))
+      const result = await completeFilter(host.beforeEvent(input, rules, false, undefined, ingress.allowRewrite(input)))
+      assert.deepEqual(result, { ...input, text, tags: [['chat'], ['chat', 'keyword'], ['chat', 'mention', 'keyword']][maxPriority] })
+    }
+  } finally {
+    t.mock.timers.reset()
+    await host.close()
+  }
+})
+
+test('a V1 burst preserves gift filter decisions on both sides of the burst', { timeout: 10_000 }, async t => {
+  const { host, metrics } = await hostFixture(t, ['event.filter'], [
+    sendReady,
+    "if (frame.type === 'event.filter') send({type:'event.result', requestId:frame.requestId, action:'drop'})",
+  ])
+  host.start()
+  await until(() => host.status().plugins[0].state === 'ready')
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { window, queue } = waitingWindow(metrics, (event, signal) => host.beforeEvent(event, config, false, signal))
+  t.after(() => window.close())
+  const gifts: string[] = []
+  window.onActivity(() => false, undefined, (event, reason) => {
+    if (event.tags.includes('gift')) gifts.push(event.id + ':' + reason)
+  })
+  const tokens = externalTokens(JSON.stringify({ a: 'a'.repeat(32), b: 'b'.repeat(32) }))
+  const ingress = new ExternalEvents(tokens, config, event => window.accept(event))
+  // One synchronous burst before the worker can reply. Leave 16 RPCs for local inputs.
+  window.accept(makeEvent({ id: 'before', tags: ['gift'] }))
+  for (let i = 0; i < 14; i++) window.accept(makeEvent({ id: 'local' + i }))
+  for (let i = 0; i < 64; i++) {
+    const source = i % 2 ? 'a' : 'b'
+    const payload = { messageId: String(i), viewerId: String(i), nickname: 'viewer', text: 'chat' }
+    ingress.submit(source, JSON.stringify({ schemaVersion: 1, source, type: 'chat', ts: 1, payload }))
+  }
+  window.accept(makeEvent({ id: 'after', tags: ['gift'] }))
+  assert.equal(metrics.counters.has('plugin.fixture.event.filter.busy'), false)
+  assert.equal(metrics.counters.has('plugin.filter.overflow'), false)
+  await until(() => !window.hasCandidates)
+  t.mock.timers.reset()
+  assert.equal(metrics.counters.get('drop.plugin_filter'), 32)
+  assert.deepEqual(gifts, ['before:filtered', 'after:filtered'])
+  assert.equal(queue.count, 0)
+})
+
+test('a filter FIFO overflow keeps an authorized drop and cancels the slower peer', { timeout: 10_000 }, async t => {
+  let replies = 0
+  const { root, configPath, load, metrics } = await hostFixture(t, ['event.filter'], [
+    "if (frame.type === 'hello') input.slow = frame.id === 'slow'",
+    sendReady,
+    "if (frame.type === 'event.filter' && !input.slow) send({type:'event.result', requestId:frame.requestId, action:'drop'})",
+  ], { sample: () => { replies++ } })
+  await writeFile(join(root, 'slow.json'), JSON.stringify({
+    id: 'slow', apiVersion: 1, entry: 'plugin.mjs', permissions: ['event.filter'],
+  }))
+  await writeFile(configPath, JSON.stringify({
+    plugins: ['plugin.json', 'slow.json'].map(manifest => ({ manifest, grant: ['event.filter'] })),
+  }))
+  const host = await load()
+  const { window, queue } = waitingWindow(metrics, (event, signal) =>
+    event.id === 'paid' ? host.beforeEvent(event, config, false, signal) : Promise.resolve(null))
+  const paid: string[] = []
+  window.onActivity(() => false, undefined, (event, reason) => {
+    if (event.id === 'paid') paid.push(reason)
+  })
+  try {
+    host.start()
+    await until(() => host.status().plugins.filter(p => p.state === 'ready').length === 2)
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    window.accept(makeEvent({ id: 'paid', tags: ['gift'] }))
+    await until(() => replies === 1)
+    for (let i = 0; i < 64; i++) window.accept(makeEvent({ id: 'next' + i }))
+    assert.deepEqual(paid, ['filtered'])
+    t.mock.timers.tick(40)
+    await delay(0)
+    window.flush()
+    assert.equal(queue.count, 0)
+    assert.deepEqual(paid, ['filtered'])
+    assert.equal(metrics.counters.get('drop.plugin_filter'), 1)
+    assert.equal(metrics.counters.get('plugin.filter.overflow'), 1)
+    assert.equal(metrics.counters.has('plugin.slow.event.filter.timeout'), false)
+  } finally {
+    t.mock.timers.reset()
+    window.close()
+    await host.close()
+  }
+})
+
+test('a drop in the same JSONL write as chat.publish survives a full filter FIFO', { timeout: 10_000 }, async t => {
+  let replies = 0
+  const { host, metrics } = await hostFixture(t, ['event.filter', 'chat.publish'], [
+    sendReady,
+    `if (frame.type === 'event.filter') {
+      const drop = { type: 'event.result', requestId: frame.requestId, action: 'drop' }
+      if (frame.event.id === 'paid') input.held = drop
+      else if (frame.event.id === 'last') {
+        process.stdout.write([drop, input.held, ${JSON.stringify(chat)}].map(x => JSON.stringify(x) + '\\n').join(''))
+      } else send(drop)
+    }`,
+  ], {
+    sample: () => { replies++ },
+    onChat(id, payload) {
+      window.accept(normalizePluginChat(payload, id, Date.now(), config)!)
+      return null
+    },
+  })
+  const { window, queue } = waitingWindow(metrics, (event, signal) => host.beforeEvent(event, config, false, signal))
+  t.after(() => window.close())
+  const paid: string[] = []
+  window.onActivity(() => false, undefined, (event, reason) => {
+    if (event.id === 'paid') paid.push(reason)
+  })
+  host.start()
+  await until(() => host.status().plugins[0].state === 'ready')
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    window.accept(makeEvent({ id: 'paid', tags: ['gift'] }))
+    // Hold the gift at the head but keep each batch below the RPC limit.
+    for (let i = 1; i <= 62; i++) {
+      window.accept(makeEvent({ id: 'other' + i }))
+      if (i % 16 === 0) await until(() => replies === i)
+    }
+    window.accept(makeEvent({ id: 'last' }))
+    await until(() => replies === 65)
+    window.flush()
+    assert.deepEqual(paid, ['filtered'])
+    assert.equal(queue.count, 0)
+    assert.equal(metrics.counters.get('drop.plugin_filter'), 65)
+    assert.equal(metrics.counters.get('plugin.filter.overflow'), 1)
+    assert.equal(metrics.counters.has('plugin.fixture.event.filter.busy'), false)
+    assert.equal(metrics.counters.has('plugin.fixture.reply.unmatched'), false)
+  } finally {
+    t.mock.timers.reset()
+  }
 })
 
 test('hooks have a bounded wait, reject wrong/late replies and release pending calls on stop', { timeout: 10_000 }, async t => {
@@ -1093,7 +1521,7 @@ test('hooks have a bounded wait, reject wrong/late replies and release pending c
   const event = makeEvent()
   const filter = host.beforeEvent(event, config)
   expire('event.filter')
-  assert.deepEqual(await filter, event)
+  assert.deepEqual(await completeFilter(filter), event)
   const lookup = (text: string) => host.references(makeEvent({ text }), new AbortController().signal)
   assert.deepEqual(await lookup('bad'), [])
   assert.equal(metrics.counters.get('plugin.fixture.context.request.invalid'), 1)
@@ -1139,13 +1567,49 @@ test('RPC backpressure does not accumulate stale requests or let one reply satis
   assert.equal(samples, 1)
 })
 
+test('deliver rewrites only while authorized, including a completed filter waiting in the FIFO', { timeout: 10_000 }, async t => {
+  let replies = 0
+  const { host } = await hostFixture(t, ['event.filter'], [
+    sendReady,
+    "if (frame.type === 'event.filter') send({type:'event.result', requestId:frame.requestId, action:'replace', text:'＠主播 hello'})",
+  ], { sample: () => { replies++ } })
+  host.start()
+  await until(() => host.status().plugins[0].state === 'ready')
+  const config = makeDummyConfig()
+  const original = makeEvent({ id: 'second', text: 'original' })
+  const hold = deferred()
+  const { window, queue } = waitingWindow(undefined, (event, signal) => event.id === 'first'
+    ? hold.promise.then(() => null) : host.beforeEvent(event, config, false, signal))
+  t.after(() => window.close())
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    const limited = host.beforeEvent(original, config, false, undefined, tags => !tags.includes('mention'))
+    assert.equal(await completeFilter(limited), original)
+    const rewritten = await completeFilter(host.beforeEvent(original, config))
+    assert.equal(rewritten?.id, original.id)
+    assert.ok(rewritten?.tags.includes('mention'))
+
+    window.accept(makeEvent({ id: 'first' }))
+    window.accept(original)
+    await until(() => replies === 3)
+  } finally {
+    t.mock.timers.reset()
+  }
+  assert.equal(await host.control('fixture', 'stop'), 'ok')
+  hold.resolve()
+  await delay(0)
+  window.flush()
+  assert.equal(queue.head?.selected, original)
+  assert.equal(queue.count, 1)
+})
+
 test('concurrent filters preserve arrival order and do not undo revocation, dedup or interrupt', async () => {
   const checks = new Map<string, (event: ReturnType<typeof makeEvent> | null) => void>()
   const aborted: string[] = []
   let filtersEmpty = 0
-  const decisions: Decision[] = []
+  const decisions: PendingReply[] = []
   const metrics = new Metrics()
-  const window = new Window(metrics, d => decisions.push(d), () => false, () => false,
+  const window = observedWindow(metrics, d => decisions.push(d), () => false, () => false,
     (event, signal) => new Promise(resolve => {
       signal.addEventListener('abort', () => aborted.push(event.id))
       checks.set(event.id, resolve)
@@ -1164,7 +1628,8 @@ test('concurrent filters preserve arrival order and do not undo revocation, dedu
   await Promise.resolve()
   window.flush()
   assert.equal(decisions[0].selected, a)
-  assert.deepEqual(decisions[0].others, [b])
+  assert.ok(isChat(decisions[0]))
+  assert.deepEqual(decisions[0].candidates.groups(), [[a], [b]])
   assert.equal(metrics.counters.get('drop.duplicate_id'), 1)
   const sc = makeEvent({ id: 'c', tags: ['sc'] })
   window.accept(sc)

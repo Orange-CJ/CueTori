@@ -55,6 +55,27 @@ test('VTS mouth expiry follows playout, while cutoff cancels even buffered frame
   assert.throws(() => send('tick', { seq: 100 }), /sequence/)
 })
 
+test('reconnect captions cannot select an expression before the reported playout', t => {
+  const stage = new StandaloneWSServer({ settings: baseSettings, metrics: new Metrics(), token: 'test',
+    voices: [], modelUrl: '', onCommand: async () => {} })
+  stage.publish({ ...control, text_chunk: 'First sentence. ' })
+  stage.publish({ ...control, text_chunk: 'Second sentence.' })
+  const [snapshot] = stage.stagePlaybackSnapshot()
+  assert.ok(snapshot?.type === 'control')
+  assert.equal(snapshot.text_chunk, 'First sentence. Second sentence.')
+  let now = 0
+  t.mock.method(performance, 'now', () => now)
+  const driver = new Driver(15)
+  driver.receive({ ...snapshot, seq: 1, t_server: 0 })
+  driver.receive({ type: 'playback_start', id: control.id, seq: 2, t_server: 0, ts: 25, index: 1, emotion: 'pout' })
+  now = 39
+  assert.equal(driver.sample().emotion, 'neutral')
+  now = 40
+  assert.equal(driver.sample().emotion, 'pout')
+  driver.receive({ ...control, seq: 3, t_server: 40, text_chunk: 'Late caption' })
+  assert.equal(driver.sample().emotion, 'pout')
+})
+
 async function fixture(t: TestContext) {
   const dir = await fixtureDir(t, 'vtuber-bridge-')
   const api = new WebSocketServer({ host: '127.0.0.1', port: 0 })
@@ -148,6 +169,61 @@ test('bridge shutdown keeps the previous exit until a replacement confirms ready
   }
 })
 
+test('model change loses the bridge before or after dispatch of prepare', async t => {
+  const { dir } = await fixture(t)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const send = t.mock.fn()
+  const mock = t.mock.method(childProcess, 'spawn', () =>
+    Object.assign(new EventEmitter(), { connected: true, send }))
+  syncBuiltinESMExports()
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports() })
+  for (const phase of ['waiting', 'timed out', 'sent']) {
+    const renderer = await VtsRenderer.load(dir, 1)
+    renderer.start()
+    send.mock.resetCalls()
+    const child = mock.mock.calls.at(-1)!.result!
+    child.emit('message', { state: 'ready' })
+    const gate = deferred()
+    const release = t.mock.fn(() => {})
+    const result = renderer.changeModel('prepare', async () => { await gate.promise; return release })
+    if (phase === 'timed out') {
+      t.mock.timers.tick(4000)
+      assert.equal(await result, 'audio')
+    }
+    if (phase === 'sent') {
+      gate.resolve()
+      await new Promise(done => setImmediate(done))
+    }
+    child.emit('exit', 1, null)
+    gate.resolve()
+    assert.equal(await result, phase === 'timed out' ? 'audio' : 'lost')
+    await new Promise(done => setImmediate(done))
+    assert.equal(send.mock.callCount(), phase === 'sent' ? 1 : 0)
+    assert.equal(release.mock.callCount(), phase === 'sent' ? 0 : 1)
+    assert.equal(renderer.status.state, phase === 'sent' ? 'unconfirmed' : 'error')
+    await renderer.close()
+  }
+})
+
+test('model change rechecks readiness after cutoff even with IPC connected', async t => {
+  const { dir } = await fixture(t)
+  for (const state of ['offline', 'connecting']) {
+    const renderer = await VtsRenderer.load(dir, 1)
+    const send = t.mock.fn((_action: string, done: (error: Error) => void) => done(Error('unexpected dispatch')))
+    Object.assign(renderer, { child: { connected: true, send }, workerStatus: { state: 'ready' } })
+    const gate = deferred()
+    const release = t.mock.fn(() => {})
+    const result = renderer.changeModel('prepare', async () => { await gate.promise; return release })
+    Object.assign(renderer, { workerStatus: { state } })
+    gate.resolve()
+    assert.equal(await result, 'busy')
+    assert.equal(send.mock.callCount(), 0)
+    assert.equal(release.mock.callCount(), 1)
+    assert.equal(renderer.status.state, state)
+    await renderer.close()
+  }
+})
+
 test('model change timeout keeps admission closed until cutoff settles and never parks late', async t => {
   const { dir } = await fixture(t)
   t.mock.timers.enable({ apis: ['setTimeout'] })
@@ -156,24 +232,23 @@ test('model change timeout keeps admission closed until cutoff settles and never
     const send = t.mock.fn()
     Object.assign(renderer, { child: { connected: true, send }, workerStatus: { state: 'ready' } })
     const gate = deferred()
-    const speech = {
-      holdForModelChange: t.mock.fn(async () => {
-        await gate.promise
-        if (outcome !== 'success') throw Error('late device change')
-      }),
-      resumeAfterModelChange: t.mock.fn(),
-    }
-    const result = renderer.changeModel('prepare', speech)
+    const release = t.mock.fn(() => {})
+    const hold = t.mock.fn(async () => {
+      await gate.promise
+      if (outcome !== 'success') throw Error('late device change')
+      return release
+    })
+    const result = renderer.changeModel('prepare', hold)
     t.mock.timers.tick(4000)
     assert.equal(await result, 'audio')
-    assert.equal(speech.resumeAfterModelChange.mock.callCount(), 0)
-    assert.equal(await renderer.changeModel('prepare', speech), 'busy')
-    assert.equal(speech.holdForModelChange.mock.callCount(), 1)
+    assert.equal(release.mock.callCount(), 0)
+    assert.equal(await renderer.changeModel('prepare', hold), 'busy')
+    assert.equal(hold.mock.callCount(), 1)
     if (outcome === 'shutdown') await renderer.close()
     gate.resolve()
     await new Promise(done => setImmediate(done))
     assert.equal(send.mock.callCount(), 0)
-    assert.equal(speech.resumeAfterModelChange.mock.callCount(), outcome === 'shutdown' ? 0 : 1)
+    assert.equal(release.mock.callCount(), outcome === 'success' ? 1 : 0)
     if (outcome !== 'shutdown') assert.equal(renderer.status.state, 'ready')
     await renderer.close()
   }
@@ -357,6 +432,34 @@ test('managed bridge with a legacy model name rejects a different ID on reconnec
   } finally { await renderer.close() }
 })
 
+test('a failed stage reconnect cannot confirm a previous mouth release', { timeout: 16_000 }, async t => {
+  const { file, profile, model, dir, api, calls } = await setupPeer(t, true)
+  await writeFile(file, JSON.stringify({ ...profile, model: model.modelID, expressions: {} }))
+  const stage = new StandaloneWSServer({
+    settings: baseSettings, metrics: new Metrics(), voices: [], token: 'test', modelUrl: '',
+    getVtsStatus: () => ({ state: 'connecting' }), onCommand: async () => {},
+  })
+  await stage.listen(0)
+  t.after(() => stage.close())
+  const renderer = await VtsRenderer.load(dir, stage.boundPort)
+  renderer.start()
+  try {
+    const deadline = AbortSignal.timeout(6000)
+    while (renderer.status.state !== 'ready') {
+      deadline.throwIfAborted()
+      await new Promise(done => setTimeout(done, 20))
+    }
+    const retried = new Promise<void>(resolve => api.once('connection', ws => ws.once('close', () => resolve())))
+    for (const ws of api.clients) ws.terminate()
+    await stage.close()
+    const count = calls.length
+    await waitForWorker(retried, 8000)
+    assert.ok(calls.slice(count).includes('InputParameterList'))
+    assert.ok(!calls.slice(count).includes('InjectParameterData'))
+    assert.equal(await renderer.close(), 'unconfirmed')
+  } finally { await renderer.close() }
+})
+
 test('desktop model change ignores stale replies and detaches on abort or kernel loss', async () => {
   let id = 0
   const kernel = Object.assign(new EventEmitter(), { connected: true,
@@ -427,7 +530,8 @@ test('preparing a model change releases owned inputs, parks, and only resumes on
     if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ ...req, messageType: type + 'Response', data }))
   }))
   const renderer = await VtsRenderer.load(dir, stage.boundPort)
-  const speech = { holdForModelChange: t.mock.fn(async () => {}), resumeAfterModelChange: t.mock.fn(() => {}) }
+  const release = t.mock.fn(() => {})
+  const hold = t.mock.fn(async () => release)
   renderer.start()
   try {
     const deadline = AbortSignal.timeout(5500)
@@ -435,31 +539,33 @@ test('preparing a model change releases owned inputs, parks, and only resumes on
       deadline.throwIfAborted()
       await new Promise(done => setTimeout(done, 20))
     }
-    assert.equal(await renderer.changeModel('check', speech), 'busy')
-    const pending = renderer.changeModel('prepare', speech)
-    assert.equal(await renderer.changeModel('prepare', speech), 'busy')
+    assert.equal(await renderer.changeModel('check', hold), 'busy')
+    const pending = renderer.changeModel('prepare', hold)
+    assert.equal(await renderer.changeModel('prepare', hold), 'busy')
     assert.equal(await pending, 'prepared')
-    assert.equal(await renderer.changeModel('check', speech), 'prepared')
+    assert.equal(await renderer.changeModel('check', hold), 'prepared')
+    // The bridge sends its IPC reply independently of the peer's WebSocket close event.
+    for (const client of api.clients) await once(client, 'close', { signal: deadline })
     assert.equal(api.clients.size, 0)
     assert.deepEqual(inputs, { MouthOpen: 0, JawOpen: 0, MouthSmile: 0.5, CheekPuff: 0 })
     assert.equal(owned.active, false)
     const previous = writes
     stage.publish({ type: 'BARGE_IN', id: control.id, reason: 'operator' })
     model.modelID = 'same-name-different-id'
-    assert.notEqual(await renderer.changeModel('resume', speech), 'ready')
+    assert.notEqual(await renderer.changeModel('resume', hold), 'ready')
     assert.equal(writes, previous)
-    assert.equal(speech.resumeAfterModelChange.mock.callCount(), 0)
+    assert.equal(release.mock.callCount(), 0)
     model.modelID = 'first'
-    assert.equal(await renderer.changeModel('resume', speech), 'ready')
-    assert.equal(speech.resumeAfterModelChange.mock.callCount(), 1)
+    assert.equal(await renderer.changeModel('resume', async () => assert.fail('resume requested another hold')), 'ready')
+    assert.equal(release.mock.callCount(), 1)
     stale = true
-    assert.equal(await renderer.changeModel('prepare', speech), 'unconfirmed')
-    assert.equal(await renderer.changeModel('check', speech), 'busy')
+    assert.equal(await renderer.changeModel('prepare', hold), 'unconfirmed')
+    assert.equal(await renderer.changeModel('check', hold), 'busy')
     stale = false
     disconnect = true
-    assert.equal(await renderer.changeModel('resume', speech), 'unconfirmed')
-    assert.equal(speech.resumeAfterModelChange.mock.callCount(), 1)
-    assert.equal(speech.holdForModelChange.mock.callCount(), 2)
+    assert.equal(await renderer.changeModel('resume', hold), 'unconfirmed')
+    assert.equal(release.mock.callCount(), 1)
+    assert.equal(hold.mock.callCount(), 2)
     assert.equal(await renderer.close(), 'unconfirmed')
   } finally { await renderer.close() }
 })
@@ -490,21 +596,41 @@ test('VTS first setup previews without writing live files, checks the same ID an
   assert.deepEqual(await readdir(dir), [])
   model.modelID = 'model-one'
   assert.equal(await draft.preflight(verify), 'ready')
+  const open = fs.openSync
+  const broken = t.mock.method(fs, 'openSync', (...args: Parameters<typeof open>) => {
+    if (args[0] === file) throw Error('simulated initial profile creation failure')
+    return open(...args)
+  })
+  syncBuiltinESMExports()
+  try { assert.ok(draft.save()) } finally { broken.mock.restore(); syncBuiltinESMExports() }
+  assert.deepEqual(await readdir(dir), [])
   assert.equal(draft.save(), null)
   assert.equal(await readFile(token, 'utf8'), 'test-only-credential')
   assert.equal((await readProfile(dir)).model, 'model-one')
   assert.equal(calls.filter(x => x === 'AuthenticationToken').length, 1)
-  assert.deepEqual((await readdir(dir)).sort(), ['vts-token', 'vts.json'])
+  assert.deepEqual((await readdir(dir)).sort(), ['vts-profiles.json', 'vts-token', 'vts.json'])
+  model.modelID = 'model-two'
+  assert.equal(await verify(dir, false), 'model')
+  model.modelID = 'model-one'
 
   await rm(file)
+  assert.equal((await vtsSetupState(dir)).mode, 'recover')
+  await rm(join(dir, 'vts-profiles.json'))
   const resume = await prepareVtsSetup({ ...options, mode: 'inspect' })
-  assert.ok(resume.ok && resume.save)
+  assert.ok(resume.ok && resume.preflight && resume.save)
   assert.equal(calls.filter(x => x === 'AuthenticationToken').length, 1)
-  model.modelName = 'Named avatar'
-  const edited = JSON.stringify({ ...profile, model: model.modelName, expressions: {}, mapping: { mouthOpenScale: 0.8 } })
+  assert.equal(await resume.preflight(verify), 'ready')
+  const edited = JSON.stringify({ ...profile, model: 'Named avatar', expressions: {}, mapping: { mouthOpenScale: 0.8 } })
   await writeFile(file, edited)
   assert.ok(resume.save())
   assert.equal(await readFile(file, 'utf8'), edited)
+  await rm(file)
+  assert.equal(resume.save(), null)
+  model.modelID = 'model-two'
+  assert.equal(await verify(dir, false), 'model')
+  model.modelID = 'model-one'
+  model.modelName = 'Named avatar'
+  await writeFile(file, edited)
   await rm(token)
   assert.deepEqual(await vtsSetupState(dir), { ok: true, mode: 'pair', port: profile.port })
   const paired = await prepareVtsSetup({ ...options, mode: 'pair' })
@@ -522,6 +648,66 @@ function profileList(dir: string) {
   assert.ok('profiles' in result)
   return result
 }
+
+test('an unbound profile key cannot automatically claim a different avatar by ID', async t => {
+  const { dir, file, token, options, model } = await setupPeer(t)
+  const original = JSON.stringify({ port: options.port, model: model.modelName, bufferMs: 62, expressions: {} })
+  await writeFile(file, original)
+  assert.ok(vtsProfiles(dir, { revision: profileList(dir).revision, index: 0, action: 'backup' }).ok)
+  const index = join(dir, 'vts-profiles.json')
+  const before = await readFile(index, 'utf8')
+  model.modelID = model.modelName
+  model.modelName = 'Other'
+  const preview = (index: number | null) => prepareVtsSetup({ ...options, mode: 'profiles',
+    choice: { revision: profileList(dir).revision, index, restore: false } })
+  assert.equal((await preview(null)).ok, false)
+  const explicit = await preview(0)
+  assert.ok(explicit.preview?.archive?.unbound)
+  assert.equal(explicit.preview.archive.byName, false)
+  assert.equal(await readFile(file, 'utf8'), original)
+  await rm(file)
+  assert.equal((await preview(null)).ok, false)
+  await rm(token)
+  assert.equal((await prepareVtsSetup(options)).ok, false)
+  assert.deepEqual(await readdir(dir), ['vts-profiles.json'])
+  assert.equal(await readFile(index, 'utf8'), before)
+})
+
+test('pairing registers an exact ID without rewriting the active file and recovery previews the saved mapping', async t => {
+  const { dir, file, token, options, model, verify } = await setupPeer(t)
+  const original = JSON.stringify({ port: options.port, model: model.modelID, bufferMs: 51,
+    expressions: { happy: 'local.exp3.json' }, mapping: { mouthOpenScale: 0.71 } })
+  await writeFile(file, original)
+  await rm(token)
+  const pair = await prepareVtsSetup({ ...options, mode: 'pair' })
+  assert.ok(pair.preview?.archive?.unbound && pair.preflight && pair.save)
+  assert.equal(await pair.preflight(verify), 'ready')
+  const lock = join(dir, 'vts-profiles.json.lock')
+  await writeFile(lock, '')
+  assert.ok(pair.save())
+  await rm(lock)
+  assert.deepEqual(await readdir(dir), ['vts.json'])
+  assert.equal(pair.save(), null)
+  assert.equal(await readFile(file, 'utf8'), original)
+  const previous = { ...model }
+  model.modelName = model.modelID
+  model.modelID = 'another-model'
+  assert.equal(await verify(dir, false), 'model')
+  Object.assign(model, previous)
+
+  await rm(file)
+  await rm(token)
+  const draft = await prepareVtsSetup(options)
+  const saved = draft.preview?.archive
+  assert.ok(saved?.recovery && draft.preflight && draft.save)
+  assert.equal(saved.source, 'saved')
+  assert.equal(saved.unbound, false)
+  assert.equal(saved.bufferMs, 51)
+  assert.equal(saved.bindings, 1)
+  assert.equal(await draft.preflight(verify), 'ready')
+  assert.equal(draft.save(), null)
+  assert.equal(await readFile(file, 'utf8'), original)
+})
 
 test('managed VTS checks the parked bridge before preview and on both sides of profile preflight', async t => {
   const { dir, options, calls, file } = await setupPeer(t)
@@ -794,7 +980,7 @@ test('vts:inspect reports model identity, supported/missing inputs, expressions 
   await assert.rejects(inspectVts(profile.port, join(dir, 'vts-token')), /加载模型/)
 })
 
-for (const mode of ['slow shutdown', 'expression error', 'api disconnect', 'release refused', 'lost write replies'] as const) {
+for (const mode of ['slow shutdown', 'expression error', 'api disconnect', 'release refused', 'lost write replies', 'same file after cutoff'] as const) {
   test('managed VTS resets the mouth and recovers expressions on ' + mode, { timeout: 15_000 }, async t => {
     const { dir, api } = await fixture(t)
     const stage = new StandaloneWSServer({
@@ -817,6 +1003,7 @@ for (const mode of ['slow shutdown', 'expression error', 'api disconnect', 'rele
     let connections = 0
     const opening = once(events, 'opening')
     const reset = once(events, 'reset')
+    const reused = mode === 'same file after cutoff' ? once(events, 'reused') : null
     const recovered = mode === 'api disconnect' ? once(events, 'recovered') : null
     api.on('connection', ws => {
       const attempt = ++connections
@@ -839,6 +1026,12 @@ for (const mode of ['slow shutdown', 'expression error', 'api disconnect', 'rele
             applied.push(request.data.active)
             return
           }
+          if (reused && !applied.length) {
+            // Turn B starts before A's activation is acknowledged, reusing the same file.
+            stage.publish({ type: 'BARGE_IN', id: control.id, reason: 'operator' })
+            stage.publish({ ...control, id: 'next' })
+            stage.publish({ type: 'playback_start', id: 'next', latencyMs: 0, ts: Date.now() })
+          }
           if (mode === 'expression error') return send('APIError', { errorID: 501 })
           if (mode === 'api disconnect' && attempt === 1) {
             expressionActive = true
@@ -852,8 +1045,9 @@ for (const mode of ['slow shutdown', 'expression error', 'api disconnect', 'rele
             expressionActive = Boolean(request.data.active)
             applied.push(request.data.active)
             send('ExpressionActivationResponse', {})
+            if (reused && applied.length === 3) events.emit('reused')
             if (mode === 'api disconnect' && attempt >= 2 && request.data.active === false) events.emit('recovered')
-          }, mode === 'slow shutdown' ? 1400 : 20)
+          }, mode === 'slow shutdown' ? 1400 : reused && !applied.length ? 200 : 20)
           return
         }
         if (mode === 'lost write replies' && type === 'InjectParameterData' && request.data.faceFound) return
@@ -870,11 +1064,12 @@ for (const mode of ['slow shutdown', 'expression error', 'api disconnect', 'rele
       await waitForWorker(opening, 6000)
       if (mode === 'expression error') await waitForWorker(reset, 3000)
       if (recovered) await waitForWorker(recovered, 8000)
+      if (reused) await waitForWorker(reused, 3000)
       const closing = renderer.close()
       assert.equal(renderer.close(), closing)
       const unconfirmed = mode === 'release refused' || mode === 'lost write replies'
       assert.equal(await closing, unconfirmed ? 'unconfirmed' : undefined)
-      assert.deepEqual(applied, mode === 'expression error' ? [] : unconfirmed ? [true] : [true, false])
+      assert.deepEqual(applied, reused ? [true, false, true, false] : mode === 'expression error' ? [] : unconfirmed ? [true] : [true, false])
       assert.deepEqual(await waitForWorker(reset, 500), [[{ id: 'MouthOpen', value: 0 }, { id: 'JawOpen', value: 0 }]])
     } finally { await renderer.close() }
   })

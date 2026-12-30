@@ -5,8 +5,8 @@ import childProcess, { ChildProcess, type SpawnOptions } from 'node:child_proces
 import { mkdir, readFile, rmdir, stat, writeFile } from 'node:fs/promises'
 import { delimiter, join } from 'node:path'
 import { type ServerResponse } from 'node:http'
-import { timing } from '../contracts/index'
-import { parseRetryAfterMs } from '../server/TurnCoordinator'
+import { budgetMs, initial, timing } from '../contracts/index'
+import { parseRetryAfterMs } from '../server/retryAfter'
 import { Astra, astraOptions, astraProcess, gameRoute } from '../server/Astra'
 import { loadAstraControl } from '../server/AstraControl'
 import { WorkerProcess } from '../server/WorkerProcess'
@@ -15,6 +15,82 @@ import { makeEvent } from './fixtures'
 import { writeDelta, finishStream } from './fixtures/sse'
 import { firstSentence, secondSentence, setupTurn } from './fixtures/turn'
 
+test('a provider notification cannot replay a rate-limited interruption on a usable route', async t => {
+  let now = 100_000, ready = false
+  const turn = await setupTurn(t, (req, res) => { req.resume(); writeDelta(res, firstSentence); finishStream(res) }, {
+    replyProvider: {
+      firstClauseChars: 7, get ready() { return ready }, recover: () => Infinity, invalidate() {},
+      async *stream() { yield { type: 'unavailable' } },
+    },
+  })
+  t.mock.method(performance, 'now', () => now)
+  const { coordinator, window } = turn
+  const send = (uid: string, tag: 'chat' | 'sc') => {
+    window.accept(makeEvent({ uid, text: uid, tags: [tag] }))
+    window.flush()
+  }
+  send('first', 'chat')
+  send('paid', 'sc')
+  await coordinator.waitForActiveTurn()
+  await coordinator.waitForActiveTurn()
+  assert.equal(turn.deviceCalls.filter(call => call === 'cutoff').length, 1)
+  now += 6000
+  send('current', 'chat')
+  now += 1850
+  send('waiting', 'sc')
+  assert.equal(turn.metrics.counters.get('priority.interrupt_rate_limited'), 1)
+  now += 180
+  coordinator.providerChanged()
+  ready = true
+  coordinator.providerChanged()
+  await coordinator.waitForActiveTurn()
+  await coordinator.waitForActiveTurn()
+  assert.equal(turn.deviceCalls.filter(call => call === 'cutoff').length, 1)
+  assert.deepEqual(turn.context.getMemorySnapshot().pairs.map(p => p.kind), ['sc', 'chat', 'sc'])
+})
+
+for (const phase of ['before text', 'after text', 'after tail', 'after done']) {
+  test('only one fallback before provider output: ' + phase, async t => {
+    let closed = false, resumed = false
+    const requests: string[] = []
+    const turn = await setupTurn(t, (req, res) => {
+      assert.ok(closed)
+      let body = ''
+      req.on('data', chunk => { body += chunk })
+      req.on('end', () => {
+        const { messages, tools } = JSON.parse(body)
+        assert.equal(tools, undefined)
+        requests.push(JSON.parse(messages.at(-1).content).selected.text)
+        writeDelta(res, firstSentence)
+        finishStream(res)
+      })
+    }, {
+      thinking: 'disabled',
+      plugins: { references: async () => [], modelTools: () => assert.fail('unexpected tool grant') },
+      replyProvider: {
+        ready: true, firstClauseChars: 7, recover: () => Infinity, invalidate() {},
+        async *stream(prompt, _selected, _signal, _progress, tail) {
+          try {
+            if (phase === 'before text') prompt.at(-1)!.content = 'replacement'
+            if (phase === 'after text' || phase === 'after done') yield { type: 'text', delta: firstSentence }
+            if (phase === 'after tail') tail('stop')
+            if (phase === 'after done') yield { type: 'done', finishReason: 'stop' }
+            else yield { type: 'unavailable' }
+            resumed = true
+          } finally { closed = true }
+        },
+      },
+    })
+    const result = await turn.start(makeEvent({ text: '原始问题' }))
+    await turn.coordinator.waitForActiveTurn()
+    assert.equal(closed, true)
+    assert.equal(resumed, false)
+    assert.equal(result.ok, phase === 'before text' || phase === 'after done')
+    assert.deepEqual(requests, phase === 'before text' ? ['原始问题'] : [])
+    assert.equal(turn.deviceCalls.filter(c => c === 'speak_done').length, 1)
+  })
+}
+
 test('Astra routes chat, current game UI and changes separately', () => {
   assert.deepEqual(['午饭吃什么', '刚才说的暗号呢', '右上角有多少金币', 'ＮＰＣ 在哪', '画面有什么变化'].map(text => gameRoute(text)),
     [0, 0, 1, 1, 2])
@@ -22,6 +98,32 @@ test('Astra routes chat, current game UI and changes separately', () => {
     [0, 0, 0, 0])
   assert.deepEqual(['这条鱼能卖多少钱', '这块地种什么最赚钱', '我又钓上来什么了', '背包里有啥', '刚刚那条鱼怎么跑了'].map(text => gameRoute(text)),
     [1, 1, 1, 1, 2])
+})
+
+test('SC routing and long-question thinking use the same body as the prompt', async t => {
+  const seen: unknown[] = []
+  const turn = await setupTurn(t, () => assert.fail('unexpected HTTP'), {
+    thinking: 'disabled',
+    replyProvider: {
+      firstClauseChars: 7, ready: true, recover: () => Infinity, invalidate() {},
+      async *stream(prompt, selected) {
+        const { text, price } = JSON.parse(prompt.at(-1)!.content).selected
+        seen.push([text, price, selected, gameRoute(selected!, ['30'])])
+        yield { type: 'text', delta: firstSentence }
+        yield { type: 'done', finishReason: 'stop' }
+      },
+    },
+  })
+  turn.coordinator.currentSettings.longQuestionLow = true
+  const assemble = t.mock.method(turn.context, 'assemble')
+  const bodies = ['为什么' + '啊'.repeat(67), '为什么' + '啊'.repeat(77)]
+  for (const [i, text] of bodies.entries()) {
+    await turn.start(makeEvent({ id: 'sc-' + i, uid: String(i + 1), tags: ['sc'],
+      text: '醒目留言(¥30):' + text, paidMessage: { text, price: 30 } }))
+    await turn.coordinator.waitForActiveTurn()
+  }
+  assert.deepEqual(assemble.mock.calls.map(call => call.arguments[2].thinking), ['disabled', 'low'])
+  assert.deepEqual(seen, bodies.map(body => [body, 30, body, 0]))
 })
 
 test('Astra requires opt-in, an explicit model and literal game keywords', async t => {
@@ -174,7 +276,7 @@ test('Astra failed save releases the writer without advancing the revision', asy
   assert.equal(control.status().revision, 1)
 })
 
-async function setupAstra(t: TestContext, rotationMs = 0) {
+async function setupAstra(t: TestContext, rotationMs = 0, onFrames?: () => void) {
   const home = await fixtureDir(t)
   const bin = await fixtureDir(t)
   useCliPath(t, bin)
@@ -246,6 +348,7 @@ async function setupAstra(t: TestContext, rotationMs = 0) {
   const changes: string[] = []
   const ready = { notify: () => {} }
   const astra = new Astra({ home, model: 'fixture-vision', keywords: [] }, async () => {
+    onFrames?.()
     const captured = now - 350
     return { scene: state.scene, images: ['jpeg'], valid: () => now - captured < 750 }
   }, key => metrics.push(key), next => {
@@ -254,13 +357,16 @@ async function setupAstra(t: TestContext, rotationMs = 0) {
   })
   t.after(() => astra.close())
   await astra.warm('host')
-  const turn = async (persona = 'host', expected = state.fail ? 'backup' : 'ok') => {
+  const turn = async (persona = 'host', expected = state.fail ? 'unavailable' : 'ok') => {
     const stream = astra.stream([{ role: 'system', content: persona }], '画面', new AbortController().signal,
-      () => {}, { async *stream() { yield { type: 'text', delta: 'backup' } } }, () => {})
+      () => {}, () => {}, () => true)
     let text = ''
     for await (const event of stream) if (event.type === 'text') {
       if (!text && expected === 'ok') assert.equal(event.delta, 'o')
       text += event.delta
+    } else if (event.type === 'unavailable') {
+      assert.equal(text, '')
+      text = 'unavailable'
     } else if (event.type === 'done') {
       assert.equal(event.usage?.prompt_cache_hit_tokens, 320)
       assert.equal(event.usage?.prompt_cache_miss_tokens, 480)
@@ -277,16 +383,27 @@ async function setupAstra(t: TestContext, rotationMs = 0) {
     get resumeUnsubscribe() { return resumeUnsubscribe } }
 }
 
+for (const cancel of [false, true]) test('Astra reports only a written live turn, cancel=' + cancel, async t => {
+  const controller = new AbortController()
+  const { astra, calls } = await setupAstra(t, 0, () => { if (cancel) controller.abort() })
+  const flushed: number[] = []
+  const stream = astra.stream([{ role: 'system', content: 'host' }], '画面', controller.signal,
+    e => { if (e.type === 'request_flushed') flushed.push(calls.length) }, () => {}, () => true)
+  for await (const _ of stream) {}
+  assert.deepEqual(flushed, cancel ? [] : [1])
+  assert.equal(calls.length, cancel ? 0 : 1)
+})
+
 test('without an HTTP key, paid replies wait for the provider and resume exactly once', async t => {
   let ready = false, declines = 0
   const recover = t.mock.fn(() => Infinity)
   const { coordinator, window, context, metrics, start } = await setupTurn(t, () => assert.fail('unexpected HTTP'), {
     replyProvider: {
       firstClauseChars: 7, get ready() { return ready }, recover, invalidate() {},
-      async *stream(prompt, selected, _signal, _trace, fallback, tail) {
+      async *stream(_prompt, selected) {
         assert.ok(ready)
         // Bound the mock so a regression cannot starve the test runner's timers.
-        if (selected === '仅备用' && ++declines <= 2) return yield* fallback.stream(prompt, tail)
+        if (selected === '仅备用' && ++declines <= 2) return yield { type: 'unavailable' }
         yield { type: 'text', delta: firstSentence }
         yield { type: 'done', finishReason: 'stop' }
       },
@@ -415,7 +532,7 @@ test('Astra replaces an idle disconnected worker while the current request uses 
   old['onExit']('idle disconnect')
   assert.equal(astra.state, 'fallback')
   const warmed = new Promise<void>(resolve => { ready.notify = resolve })
-  await turn('host', 'backup')
+  await turn('host', 'unavailable')
   assert.equal(metrics.includes('astra.unavailable'), false)
   await warmed
   assert.equal(start.mock.callCount(), 2)
@@ -430,10 +547,63 @@ test('a disconnect does not bypass Astra quota', async t => {
   const old = start.mock.calls[0].this as WorkerProcess
   await old['onLine']({ method: 'account/rateLimits/updated', params: { rateLimits: { primary: { usedPercent: 100 } } } })
   old['onExit']('idle disconnect')
-  await turn('host', 'backup')
+  await turn('host', 'unavailable')
   assert.equal(astra.state, 'quota')
   assert.equal(start.mock.callCount(), 1)
 })
+
+test('Astra cancellation retains account quota until reset across worker retirement', async t => {
+  const { astra, start, ready, turn } = await setupAstra(t)
+  const old = start.mock.calls[0].this as WorkerProcess
+  const abort = new AbortController()
+  const stream = astra.stream([{ role: 'system', content: 'host' }], 'hi', abort.signal, () => {}, () => {}, () => true)
+  assert.equal((await stream.next()).value?.type, 'text')
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const resetsAt = Math.ceil(now / 1000) + 3600
+  await old['onLine']({ method: 'account/rateLimits/updated',
+    params: { rateLimits: { primary: { usedPercent: 100, resetsAt } } } })
+  abort.abort()
+  await stream.return(undefined)
+  assert.equal(astra.state, 'quota')
+  assert.equal(astra.reload('host'), false)
+  const wait = resetsAt * 1000 - now
+  const earliest = performance.now() + wait
+  const wake = astra.recover('host')
+  assert.ok(wake >= earliest && wake <= performance.now() + wait)
+  await turn('host', 'unavailable')
+  assert.equal(start.mock.callCount(), 1)
+  now = resetsAt * 1000
+  const warmed = new Promise<void>(resolve => { ready.notify = resolve })
+  astra.recover('host')
+  await warmed
+  assert.equal(start.mock.callCount(), 2)
+  await turn()
+})
+
+for (const phase of ['frames', 'playback', 'unrelated']) {
+  test('Astra implicit sources after shared history eviction: ' + phase, async t => {
+    let onFrames: (() => void) | undefined
+    const { astra, calls } = await setupAstra(t, 0, () => onFrames?.())
+    const { coordinator, context, notices, start } = await setupTurn(t, () => assert.fail('unexpected HTTP'), {
+      replyProvider: astra,
+    })
+    const ask = (id: string) => start(makeEvent({ id, uid: id, tags: ['sc'], text: '看看画面' + id }))
+    await ask('old')
+    await coordinator.waitForActiveTurn()
+    for (let i = 0; i < initial.contextTurns; i++)
+      context.commit({ id: String(i), eventId: String(i), ask: '其他问题', said: '回答', ending: 'done' })
+    const revoke = () => coordinator.revokeEvents([phase === 'unrelated' ? 'other' : 'old'])
+    if (phase === 'frames') onFrames = revoke
+    else notices.once('end', revoke)
+    const result = await ask('new')
+    await coordinator.waitForActiveTurn()
+    assert.equal(calls.length, 2)
+    assert.equal(calls[0][0] !== calls[1][0], phase === 'frames')
+    assert.equal(result.cancelled, phase === 'playback')
+    assert.equal(context.getMemorySnapshot().pairs.some(p => p.eventId === 'new'), phase !== 'playback')
+  })
+}
 
 test('Astra shutdown during rotation cannot start a fallback request', async t => {
   const fixture = await setupAstra(t)
@@ -516,8 +686,8 @@ test('Astra backs off on a background warmup limit without losing the finished r
   assert.equal(metrics.at(-1), 'astra.spare.failed')
   assert.equal(changes.at(-1), 'quota')
   now += 299_999
-  await turn('host', 'backup')
-  await turn('host', 'backup')
+  await turn('host', 'unavailable')
+  await turn('host', 'unavailable')
   assert.equal(metrics.at(-1), 'astra.quota')
   assert.equal(calls.length, 1)
   assert.equal(start.mock.callCount(), 1)
@@ -540,6 +710,26 @@ for (const status of [401, 403, 429, '401', '429']) {
     assert.equal(turn.coordinator.operatorStatus.failures, 1)
   })
 }
+
+for (const content of ['', firstSentence]) test('final content survives a failed request observer: ' + content.length, async t => {
+  const turn = await setupTurn(t, (req, res) => {
+    req.resume()
+    res.end('data: ' + JSON.stringify({ choices: [{ delta: { content }, finish_reason: 'stop' }] }) +
+      '\n\ndata: {"error":{"code":429}}\n\ndata: [DONE]\n\n')
+  })
+  const errors = t.mock.method(console, 'error', () => {})
+  turn.metrics.traces.requestObserver = () => event => {
+    if (event.type === 'content_finished') throw new Error('observer failed')
+  }
+  const result = await turn.start(makeEvent({ tags: ['sc'] }))
+  await turn.coordinator.waitForActiveTurn()
+  assert.equal(result.ok, false)
+  assert.equal(turn.coordinator.llmState, 'cooldown')
+  assert.equal(turn.coordinator.pendingCount, 0)
+  assert.deepEqual(turn.coordinator.operatorStatus.recentPaid.map(p => p.outcome), ['failed'])
+  assert.deepEqual(turn.sentences.map(s => s.text), content ? [content] : [])
+  assert.ok(errors.mock.calls.some(call => call.arguments.join(' ').includes('observer failed')))
+})
 
 test('a stalled usage tail cannot turn a completed reply into a cut stream', async t => {
   const turn = await setupTurn(t, (request, response) => {
@@ -573,7 +763,129 @@ for (const status of [401, 429]) test('SSE error after finish still applies turn
   assert.equal(turn.sentences.map(s => s.text).join(''), '已经说完。')
 })
 
-for (const tail of ['done', '401', '429', 'idle']) test('priority waits for the SSE tail after playback ends: ' + tail, async t => {
+for (const delay of [80, 520]) for (const order of ['A', 'AB', 'BA', 'AB same', 'BA same', 'BAC same'])
+test('auto reply rechecks viewer cooldown after SSE tail at ' + delay + ' ms: ' + order, async t => {
+  let response!: ServerResponse
+  const prompts: { otherViewers: { nickname: string }[] }[] = []
+  const turn = await setupTurn(t, async (req, res) => {
+    let body = ''
+    for await (const chunk of req) body += chunk
+    prompts.push(JSON.parse(JSON.parse(body).messages.at(-1).content))
+    if (prompts.length === 1) {
+      response = res
+      res.write('data: {"choices":[{"delta":{"content":"已播完。"},"finish_reason":"stop"}]}\n\n')
+    } else {
+      writeDelta(res, secondSentence)
+      finishStream(res)
+    }
+  })
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const tick = (ms: number) => { now += ms; t.mock.timers.tick(ms) }
+  const ended = once(turn.notices, 'end', { signal: AbortSignal.timeout(1500) })
+  const first = turn.start(makeEvent({ id: 'first' }))
+  await ended
+  await new Promise<void>(resolve => setImmediate(resolve))
+  const { traces } = turn.metrics
+  const ids = new Map<string, string>()
+  for (const viewer of order.split(' ')[0]) {
+    tick(1) // Keep the trace timestamp distinct from the first turn.
+    turn.window.accept(makeEvent({
+      id: viewer, uid: viewer === 'A' ? '1001' : viewer, nickname: viewer,
+      text: viewer === 'A' || (viewer === 'B' && order.endsWith('same')) ? '还有一个问题？' : '另一件事',
+    }))
+    ids.set(viewer, traces.list('recent')[0].traceId)
+  }
+  tick(delay - (ids.size - 1))
+  const remaining = Math.max(0, budgetMs.arrivalToDecision - delay)
+  assert.equal(turn.window.hasCandidates, remaining > 0)
+  assert.equal(turn.coordinator.pendingCount, remaining > 0 ? 0 : 1)
+  response.end('data: [DONE]\n\n')
+  assert.ok((await first).ok)
+  if (remaining) tick(remaining)
+  await turn.coordinator.waitForActiveTurn()
+  assert.equal(turn.coordinator.pendingCount, 0)
+  assert.equal(turn.coordinator.operatorStatus.busy, false)
+  const a = traces.read(ids.get('A')!)!
+  assert.equal(a.attempts, 0)
+  assert.ok(a.outcome)
+  if (ids.has('B')) {
+    assert.equal(prompts.length, 2)
+    const same = order.endsWith('same')
+    assert.deepEqual(prompts[1].otherViewers.map(e => e.nickname), ids.has('C') ? ['C'] : same ? [] : ['A'])
+    const idle = turn.context.assemble(makeEvent(), [], turn.coordinator.currentSettings, { proactiveTopic: '暖场' })
+    assert.deepEqual(JSON.parse(idle.at(-1)!.content).unselectedQuestions,
+      same ? undefined : [{ text: '还有一个问题？', occurrences: 1 }])
+    const pairs = turn.context.getMemorySnapshot().pairs
+    assert.deepEqual(pairs.map(p => p.eventId), ['first', 'B'])
+    assert.equal(pairs[1].nickname, 'B')
+    const b = traces.read(ids.get('B')!)!
+    assert.equal(b.outcome, 'replied')
+    assert.equal(b.attempts, 1)
+    assert.equal(a.steps.some(s => s.code === 'selected'), false)
+    assert.equal(traces.read(pairs[1].id)?.traceId, b.traceId)
+    for (const code of ['selected', 'started', 'request', 'committed']) assert.ok(b.steps.some(s => s.code === code))
+    return
+  }
+  assert.equal(prompts.length, 1)
+  assert.equal(turn.metrics.counters.get('drop.recent_viewer'), 1)
+  assert.equal(turn.metrics.counters.get('queue.discarded_inputs'), 1)
+  tick(initial.viewerCooldownMs - remaining)
+  assert.ok((await turn.start(makeEvent({ id: 'third', text: '冷却结束了' }))).ok)
+  assert.equal(prompts.length, 2)
+})
+
+for (const tail of [80, 520]) for (const { backlog, order, recent, delay, answers } of [
+  { backlog: '', order: 'CAB', recent: 'BC', delay: 0, answers: 'C' },
+  { backlog: '', order: 'AB', recent: '', delay: 9000, answers: 'B' },
+  { backlog: 'X', order: 'AB', recent: 'B', delay: 520, answers: 'X' },
+  { backlog: 'XYZ', order: 'A', recent: '', delay: 520, answers: 'ZYX' },
+])
+test('soft ranking uses original topic order after an SSE tail: ' + tail + ', waiting=' + backlog + ', order=' + order, async t => {
+  let response: ServerResponse | undefined
+  const { coordinator, start, window, context, notices } = await setupTurn(t, (req, res) => {
+    req.resume()
+    if (!response) {
+      response = res
+      res.write('data: {"choices":[{"delta":{"content":"已播完。"},"finish_reason":"stop"}]}\n\n')
+    } else {
+      writeDelta(res, secondSentence); finishStream(res)
+    }
+  })
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const tick = (ms: number) => { now += ms; t.mock.timers.tick(ms) }
+  for (const uid of recent) window.markReplied(makeEvent({ uid }))
+  tick(30_000)
+  const ended = once(notices, 'end', { signal: AbortSignal.timeout(1500) })
+  const first = start(makeEvent({ id: 'first', uid: 'A' }))
+  await ended
+  await new Promise<void>(resolve => setImmediate(resolve))
+  if (delay) await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
+  for (const uid of backlog) {
+    tick(1)
+    window.accept(makeEvent({ id: uid, uid, text: uid }))
+    tick(budgetMs.arrivalToDecision)
+  }
+  for (const uid of order) {
+    tick(1)
+    window.accept(makeEvent({ id: uid, uid, text: !delay && uid === 'B' ? 'A' : uid }))
+  }
+  tick(tail)
+  response!.end('data: [DONE]\n\n')
+  await first
+  if (delay) {
+    tick(delay - tail)
+    await coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'resume', requestId: 'r' })
+  } else if (tail < budgetMs.arrivalToDecision) tick(budgetMs.arrivalToDecision - tail)
+  for (const _ of answers) await coordinator.waitForActiveTurn()
+  assert.equal(coordinator.operatorStatus.busy, false)
+  assert.deepEqual(context.getMemorySnapshot().pairs.map(p => p.eventId), ['first', ...answers])
+})
+
+for (const tail of ['done', '401', '429', 'idle', 'idle resume']) test('priority waits for the SSE tail after playback ends: ' + tail, async t => {
   let response!: ServerResponse
   let requests = 0
   const turn = await setupTurn(t, (req, res) => {
@@ -588,15 +900,27 @@ for (const tail of ['done', '401', '429', 'idle']) test('priority waits for the 
   })
   const ended = once(turn.notices, 'end', { signal: AbortSignal.timeout(1500) })
   const settled = once(turn.notices, 'speak_done', { signal: AbortSignal.timeout(3000) })
-  const proactive = tail === 'idle'
-  turn.coordinator.schedule({
-    id: 'first', selected: makeEvent({ uid: '1001' }), others: [],
-    arrived: performance.now(), priority: proactive ? -1 : 0, proactive,
-  })
+  const proactive = tail === 'idle' || tail === 'idle resume'
+  if (proactive) {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    turn.coordinator.currentSettings.idleTalkEnabled = true
+    turn.coordinator.currentSettings.idleTalkIntervalSec = 30
+    turn.coordinator.resetIdleTimer()
+    t.mock.timers.tick(30_000)
+  } else {
+    turn.window.accept(makeEvent({ uid: '1001' }))
+    turn.window.flush()
+  }
   await ended
   await new Promise<void>(resolve => setImmediate(resolve))
+  if (tail === 'idle resume') await turn.coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
   turn.window.accept(makeEvent({ id: 'next', tags: proactive ? ['chat'] : ['sc'], uid: '2002' }))
   turn.window.flush()
+  if (tail === 'idle resume') {
+    await turn.coordinator.handleCommand({ type: 'QUEUE_CONTROL', op: 'resume', requestId: 'r' })
+    assert.equal(turn.coordinator.pendingCount, 1)
+    assert.equal(requests, 1)
+  }
   const success = tail === 'done' || proactive
   const error = success ? '' : 'data: ' + JSON.stringify({ status: Number(tail), error: { code: tail } }) + '\n\n'
   response.end(error + 'data: [DONE]\n\n')
@@ -621,6 +945,31 @@ for (const tail of ['done', '401', '429', 'idle']) test('priority waits for the 
   }
 })
 
+for (const late of [false, true]) test('auth failure never cuts off speech that took over a filler, late=' + late, async t => {
+  let response!: ServerResponse
+  const calls: string[] = []
+  const turn = await setupTurn(t, (req, res) => {
+    req.resume()
+    response = res
+    res.write('data: {"choices":[{"delta":{"content":"已播完。"},"finish_reason":"stop"}]}\n\n')
+    if (!late) failAuth()
+  }, {
+    device: {
+      ready: true, pid: 1, filler() { calls.push('filler'); return true },
+      async submit() { calls.push('submit') },
+      async end() { calls.push('end'); if (late) setImmediate(failAuth) },
+      async cutoff() { calls.push('cutoff') },
+    },
+  })
+  function failAuth() { response.end('data: {"status":401,"error":{"code":401}}\n\ndata: [DONE]\n\n') }
+  const result = await turn.start(makeEvent({ tags: ['sc'] }))
+  assert.equal(result.ok, false)
+  assert.equal(turn.coordinator.llmState, 'auth_failed')
+  assert.deepEqual(calls, ['filler', 'submit', 'end'])
+  assert.equal(turn.context.getMemorySnapshot().pairs[0].said, '已播完。')
+  assert.equal(turn.coordinator.operatorStatus.recentPaid[0].outcome, 'failed')
+})
+
 test('an interrupt during the SSE tail cancels settlement even after device end', async t => {
   const turn = await setupTurn(t, (req, res) => {
     req.resume()
@@ -634,7 +983,8 @@ test('an interrupt during the SSE tail cancels settlement even after device end'
   const done = await completion
   assert.equal(done.cancelled, true)
   assert.equal(done.ok, false)
-  assert.deepEqual(turn.deviceCalls, ['submit', 'end', 'cutoff', 'speak_done'])
+  assert.deepEqual(turn.events.flatMap(e => e.type === 'BARGE_IN' ? [e.id] : []), [done.id])
+  assert.deepEqual(turn.deviceCalls, ['submit', 'end', 'speak_done'])
   assert.equal(turn.context.getMemorySnapshot().pairs[0].ending, 'interrupted')
   assert.equal(turn.context.getMemorySnapshot().pairs[0].said, '已播完。')
 })
