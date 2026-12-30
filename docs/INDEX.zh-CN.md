@@ -15,7 +15,7 @@
 | 用 VTube Studio + Spout2 渲染和标定角色 | [VTS 桥接与 Agent 适配指南](../tools/vts-bridge/README.md) |
 | 下载语音模型、制作自己的参考音色 | [准备语音权重和参考音色](QUICKSTART.zh-CN.md#准备语音权重和参考音色) |
 | 找到弹幕、回复队列、音频与舞台代码 | [系统架构](../ARCHITECTURE.zh-CN.md) |
-| 接入本地插件，维护梗百科 | [源码自检](PLUGIN-HOOKS.zh-CN.md#从源码检查插件)和[插件协议与示例](PLUGIN-HOOKS.zh-CN.md) |
+| 接入本地插件，维护梗百科 | [英文插件入门](PLUGIN-HOOKS.en.md) · [源码自检](PLUGIN-HOOKS.zh-CN.md#从源码检查插件) · [插件协议与示例](PLUGIN-HOOKS.zh-CN.md) |
 | 通过独立进程接收 Twitch 普通聊天 | [授权、启动与离线对照](TWITCH.md#twitch-普通聊天) |
 | 排查断流、音频、延迟与回归测试 | [诊断与回归](DIAGNOSTICS.zh-CN.md) |
 | 查看后续计划和验收条件 | [公开版路线图](ROADMAP.zh-CN.md) |

@@ -4,6 +4,8 @@
 
 CueTori is an open-source virtual host for Bilibili live streams. Pin a chat message, let your language model draft a reply and hear CosyVoice3 speak it locally. You can interrupt a reply mid-sentence. CueTori tracks playback so the next turn can account for how much the audience heard.
 
+[Write your first plugin](docs/PLUGIN-HOOKS.en.md) · **Source checkout only.** Give one reply a custom topic and check what happens when you remove permission. No live account or model required.
+
 [![The built-in bird reacting to a simulated chat message during an offline rehearsal](docs/brand/rehearsal.webp)](docs/REHEARSAL.zh-CN.md#试播操作)
 
 ## Interactive test in the current source

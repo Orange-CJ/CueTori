@@ -1,6 +1,8 @@
 # 本地插件与梗百科
 
-开发插件可以从[离线检查和三个独立示例](#从源码检查插件)开始。查看[版本兼容与七种授权](#v1-兼容表)。
+[English plugin guide](PLUGIN-HOOKS.en.md) · [源码自检和三个独立示例](#从源码检查插件) · [版本兼容与七种授权](#v1-兼容表)
+
+想验证自己改过的插件，可按[英文入门](PLUGIN-HOOKS.en.md#1-make-your-own-copy)在临时目录复制资料示例，再用[真实宿主](PLUGIN-HOOKS.en.md#4-ask-the-real-host-for-your-note)对照授权、撤权和恢复。原有示例测试只加载仓内清单。
 
 ## 直接试用
 
