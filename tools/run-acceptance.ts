@@ -68,7 +68,7 @@ if (command === 'inspect' && args.includes('--extensions')) {
     ttsEngine, ttsSha256, ttsPlaybackMode, ttsBufferMarginMs, ttsLoudnessNormalize, ttsTargetRmsDbfs,
     ttsEmotionGainDb, cosyVoices, cosyBufferSeconds, cosyFirstBufferSeconds, cosyBackend, cosyDiffusionSteps,
     cosyThreads, cosyChunkTokens, voiceId, modelUrl, llmUrl, llmModel, llmDialect, llmProfile, llmKeyEnv,
-    ttsModel: resolve(source.ttsModel), cosyPrompt: resolve(source.cosyPrompt),
+    ttsModel: resolve(source.ttsModel), cosyPrompt: resolve(source.cosyPrompt), cosyPromptMode: source.cosyPromptMode,
     python: /[\\/]/u.test(source.python) ? resolve(source.python) : source.python,
     cudaBin: resolve(source.cudaBin || 'dependencies/cuda-12.8/bin'),
   }

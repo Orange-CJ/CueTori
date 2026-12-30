@@ -8,8 +8,8 @@ import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { kernelGraceMs } from '../contracts/shutdown.mjs'
 import { probeKernelHealth } from '../desktop/auth.mjs'
-import { acceptanceVoices, validateCosyVoices } from '../server/voice-config.mjs'
-import { parseConfigJson, withoutEventSources } from '../server/config-source.mjs'
+import { acceptanceVoices, defaultVoiceId, validateVoiceConfig } from '../server/voice-config.mjs'
+import { readConfigSource, withoutEventSources } from '../server/config-source.mjs'
 import { loadHardwareRoute, loadObsScene } from './hardware-config.mjs'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
@@ -93,8 +93,8 @@ const checkStop = () => {
 process.on('SIGINT', interrupt)
 process.on('SIGTERM', interrupt)
 try {
-  const configSource = parseConfigJson(await readFile(route.configPath, 'utf8'))
-  validateCosyVoices(configSource)
+  const configSource = await readConfigSource(route.configPath)
+  validateVoiceConfig(configSource)
   const scene = await loadObsScene(scenePath)
   const cover = Array.isArray(scene.sources) ? scene.sources.find(source => source.name === '刷新占位') : null
   if (!cover || !cover.settings) throw new Error('OBS scene missing 刷新占位 source')
@@ -113,7 +113,7 @@ try {
   await writeFile(profilePath, profile)
   // Local playback uses an empty replay. It needs no live channel or model endpoint.
   const keys = ['python', 'ttsEngine', 'ttsExecutable', 'ttsModel', 'ttsSha256', 'cosyPrompt',
-    'voiceId', 'cudaBin', 'ttsPlaybackMode', 'cosyBufferSeconds', 'cosyFirstBufferSeconds',
+    'cosyPromptMode', 'voiceId', 'cudaBin', 'ttsPlaybackMode', 'cosyBufferSeconds', 'cosyFirstBufferSeconds',
     'cosyBackend', 'cosyDiffusionSteps', 'cosyThreads', 'cosyChunkTokens',
     'ttsBufferMarginMs', 'ttsLoudnessNormalize', 'ttsTargetRmsDbfs', 'ttsEmotionGainDb',
     'fillerFiles', 'modelUrl']
@@ -123,7 +123,7 @@ try {
   candidate.room = ''
   candidate.device = route.device
   const settings = JSON.parse(await readFile('runtime/settings.json', 'utf8'))
-  if (![candidate.voiceId, ...(candidate.cosyVoices ?? []).map(voice => voice.id)].includes(settings.voice)) {
+  if (![candidate.voiceId ?? defaultVoiceId, ...(candidate.cosyVoices ?? []).map(voice => voice.id)].includes(settings.voice)) {
     throw new Error('Current voice missing from acceptance config')
   }
   await writeFile(join(directory, 'candidate.json'), JSON.stringify(candidate, null, 2), { flag: 'wx' })

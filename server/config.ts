@@ -5,13 +5,13 @@ import { createServer } from 'node:net'
 import { delimiter, relative, resolve } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
-import { emotionTags, initial, llmUrl as defaultLlmUrl, modelId as defaultModelId } from '../contracts/index'
+import { initial, llmUrl as defaultLlmUrl, modelId as defaultModelId } from '../contracts/index'
 import type { EmotionTag, LiveDanmakuSource, Settings, KernelTuning, StageSync } from '../contracts/index'
 import { findCudaDirectory, parsePort, portableDataDir, readConfigSource, resolveBlivechatPort, usesBlivechat } from './config-source.mjs'
 import { DEFAULT_EMOTION_GAIN_DB, DEFAULT_TARGET_RMS_DBFS } from './LoudnessNormalizer'
 import { llmKeyEnv, type LlmConfig } from './LlmEndpoint'
 import { DEFAULT_PERSONA } from './defaultPersona'
-import { defaultVoiceId, validateCosyVoices } from './voice-config.mjs'
+import { defaultCosyBufferSeconds, defaultVoiceId, validateVoiceConfig } from './voice-config.mjs'
 
 interface CosyReference {
   prompt: string
@@ -23,8 +23,6 @@ interface CosyVoiceProfile extends CosyReference {
   id: string
   emotions?: Partial<Record<EmotionTag, CosyReference>>
 }
-
-const cosyEmotionTags = new Set<string>(emotionTags)
 
 export interface Config extends LlmConfig {
   ttsEngine: 'cosy'
@@ -91,7 +89,7 @@ const configDefaults: Omit<Config, 'port' | 'blivechatPort'> = {
   ttsEngine: 'cosy',
   cosyPrompt: voiceDir + 'reference.gguf',
   cosyPromptMode: 'original',
-  cosyBufferSeconds: 3,
+  cosyBufferSeconds: defaultCosyBufferSeconds,
   cosyFirstBufferSeconds: 0.5,
   cosyBackend: 'CUDA0',
   cosyDiffusionSteps: 10,
@@ -161,12 +159,7 @@ export async function loadConfig(localPath?: string, portOverride?: number, requ
 export async function validateConfig(
   local: Awaited<ReturnType<typeof readConfigSource>>, portOverride?: number, requested?: LiveDanmakuSource
 ): Promise<Config> {
-  if ('ttsEngine' in local && local.ttsEngine !== undefined && local.ttsEngine !== 'cosy') {
-    throw new Error('config.ttsEngine must be cosy (vox has been removed)')
-  }
-  if ('ttsDspEnabled' in local && local.ttsDspEnabled === true) {
-    throw new Error('config.ttsDspEnabled is not supported with CosyVoice')
-  }
+  validateVoiceConfig(local)
   const port = portOverride === undefined ? local.port : parsePort(portOverride)
   const c: Config = {
     ...structuredClone(configDefaults), ...local, port, ttsEngine: 'cosy',
@@ -207,87 +200,21 @@ export async function validateConfig(
     throw new Error('config.blivechatConfig must be string')
   if (c.blivechatExecutable !== undefined && typeof c.blivechatExecutable !== 'string')
     throw new Error('config.blivechatExecutable must be string')
-  if (c.cudaBin !== undefined && typeof c.cudaBin !== 'string') throw new Error('config.cudaBin must be string')
   if (typeof c.viewerProfilesEnabled !== 'boolean') throw new Error('config.viewerProfilesEnabled must be boolean')
   if (!Number.isSafeInteger(c.viewerProfileTtlDays) || c.viewerProfileTtlDays < 1)
     throw new Error('config.viewerProfileTtlDays must be a positive integer')
-  if (!Number.isFinite(c.cosyBufferSeconds) || c.cosyBufferSeconds < 1 || c.cosyBufferSeconds > 5)
-    throw new Error('config.cosyBufferSeconds invalid')
-  if (
-    typeof c.cosyFirstBufferSeconds !== 'number' ||
-    !Number.isFinite(c.cosyFirstBufferSeconds) ||
-    c.cosyFirstBufferSeconds < 0.16 ||
-    c.cosyFirstBufferSeconds > 5
-  )
-    throw new Error('config.cosyFirstBufferSeconds invalid')
-  if (c.cosyFirstBufferSeconds > c.cosyBufferSeconds)
-    throw new Error('config.cosyFirstBufferSeconds cannot exceed config.cosyBufferSeconds')
-  if (typeof c.cosyBackend !== 'string' || !/^[A-Za-z0-9_.:-]{2,32}$/u.test(c.cosyBackend))
-    throw new Error('config.cosyBackend invalid')
-  if (!Number.isInteger(c.cosyDiffusionSteps) || c.cosyDiffusionSteps < 1 || c.cosyDiffusionSteps > 50)
-    throw new Error('config.cosyDiffusionSteps invalid')
-  if (!Number.isInteger(c.cosyThreads) || c.cosyThreads < 0 || c.cosyThreads > 64)
-    throw new Error('config.cosyThreads invalid')
-  if (!Number.isInteger(c.cosyChunkTokens) || c.cosyChunkTokens < 5 || c.cosyChunkTokens > 100)
-    throw new Error('config.cosyChunkTokens invalid')
-  if (typeof c.cosyPrompt !== 'string' || !c.cosyPrompt.trim())
-    throw new Error('config.cosyPrompt invalid')
-  if (c.cosyPromptMode !== 'original' && c.cosyPromptMode !== 'mandarin')
-    throw new Error('config.cosyPromptMode invalid')
-  for (const key of [
-    'ttsExecutable',
-    'ttsModel',
-    'ttsSha256',
-    'voiceId',
-    'python',
-    'persona',
-    'room',
-    'modelUrl',
-  ] as const)
+  for (const key of ['persona', 'room', 'modelUrl'] as const)
     if (typeof c[key] !== 'string') throw new Error(`config.${key} must be string`)
   c.ttsSha256 = c.ttsSha256.trim().toLowerCase()
-  if (!/^[0-9a-f]{64}$/u.test(c.ttsSha256))
-    throw new Error('config.ttsSha256 must be a 64-digit SHA-256 hex digest')
   if (c.modelUrl && decodeStageModelPath(c.modelUrl) === null) throw new Error('config.modelUrl invalid')
   c.persona = upgradeLegacyPersona(c.persona)
   if (c.room !== '' && !/^[1-9]\d{0,14}$/u.test(c.room)) {
     throw new Error('config.room must be empty or a positive integer room ID')
   }
-  validateCosyVoices(c)
-  if (!['stream', 'sentence', 'adaptive'].includes(c.ttsPlaybackMode))
-    throw new Error('config.ttsPlaybackMode invalid')
-  if (!Number.isFinite(c.ttsBufferMarginMs) || c.ttsBufferMarginMs < 0 || c.ttsBufferMarginMs > 5000)
-    throw new Error('config.ttsBufferMarginMs invalid')
   c.ttsLoudnessNormalize ??= configDefaults.ttsLoudnessNormalize
   c.ttsTargetRmsDbfs ??= configDefaults.ttsTargetRmsDbfs
-  if (typeof c.ttsLoudnessNormalize !== 'boolean')
-    throw new Error('config.ttsLoudnessNormalize must be boolean')
-  if (
-    typeof c.ttsTargetRmsDbfs !== 'number' ||
-    !Number.isFinite(c.ttsTargetRmsDbfs) ||
-    c.ttsTargetRmsDbfs < -40 ||
-    c.ttsTargetRmsDbfs > -12
-  )
-    throw new Error('config.ttsTargetRmsDbfs invalid')
-  const rawEmotionGainDb = local.ttsEmotionGainDb
-  if (rawEmotionGainDb !== undefined) {
-    if (
-      rawEmotionGainDb === null ||
-      typeof rawEmotionGainDb !== 'object' ||
-      Array.isArray(rawEmotionGainDb) ||
-      Object.entries(rawEmotionGainDb).some(
-        ([tag, gain]) =>
-          !cosyEmotionTags.has(tag) || typeof gain !== 'number' || !Number.isFinite(gain) || gain < -12 || gain > 12
-      )
-    ) {
-      throw new Error('config.ttsEmotionGainDb invalid')
-    }
-  }
-  c.ttsEmotionGainDb = {
-    ...DEFAULT_EMOTION_GAIN_DB,
-    ...(rawEmotionGainDb as Partial<Record<EmotionTag, number>> | undefined),
-  }
-  for (const key of ['mentions', 'keywords', 'fillerFiles', 'blockedWords', 'idleTopics'] as const)
+  c.ttsEmotionGainDb = { ...DEFAULT_EMOTION_GAIN_DB, ...c.ttsEmotionGainDb }
+  for (const key of ['mentions', 'keywords', 'blockedWords', 'idleTopics'] as const)
     if (!Array.isArray(c[key]) || c[key].some(x => typeof x !== 'string'))
       throw new Error(`config.${key} invalid`)
   for (const key of ['mentions', 'keywords'] as const) c[key] = c[key].filter(word => word.trim())

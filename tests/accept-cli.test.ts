@@ -154,7 +154,7 @@ test('prepare copies only voice reference fields and never overwrites the output
   const file = join(root, 'source.json')
   const out = join(root, 'candidate.json')
   const happy = { prompt: 'happy.gguf', instruction: 'smile', gainDb: 2, note: 'private-marker' }
-  await writeFile(file, JSON.stringify({ room: '123', cosyVoices: [
+  await writeFile(file, JSON.stringify({ room: '123', cosyPromptMode: 'mandarin', cosyVoices: [
     { id: 'alternate', prompt: 'voice.gguf', instruction: 'read', note: 'private-marker', emotions: { happy } },
   ] }))
   const prepare = () => childProcess.spawnSync(process.execPath, ['--import', 'tsx', 'tools/run-acceptance.ts',
@@ -167,6 +167,7 @@ test('prepare copies only voice reference fields and never overwrites the output
   const config = await loadConfig(out)
   assert.equal(config.device, 0)
   assert.equal(config.room, '')
+  assert.equal(config.cosyPromptMode, 'mandarin')
   assert.deepEqual(config.cosyVoices?.[0].emotions?.happy,
     { prompt: resolve('happy.gguf'), instruction: 'smile', gainDb: 2 })
   assert.match(prepare().stderr, /EEXIST/)
@@ -273,7 +274,7 @@ test('D02 hardware session reports failed scene restore, still restores the prof
   await writeFile(join(root, 'runtime/settings.json'), JSON.stringify({
     voice: 'second', idleTalkEnabled: true, revision: 9, persona: 'private-marker', mood_baseline: { valence: 1, arousal: 1 },
   }))
-  const source = { voiceId: 'test', python: 'custom-python', mentions: ['private-marker'], ttsModel: 'fixture.gguf',
+  const source = { voiceId: 'test', cosyPromptMode: 'mandarin', python: 'custom-python', mentions: ['private-marker'], ttsModel: 'fixture.gguf',
     ttsSha256: 'b'.repeat(64), cosyPrompt: 'reference.gguf', llmUrl: 'https://example.invalid/?key=private-marker',
     room: '123', device: 9, cosyVoices: [{ id: 'second', prompt: 'alt.gguf', instruction: 'read', note: 'private-marker' }] }
   await writeFile(join(root, 'config.local.json'), JSON.stringify(source))
@@ -298,6 +299,7 @@ test('D02 hardware session reports failed scene restore, still restores the prof
   assert.equal(candidate.ttsModel, source.ttsModel)
   assert.equal(candidate.ttsSha256, source.ttsSha256)
   assert.equal(candidate.cosyPrompt, source.cosyPrompt)
+  assert.equal(candidate.cosyPromptMode, source.cosyPromptMode)
   assert.deepEqual(candidate.cosyVoices, [{ id: 'second', prompt: 'alt.gguf', instruction: 'read' }])
   const state = join(root, logFailure, 'state')
   assert.doesNotMatch(await readFile(join(state, 'settings.json'), 'utf8'), /private-marker/)
@@ -309,19 +311,38 @@ test('D02 hardware session reports failed scene restore, still restores the prof
 
   // Reject invalid raw profiles before the allowlist can turn them into valid-looking copies.
   const voice = source.cosyVoices[0]
-  const invalid = [null, [{ ...voice, emotions: [] }], [{ ...voice, emotions: true }]]
-  for (const [index, cosyVoices] of invalid.entries()) {
-    const path = join(root, 'config.local.json')
-    await writeFile(path, JSON.stringify({ ...source, cosyVoices }))
-    await assert.rejects(loadConfig(path), /config\.cosyVoices/)
-    const run = session + '-invalid-' + index
+  const invalid = [
+    { cosyVoices: null }, { cosyVoices: [{ ...voice, emotions: [] }] },
+    { cosyVoices: [{ ...voice, emotions: true }] }, { ttsDspEnabled: true }, { cosyPromptMode: 'unknown' },
+    { cosyThreads: '1e309' }, { ttsTargetRmsDbfs: '1e309' }, { ttsLoudnessNormalize: '1e309' },
+    { cosyFirstBufferSeconds: 4 }, { ttsEmotionGainDb: { happy: 1, note: 'private-marker' } },
+  ]
+  const path = join(root, 'config.local.json')
+  const generate = async (suffix: string) => {
+    const run = session + suffix
     await mkdir(join(root, run, 'kernel.log'), { recursive: true })
-    const rejected = childProcess.spawnSync(process.execPath, ['tools/hardware-session.mjs', run],
+    const result = childProcess.spawnSync(process.execPath, ['tools/hardware-session.mjs', run],
       { cwd: root, env, windowsHide: true, timeout: 5000, encoding: 'utf8' })
-    assert.equal(rejected.status, 1)
-    assert.match(rejected.stderr, /config\.cosyVoices/)
-    await assert.rejects(stat(join(root, run, 'candidate.json')), { code: 'ENOENT' })
+    assert.equal(result.status, 1)
+    return { error: result.stderr, file: join(root, run, 'candidate.json') }
   }
+  for (const [index, patch] of invalid.entries()) {
+    const reason = new RegExp('config\\.' + Object.keys(patch)[0])
+    // Keep the overflowing JSON number intact. JSON.stringify(Infinity) would write null.
+    await writeFile(path, JSON.stringify({ ...source, ...patch }).replace('"1e309"', '1e309'))
+    await assert.rejects(loadConfig(path), reason)
+    const rejected = await generate('-invalid-' + index)
+    assert.match(rejected.error, reason)
+    await assert.rejects(stat(rejected.file), { code: 'ENOENT' })
+  }
+  const settings = join(root, 'runtime/settings.json')
+  const original = await readFile(settings)
+  await writeFile(settings, JSON.stringify({ voice: 'bench' }))
+  await writeFile(path, JSON.stringify({ ...source, voiceId: undefined, ttsDspEnabled: false }))
+  const implicit = await generate('-implicit')
+  assert.match(implicit.error, /kernel\.log/)
+  assert.equal((await loadConfig(implicit.file)).voiceId, 'bench')
+  await writeFile(settings, original)
   await writeFile(join(root, 'config.local.json'), JSON.stringify(source))
 
   const occupied = session + '-occupied'
