@@ -104,14 +104,27 @@ test('source launcher hides event bindings from the build and restores them for 
     const keys = ${JSON.stringify(keys)}
     console.log(process.argv[2] ?? (process.argv[1] ? 'desktop' : 'preflight'), keys.filter(k => k in process.env).length)
   `)
-  const result = spawnSync('cmd.exe', ['/d', '/c', 'launch.cmd'], {
+  const launch = (...args: string[]) => spawnSync('cmd.exe', ['/d', '/c', 'launch.cmd', ...args], {
     cwd: dir, windowsHide: true, encoding: 'utf8', timeout: 10000, input: '',
     env: { SystemRoot: process.env.SystemRoot, PATH: process.env.PATH, PATHEXT: process.env.PATHEXT,
       NODE_EXE: process.execPath, ELECTRON_OVERRIDE_DIST_PATH: dir, NODE_OPTIONS: '--import=./desktop/main.mjs',
       ...Object.fromEntries(keys.map(key => [key, 'fixture'])) },
   })
+  const result = launch()
   assert.equal(result.status, 0, result.stderr)
   assert.match(result.stdout, /preflight 0.*build 0\r?\ndesktop 3/s)
+
+  await writeFile(join(dir, 'config.local.json'), '{')
+  for (const flag of ['--playground', '--no-kernel']) {
+    const isolated = launch(flag)
+    assert.equal(isolated.status, 0, isolated.stderr)
+    assert.ok(isolated.stdout.includes(flag + ' 3'), isolated.stdout)
+  }
+  for (const args of [[], ['--playground', '--config=x']]) {
+    const rejected = launch(...args)
+    assert.equal(rejected.status, 1, rejected.stderr)
+    assert.doesNotMatch(rejected.stdout, /build 0|desktop 3/)
+  }
 })
 
 test('only an omitted --config tolerates a missing config.local.json in desktop and kernel', async t => {

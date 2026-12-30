@@ -189,7 +189,7 @@ powershell -NoProfile -File tools/start.ps1
 
 操作台的「诊断」页可按轮查看最近 100 轮首声耗时、各阶段样本数和 P50/P95，也可检查语音进程、设备、弹幕、记忆写入与舞台状态。首声时间来自设备预计起播回报。OBS 数量仅表示页面连接，首帧需另验。详见[诊断页读法](DIAGNOSTICS.zh-CN.md#如何读诊断页)。
 
-`启动桌面.cmd` 在拉起内核前会读取 `--config`（默认 `config.local.json`）。若仍含 `ttsEngine: "vox"` 或 `ttsDspEnabled: true`，会直接提示并退出。其他已移除的 Vox/DSP 遗留字段会被忽略。
+`启动桌面.cmd` 在托管启动前预检 `--config`（默认 `config.local.json`）。`--playground` 和 `--no-kernel` 跳过这次预检，后者进入桌面程序后仍会读取连接配置。若仍含 `ttsEngine: "vox"` 或 `ttsDspEnabled: true`，会直接提示并退出。其他已移除的 Vox/DSP 遗留字段会被忽略。
 
 内核、桌面、`accept.mjs` 的 `dev`、`record`、`replay`、`tts` 以及 `prepare-assets.mjs` 的带值参数都支持 `--参数 值` 和 `--参数=值`。未知、重复或缺值的参数会报错。`--input` 只用于回放，不能和直播源或 `--record` 同用。导入表情映射时须同时指定 `--model-dir`。
 

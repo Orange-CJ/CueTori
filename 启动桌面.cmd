@@ -24,7 +24,7 @@ if errorlevel 1 (
 
 rem 2026-11-25: TTS is CosyVoice3-only. Fail fast on removed Vox/DSP configuration.
 rem The kernel still performs the authoritative validation; this is only an early, readable error.
-"%NODE_BIN%" --input-type=module -e "import { parseDesktopArgs } from './desktop/cli.mjs';import { readConfigSource } from './server/config-source.mjs';try{const {noKernel,configPath}=parseDesktopArgs(process.argv.slice(1));if(!noKernel){const c=await readConfigSource(configPath);if(c.ttsEngine!==undefined&&c.ttsEngine!=='cosy')throw new Error('TTS 已收口为 CosyVoice3；请删除 ttsEngine='+c.ttsEngine+'，请参考 config.example.json。');if(c.ttsDspEnabled===true)throw new Error('Vox DSP 入口已移除；请删除 ttsDspEnabled=true。')}}catch(e){console.error('[ERROR] '+e.message);process.exit(20)}" -- %*
+"%NODE_BIN%" --input-type=module -e "import { parseDesktopArgs } from './desktop/cli.mjs';import { readConfigSource } from './server/config-source.mjs';try{const {noKernel,configPath,playground}=parseDesktopArgs(process.argv.slice(1));if(!noKernel&&!playground){const c=await readConfigSource(configPath);if(c.ttsEngine!==undefined&&c.ttsEngine!=='cosy')throw new Error('TTS 已收口为 CosyVoice3；请删除 ttsEngine='+c.ttsEngine+'，请参考 config.example.json。');if(c.ttsDspEnabled===true)throw new Error('Vox DSP 入口已移除；请删除 ttsDspEnabled=true。')}}catch(e){console.error('[ERROR] '+e.message);process.exit(20)}" -- %*
 if errorlevel 1 (
   pause
   exit /b 1
