@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import childProcess, { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { EventEmitter, once } from 'node:events'
 import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
@@ -12,7 +13,7 @@ import { defaults, loadConfig, readPersistedSettings } from '../server/config'
 import { decodeControl } from '../server/transport/control'
 import { parseLaunchArgs, parseSpeakArgs } from '../server/config-source.mjs'
 import { attachChildSignals, isMainModule, runAcceptance } from '../tools/accept.mjs'
-import { loadHardwareRoute, loadObsScene } from '../tools/hardware-config.mjs'
+import { hardwareVoice, loadHardwareRoute, loadObsScene } from '../tools/hardware-config.mjs'
 
 test('accept entrypoint matches Windows paths regardless of casing', () => {
   const moduleUrl = 'file:///C:/Repo/tools/accept.mjs'
@@ -200,7 +201,9 @@ test('hardware acceptance requires a named audio endpoint and reads the isolated
   await writeFile(scene, '{"name":""}')
   await assert.rejects(loadObsScene(scene), /collection name/)
   await writeFile(scene, '\uFEFF{"name":"独立场景"}')
-  assert.equal((await loadObsScene(scene)).name, '独立场景')
+  await assert.rejects(loadObsScene(scene, ''), /ACCEPTANCE_COLLECTION/)
+  await assert.rejects(loadObsScene(scene, '另一集合'), /ACCEPTANCE_COLLECTION/)
+  assert.equal((await loadObsScene(scene, '独立场景')).name, '独立场景')
 })
 
 test('D02 hardware session reports failed scene restore, still restores the profile and records hashes', async t => {
@@ -208,17 +211,33 @@ test('D02 hardware session reports failed scene restore, still restores the prof
   t.after(() => rm(root, { recursive: true, force: true }))
   const env = { ...process.env }
   for (const key of Object.keys(env)) if (/^LIVE2D_ACCEPTANCE_/iu.test(key)) delete env[key]
-  const session = 'artifacts/acceptance/fixture'
-  const base = 'dependencies/obs-isolated/config/obs-studio/basic'
+  const sandbox = 'artifacts/acceptance/run-123456abcdef'
+  const session = sandbox + '/evidence/fixture'
+  const obs = sandbox + '/scratch/obs'
+  const base = obs + '/config/obs-studio/basic'
   const scene = base + '/scenes/isolated.json'
+  const ini = obs + '/config/obs-studio/user.ini'
+  const worker = 'build/cosy-native/bin/cosy-worker.exe'
+  const manifest = { version: 1, files: { [worker]: createHash('sha256').update('').digest('hex') } }
+  Object.assign(env, {
+    LIVE2D_ACCEPTANCE_OBS: obs, LIVE2D_ACCEPTANCE_EVIDENCE: sandbox + '/evidence',
+    LIVE2D_ACCEPTANCE_COLLECTION: '独立场景', LIVE2D_ACCEPTANCE_MANIFEST: join(root, 'manifest.json'),
+    NODE_OPTIONS: '--import=./device.mjs',
+  })
   const profile = base + '/profiles/未命名/basic.ini'
   const files: Record<string, string> = {
-    [scene]: JSON.stringify({ name: '独立场景', sources: [{ name: '刷新占位', settings: {} }] }),
+    [ini]: '[General]\nFirstRun=true\nConfirmOnExit=false\n[Basic]\nProfile=未命名\nProfileDir=未命名\n' +
+      'SceneCollection=独立场景\nSceneCollectionFile=isolated.json\n',
+    [scene]: JSON.stringify({ name: '独立场景', sources: [{ id: 'image_source', name: '刷新占位', settings: {} },
+      { id: 'browser_source', settings: { url: 'http://127.0.0.1:8789/?mode=obs&demo=1&subtitle=1' } }] }),
     [profile]: 'FilePath=original',
+    'manifest.json': JSON.stringify(manifest),
+    'dependencies/obs-isolated/config/obs-studio/basic/scenes/isolated.json': '{}',
     'artifacts/recordings/obs-hold.png': '',
-    'config.local.json': '\uFEFF{"voiceId":"test"}',
+    'config.local.json': '\uFEFF' + JSON.stringify({ voiceId: 'test', python: 'test-python',
+      ttsModel: 'model.gguf', ttsSha256: 'b'.repeat(64), cosyPrompt: 'reference.gguf' }),
     'configs/obs-route.local.json': '{"device":7,"deviceName":"隔离输出"}',
-    'runtime/settings.json': '{"voice":"missing"}',
+    'runtime/settings.json': '{"voice":"test"}',
     'runtime/stage-state.json': '{}',
     'build/cosy-native/bin/cosy-worker.exe': '',
   }
@@ -228,7 +247,25 @@ test('D02 hardware session reports failed scene restore, still restores the prof
   }
   await mkdir(join(root, 'tools'))
   await copyFile('tools/hardware-session.mjs', join(root, 'tools/hardware-session.mjs'))
-  await copyFile('tools/hardware-config.mjs', join(root, 'tools/hardware-config.mjs'))
+  for (const file of ['hardware-config', 'hardware-exercise', 'hardware-cdp'])
+    await copyFile('tools/' + file + '.mjs', join(root, 'tools/' + file + '.mjs'))
+  await writeFile(join(root, 'device.mjs'), `
+    import cp from 'node:child_process'
+    import net from 'node:net'
+    import { EventEmitter } from 'node:events'
+    import { syncBuiltinESMExports } from 'node:module'
+    const run = cp.execFileSync
+    cp.execFileSync = (bin, args, options) => {
+      if (bin === process.execPath) return run(bin, args, options)
+      if (!['custom-python', 'test-python'].includes(bin) || args[0] !== '-c' || args[2] !== '7')
+        throw new Error('Unexpected device query')
+      return JSON.stringify([{ index: 7, name: '隔离输出', hostapi: 2, max_output_channels: 2 }, 'Windows WASAPI'])
+    }
+    net.createServer = () => Object.assign(new EventEmitter(), {
+      listen() { queueMicrotask(() => this.emit('listening')); return this }, close(done) { done() },
+    })
+    syncBuiltinESMExports()
+  `)
   await mkdir(join(root, 'server'))
   await copyFile('server/config-source.mjs', join(root, 'server/config-source.mjs'))
   await copyFile('server/voice-config.mjs', join(root, 'server/voice-config.mjs'))
@@ -250,13 +287,21 @@ test('D02 hardware session reports failed scene restore, still restores the prof
     }
     syncBuiltinESMExports()
   `)
+  for (const outside of [sandbox + '/scratch/lost', 'artifacts/acceptance/run-000000000000/evidence/other']) {
+    const rejected = childProcess.spawnSync(process.execPath, ['tools/hardware-session.mjs', outside],
+      { cwd: root, env, windowsHide: true, timeout: 5000, encoding: 'utf8' })
+    assert.equal(rejected.status, 1)
+    assert.match(rejected.stderr, /evidence directory/)
+    await assert.rejects(stat(join(root, outside)), { code: 'ENOENT' })
+  }
+  await mkdir(join(root, session, 'kernel.log'), { recursive: true })
   const child = spawn(process.execPath, ['--import', './fail-scene.mjs', 'tools/hardware-session.mjs', session],
     { cwd: root, windowsHide: true, env })
   let stderr = ''
   child.stderr.setEncoding('utf8').on('data', text => { stderr += text })
   const [code] = await once(child, 'close')
   assert.equal(code, 1)
-  assert.match(stderr, /Current voice missing/)
+  assert.match(stderr, /kernel\.log/)
   assert.match(stderr, /OBS restore failed/)
   assert.match(stderr, /Protected file changed/)
   const before = JSON.parse(await readFile(join(root, session, 'protected-before.json'), 'utf8'))
@@ -342,8 +387,42 @@ test('D02 hardware session reports failed scene restore, still restores the prof
   const implicit = await generate('-implicit')
   assert.match(implicit.error, /kernel\.log/)
   assert.equal((await loadConfig(implicit.file)).voiceId, 'bench')
+  const legacy = { revision: 2, mood_baseline: { valence: 0, arousal: 0.2 }, idleTalkEnabled: false }
+  await writeFile(settings, JSON.stringify(legacy))
+  for (const voiceId of [undefined, 'test']) {
+    await writeFile(path, JSON.stringify({ ...source, voiceId }))
+    const run = await generate('-legacy-' + (voiceId ?? 'bench'))
+    assert.match(run.error, /kernel\.log/)
+    const base = defaults(await loadConfig(run.file))
+    const saved = await readPersistedSettings(join(root, 'runtime'), base, decodeControl)
+    const active = await readPersistedSettings(join(dirname(run.file), 'state'), base, decodeControl)
+    assert.equal(saved.settings.voice, voiceId ?? 'bench')
+    assert.equal(active.settings.voice, saved.settings.voice)
+    assert.equal(hardwareVoice(JSON.parse(await readFile(run.file, 'utf8')), legacy), saved.settings.voice)
+    assert.equal(await readFile(settings, 'utf8'), JSON.stringify(legacy))
+  }
+  for (const voice of ['unknown', '', null, 7]) {
+    await writeFile(settings, JSON.stringify({ ...legacy, voice }))
+    const rejected = await generate('-bad-voice-' + voice)
+    assert.match(rejected.error, /Current voice missing/)
+    await assert.rejects(stat(rejected.file), { code: 'ENOENT' })
+  }
   await writeFile(settings, original)
   await writeFile(join(root, 'config.local.json'), JSON.stringify(source))
+
+  for (const [file, wrong, reason] of [
+    [scene, files[scene].replace('独立场景', '旧场景'), /ACCEPTANCE_COLLECTION/],
+    [ini, files[ini].replace('isolated.json', 'wrong.json'), /collection file/],
+    [scene, files[scene].replace('8789', '8787'), /browser URL/],
+    [worker, 'other worker', /worker or manifest/],
+    ['configs/obs-route.local.json', '{"device":7,"deviceName":"其他输出"}', /WASAPI output/],
+  ] as const) {
+    await writeFile(join(root, file), wrong)
+    const failed = await generate('-preflight-' + reason.source.split(' ')[0])
+    assert.match(failed.error, reason)
+    await assert.rejects(stat(failed.file), { code: 'ENOENT' })
+    await writeFile(join(root, file), files[file])
+  }
 
   const occupied = session + '-occupied'
   await mkdir(join(root, occupied, 'kernel.log'), { recursive: true })
@@ -369,7 +448,8 @@ test('D02 hardware session reports failed scene restore, still restores the prof
     import cp from 'node:child_process'
     import { syncBuiltinESMExports } from 'node:module'
     cp.spawn = (bin, args, options) => {
-      if (!args.includes('server/main.ts')) throw new Error('unexpected launch')
+      if (!args.includes('server/main.ts') || args[args.indexOf('--manifest') + 1] !== process.env.LIVE2D_ACCEPTANCE_MANIFEST)
+        throw new Error('unexpected launch')
       cp.execFileSync(bin, ['--import', ${JSON.stringify(pathToFileURL(resolve('node_modules/tsx/dist/loader.mjs')).href)}, 'probe-kernel.mjs'], options)
       throw new Error('kernel environment verified')
     }
