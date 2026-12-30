@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import childProcess, { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { EventEmitter, once } from 'node:events'
-import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -210,8 +210,10 @@ test('hardware acceptance requires a named audio endpoint and reads the isolated
 })
 
 test('D02 hardware session reports failed scene restore, still restores the profile and records hashes', async t => {
-  const root = await mkdtemp(join(tmpdir(), 'vtuber-obs-restore-'))
-  t.after(() => rm(root, { recursive: true, force: true }))
+  const temp = await mkdtemp(join(tmpdir(), 'vtuber-obs-restore-'))
+  t.after(() => rm(temp, { recursive: true, force: true }))
+  // Windows CI can expose TEMP as an 8.3 alias that the session's redirect check rejects.
+  const root = await realpath(temp)
   const env = { ...process.env }
   for (const key of Object.keys(env)) if (/^LIVE2D_ACCEPTANCE_/iu.test(key)) delete env[key]
   const sandbox = 'artifacts/acceptance/run-123456abcdef'
