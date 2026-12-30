@@ -7,7 +7,7 @@ import { randomBytes } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { initial, llmUrl as defaultLlmUrl, modelId as defaultModelId } from '../contracts/index'
 import type { EmotionTag, LiveDanmakuSource, Settings, KernelTuning, StageSync } from '../contracts/index'
-import { findCudaDirectory, parsePort, portableDataDir, readConfigSource, resolveBlivechatPort, usesBlivechat } from './config-source.mjs'
+import { findCudaDirectory, isReaderCredential, parsePort, portableDataDir, readConfigSource, resolveBlivechatPort, usesBlivechat } from './config-source.mjs'
 import { DEFAULT_EMOTION_GAIN_DB, DEFAULT_TARGET_RMS_DBFS } from './LoudnessNormalizer'
 import { llmKeyEnv, type LlmConfig } from './LlmEndpoint'
 import { DEFAULT_PERSONA } from './defaultPersona'
@@ -145,7 +145,7 @@ export async function loadDotEnv(filePath = portableDataDir ? resolve(portableDa
       continue
     }
     const [, key, raw] = assignment
-    if (process.env[key] !== undefined) continue
+    if (isReaderCredential(key) || process.env[key] !== undefined) continue
     // Only a whitespace-separated # starts a comment. Preserve literal hashes in credentials.
     const quoted = /^(["'])(.*?)\1(?:\s+#.*)?$/u.exec(raw.trim())
     process.env[key] = quoted ? quoted[2] : raw.replace(/\s#.*$/u, '').trim()

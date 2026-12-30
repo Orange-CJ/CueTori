@@ -12,9 +12,19 @@ export const portableDataDir = process.versions.electron &&
 export const defaultConfigPath = join(portableDataDir ?? '', 'config.local.json')
 export const modelImportLock = '.prepare-assets-lock'
 
+// Only the standalone reader needs these, even when launching a live kernel.
+/** @param {string} key */
+export const isReaderCredential = key => /^(TWITCH_ACCESS_TOKEN|CUETORI_EVENT_TOKEN)$/i.test(key)
+
+/** @param {NodeJS.ProcessEnv} env */
+export function stripReaderCredentials(env) {
+  for (const key of Object.keys(env)) if (isReaderCredential(key)) delete env[key]
+  return env
+}
+
 // Only the live kernel needs the HTTP ingress credentials and room bindings.
 export function withoutEventSources(base = process.env) {
-  const env = { ...base }
+  const env = stripReaderCredentials({ ...base })
   for (const key of Object.keys(env))
     if (/^VTUBER_EVENT_(TOKENS|TOKENS_V2|SOURCES_V2)$/i.test(key)) delete env[key]
   return env

@@ -26,18 +26,20 @@ test('B12 original wrapper argv interception verifies record/replay isolation an
   const calls: string[][] = []
   const originalEnv = process.env
   const keys = ['VTUBER_EVENT_TOKENS', 'VTUBER_EVENT_TOKENS_V2', 'VTUBER_EVENT_SOURCES_V2']
+  const readerKeys = ['Twitch_Access_Token', 'CUETORI_EVENT_TOKEN']
   const inherited: number[] = []
   const signals = ['SIGINT', 'SIGTERM'] as const
   const originalListeners = signals.map(signal => process.listeners(signal))
   childProcess.spawn = ((_bin: string, args: string[], options: { env: NodeJS.ProcessEnv }) => {
     calls.push(args)
     const env = options.env ?? process.env
+    assert.deepEqual(readerKeys.filter(key => key in env), [])
     inherited.push(keys.filter(key => env[key] === 'fixture').length)
     return new EventEmitter()
   }) as typeof childProcess.spawn
   syncBuiltinESMExports()
   try {
-    process.env = { ...originalEnv, ...Object.fromEntries(keys.map(key => [key, 'fixture'])) }
+    process.env = { ...originalEnv, ...Object.fromEntries([...keys, ...readerKeys].map(key => [key, 'fixture'])) }
     runAcceptance(['record', '--out', 'fixture.jsonl', '--config', 'isolated.json', '--runtime-dir', 'isolated-state'])
     runAcceptance(['replay', '--input', 'fixture.jsonl', '--config', 'isolated.json', '--runtime-dir', 'isolated-state'])
     assert.deepEqual(calls.map(args => args.slice(3)), [
@@ -62,6 +64,7 @@ test('B12 original wrapper argv interception verifies record/replay isolation an
     runAcceptance(['dev', '--input', 'fixture.jsonl'])
     runAcceptance(['doctor'])
     assert.deepEqual(inherited, [3, 0, 3, 0, 0, 3, 0, 0])
+    assert.ok(readerKeys.every(key => process.env[key] === 'fixture'))
     t.diagnostic('B12: both original argv lists included --config and --runtime-dir; invalid flags did not launch a child')
   } finally {
     process.env = originalEnv
@@ -438,11 +441,13 @@ test('D02 hardware session reports failed scene restore, still restores the prof
   // Run the real dotenv loader with the kernel's spawn options, without opening a port or audio device.
   const keys = ['DEEPSEEK_API_KEY', 'GEMINI_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'LLM_API_KEY',
     'BILI_COOKIE', 'BLC_TOKEN', 'VTUBER_EVENT_TOKENS', 'VTUBER_EVENT_TOKENS_V2', 'VTUBER_EVENT_SOURCES_V2']
-  await writeFile(join(root, '.env'), keys.map(key => key + '=fixture-file').join('\n'))
+  const readerKeys = ['TWITCH_ACCESS_TOKEN', 'cuetori_event_token']
+  await writeFile(join(root, '.env'), [...keys, ...readerKeys].map(key => key + '=fixture-file').join('\n'))
   await writeFile(join(root, 'probe-kernel.mjs'), `
     import { loadDotEnv } from ${JSON.stringify(pathToFileURL(resolve('server/config.ts')).href)}
     await loadDotEnv()
     if (!${JSON.stringify(keys)}.every(key => process.env[key] === '')) process.exitCode = 1
+    if (${JSON.stringify(readerKeys)}.some(key => key in process.env)) process.exitCode = 1
   `)
   await writeFile(join(root, 'probe.mjs'), `
     import cp from 'node:child_process'
@@ -456,7 +461,7 @@ test('D02 hardware session reports failed scene restore, still restores the prof
     syncBuiltinESMExports()
   `)
   const probe = spawn(process.execPath, ['--import', './probe.mjs', 'tools/hardware-session.mjs', session + '-env'],
-    { cwd: root, windowsHide: true, timeout: 8000, env: { ...env, ...Object.fromEntries(keys.map(k => [k, 'fixture-parent'])) } })
+    { cwd: root, windowsHide: true, timeout: 8000, env: { ...env, ...Object.fromEntries([...keys, ...readerKeys].map(k => [k, 'fixture-parent'])) } })
   let diagnostic = ''
   probe.stderr.setEncoding('utf8').on('data', text => { diagnostic += text })
   await once(probe, 'close')

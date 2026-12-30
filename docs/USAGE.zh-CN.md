@@ -270,7 +270,8 @@ TTS worker 按 `LIVE2D_CUDA_BIN` 环境变量、`cudaBin` 配置项、项目内 
 ### 常用运行模式
 
 - **桌面双窗**。请先按[环境准备](#环境准备)手动准备 Electron。
-  - 直接双击根目录 `启动桌面.cmd`，缺少 `web/dist` 或 `web/src`、`contracts/` 有更新时会自动重新构建前端。脚本在预检和自动构建期间清除 V1、V2 外部输入口令和来源绑定，启动桌面前恢复原值。也可在构建后运行 `npm run desktop`。若目标端口已有内核，桌面会直接连接，否则会启动托管内核。关闭舞台窗口会退出托管内核及子 worker。
+  - 直接双击根目录 `启动桌面.cmd`，缺少 `web/dist` 或 `web/src`、`contracts/` 有更新时会自动重新构建前端。也可在构建后运行 `npm run desktop`。若目标端口已有内核，桌面会直接连接，否则会启动托管内核。关闭舞台窗口会退出托管内核及子 worker。
+  - 脚本在预检和自动构建期间清除 V1、V2 外部输入口令和来源绑定，启动桌面前恢复这些配置。两种桌面启动方式都会过滤 [Twitch 接收器](TWITCH.md#twitch-普通聊天)专用的 `TWITCH_ACCESS_TOKEN` 和 `CUETORI_EVENT_TOKEN`。内核也会忽略共享 `.env` 中的这两个变量。
   - 如需只附着外部内核、绝不自动启动，附加 `--no-kernel`。
 - **生产前端构建**：`npm run build`（产物输出至 `web/dist`，内核直接托管）
 - **前端开发热更**：内核使用 `npm run dev -- --dev`，另开终端运行 `npm run dev --workspace web`（访问 `http://127.0.0.1:5173`）。内核默认不信任 5173 Origin，仅 `--dev` 放行。

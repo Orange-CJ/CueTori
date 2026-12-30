@@ -3,7 +3,7 @@ import { realpathSync } from 'node:fs'
 import { join, posix, win32 } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { kernelGraceMs, shutdownMs } from '../contracts/shutdown.mjs'
-import { parseLaunchArgs, parseSpeakArgs, withoutEventSources } from '../server/config-source.mjs'
+import { parseLaunchArgs, parseSpeakArgs, stripReaderCredentials, withoutEventSources } from '../server/config-source.mjs'
 
 /**
  * @param {Pick<import('node:child_process').ChildProcess, 'exitCode' | 'signalCode' | 'kill'> & { pid?: number } & Pick<import('node:events').EventEmitter, 'once' | 'off'>} child
@@ -79,10 +79,10 @@ export function attachChildSignals(
   child.once('error', cleanup)
 }
 
-const launch = (argv, env = withoutEventSources()) => {
+const launch = (argv, live = false) => {
   const child = spawn(process.execPath, ['--import', 'tsx', ...argv], {
     cwd: fileURLToPath(new URL('..', import.meta.url)),
-    env,
+    env: live ? stripReaderCredentials({ ...process.env }) : withoutEventSources(),
     stdio: 'inherit',
     windowsHide: true,
   })
@@ -99,7 +99,7 @@ const launch = (argv, env = withoutEventSources()) => {
 export function runAcceptance([command = 'dev', ...args] = process.argv.slice(2)) {
   if (command === 'dev') {
     const { options } = parseLaunchArgs(args)
-    launch(['server/main.ts', ...args], options.has('--input') ? undefined : process.env)
+    launch(['server/main.ts', ...args], !options.has('--input'))
   } else if (command === 'record' || command === 'replay') {
     const { options, speed } = parseLaunchArgs(args, command)
     const pathOption = command === 'record' ? '--out' : '--input'
@@ -111,7 +111,7 @@ export function runAcceptance([command = 'dev', ...args] = process.argv.slice(2)
       kernelArgs.push(name)
       if (value !== undefined) kernelArgs.push(value)
     }
-    launch(['server/main.ts', ...kernelArgs], command === 'record' ? process.env : undefined)
+    launch(['server/main.ts', ...kernelArgs], command === 'record')
   } else if (
     command === 'latency' ||
     command === 'snapshot' ||

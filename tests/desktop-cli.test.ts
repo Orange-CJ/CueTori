@@ -94,25 +94,33 @@ test('source launcher hides event bindings from the build and restores them for 
   await mkdir(join(dir, 'desktop'))
   await mkdir(join(dir, 'server'))
   await copyFile('启动桌面.cmd', join(dir, 'launch.cmd'))
-  for (const file of ['desktop/cli.mjs', 'desktop/locale.mjs', 'server/config-source.mjs'])
+  for (const file of ['desktop/cli.mjs', 'desktop/locale.mjs', 'desktop/launch.mjs', 'server/config-source.mjs'])
     await copyFile(file, join(dir, file))
   // Preload the same probe in the config check and the two stand-ins for npm and Electron.
   const keys = ['VTUBER_EVENT_TOKENS', 'VTUBER_EVENT_TOKENS_V2', 'VTUBER_EVENT_SOURCES_V2']
+  const readerKeys = ['TWITCH_ACCESS_TOKEN', 'Cuetori_Event_Token']
   await copyFile(process.execPath, join(dir, 'electron.exe'))
   await writeFile(join(dir, 'npm.cmd'), '@"%NODE_BIN%" desktop/main.mjs build\r\n')
   await writeFile(join(dir, 'desktop/main.mjs'), `
     const keys = ${JSON.stringify(keys)}
+    if (${JSON.stringify(readerKeys)}.some(key => key in process.env)) throw Error('reader credentials inherited')
     console.log(process.argv[2] ?? (process.argv[1] ? 'desktop' : 'preflight'), keys.filter(k => k in process.env).length)
   `)
+  const env = { SystemRoot: process.env.SystemRoot, PATH: process.env.PATH, PATHEXT: process.env.PATHEXT,
+    NODE_EXE: process.execPath, ELECTRON_OVERRIDE_DIST_PATH: dir,
+    ...Object.fromEntries([...keys, ...readerKeys].map(key => [key, 'fixture'])) }
   const launch = (...args: string[]) => spawnSync('cmd.exe', ['/d', '/c', 'launch.cmd', ...args], {
     cwd: dir, windowsHide: true, encoding: 'utf8', timeout: 10000, input: '',
-    env: { SystemRoot: process.env.SystemRoot, PATH: process.env.PATH, PATHEXT: process.env.PATHEXT,
-      NODE_EXE: process.execPath, ELECTRON_OVERRIDE_DIST_PATH: dir, NODE_OPTIONS: '--import=./desktop/main.mjs',
-      ...Object.fromEntries(keys.map(key => [key, 'fixture'])) },
+    env: { ...env, NODE_OPTIONS: '--import=./desktop/main.mjs' },
   })
   const result = launch()
   assert.equal(result.status, 0, result.stderr)
   assert.match(result.stdout, /preflight 0.*build 0\r?\ndesktop 3/s)
+  const direct = spawnSync(process.execPath, ['desktop/launch.mjs'], {
+    cwd: dir, env, windowsHide: true, encoding: 'utf8', timeout: 10000,
+  })
+  assert.equal(direct.status, 0, direct.stderr)
+  assert.match(direct.stdout, /desktop 3/)
 
   await writeFile(join(dir, 'config.local.json'), '{')
   for (const flag of ['--playground', '--no-kernel']) {

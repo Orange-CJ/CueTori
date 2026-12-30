@@ -27,7 +27,7 @@ $env:VTUBER_EVENT_TOKENS = $sourceKeys | ConvertTo-Json -Compress
 
 ### 2. Twitch reader
 
-Enter your actual client and reader IDs. Stop only this reader with Ctrl+C. Close the two shells when finished to discard their process-local settings. Do not copy Twitch credentials into CueTori's shared `.env`, plugin manifests or feedback.
+Enter your actual client and reader IDs. Stop only this reader with Ctrl+C. Close the two shells when finished to discard their process-local settings. Set `TWITCH_ACCESS_TOKEN` and `CUETORI_EVENT_TOKEN` only in the reader shell. The desktop launchers filter both variables and the server ignores them in the shared `.env`. Keep these credentials out of that file, plugin manifests and feedback.
 
 ```powershell
 $env:TWITCH_BROADCASTER_ID = '42'
@@ -56,6 +56,8 @@ The process [validates the token](https://dev.twitch.tv/docs/authentication/vali
 仅供源码版使用，当前验证范围为合成消息和本机回环。真实频道联调与实播均未验。先取得频道授权，告知观众聊天可能播出、交给模型和获准插件、写入本地记忆。Twitch 删除消息不会同步清除本地内容。只读本频道普通聊天，不回帖，不转发接收账号自己的消息、跨频道共享副本、Cheer、积分奖励或特殊消息。
 
 在仓库根目录新开两个 PowerShell 7.2+ 窗口，分别执行上面两段命令。接收器也支持从 Windows 目录联接启动。第一段为内核配置本机来源密钥，第二段启动独立适配器。将两处 `42` 改成同一个频道数字 ID，`21` 改成令牌持有者的数字 ID。每个频道用独立随机密钥，本机两端输入同一把。Twitch 用户令牌只给第二个进程，使用所属应用的 Client ID 和 `user:read:chat` 权限。已有 V1 来源请在原映射内增加条目。回放模式关闭 V1。
+
+`TWITCH_ACCESS_TOKEN` 和 `CUETORI_EVENT_TOKEN` 只在接收器窗口设置。桌面启动器会过滤这两个变量，内核也会忽略共享 `.env` 中的同名项。内核仍从 `VTUBER_EVENT_TOKENS` 读取 V1 来源密钥。请勿把接收器凭据写入共享 `.env`、插件清单或反馈。
 
 适配器启动和断线重建前校验授权，持续运行每 55 分钟复验。令牌到期或授权撤销后停用，重新授权再启动。收到 `chat_user_banned` 表示接收账号被频道封禁，请先联系频道管理者。创建订阅时返回 400 可能是连接已断，允许重新验证并新建一次会话，订阅成功才恢复这次重试机会。校验令牌时返回 400 或任一步出现 401、403 都直接停用。收到 `subscribed` 后，用另一账号发约定测试消息。每 30 秒输出脱敏计数，`accepted` 只表示本机受理，`gap` 到下一次订阅成功之间可能漏收。Ctrl+C 可单独停用。无需修改插件清单，禁止同时经 `chat.publish` 转发相同消息。
 

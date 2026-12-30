@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process'
 import { statSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { stripReaderCredentials } from '../server/config-source.mjs'
 
 // Staged candidates share the parent's modules. Resolving the path avoids Electron's download-on-import shim.
 function electronDist() {
@@ -21,7 +22,9 @@ if (!statSync(binary, { throwIfNoEntry: false })?.isFile()) {
   process.exit(1)
 }
 
-const child = spawn(binary, ['desktop/main.mjs', ...process.argv.slice(2)], { stdio: 'inherit' })
+const child = spawn(binary, ['desktop/main.mjs', ...process.argv.slice(2)], {
+  stdio: 'inherit', env: stripReaderCredentials({ ...process.env }),
+})
 child.once('error', error => {
   console.error('[ERROR] Electron 启动失败', error.message)
   process.exitCode = 1

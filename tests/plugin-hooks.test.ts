@@ -748,7 +748,8 @@ test('external event input binds tokens to sources, only accepts normalized chat
   assert.throws(() => externalTokens('{"one":"short"}'))
   assert.deepEqual(sanitizeChildEnv({
     Vtuber_Event_Tokens: token, Vtuber_Plugin_Data_Dir: 'old', Blc_Token: 'fixture', SAME: 'ok',
-  }), { SAME: 'ok' })
+    TWITCH_ACCESS_TOKEN: 'fixture', CueTori_Event_Token: 'fixture', CUETORI_PORT: '8787',
+  }), { SAME: 'ok', CUETORI_PORT: '8787' })
   const config = makeDummyConfig()
   const metrics = new Metrics()
   const window = observedWindow(metrics, () => {}, () => false)

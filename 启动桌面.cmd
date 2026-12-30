@@ -1,5 +1,8 @@
 @echo off
 setlocal DisableDelayedExpansion
+rem Keep reader credentials out of both preflight and the desktop after endlocal.
+set "TWITCH_ACCESS_TOKEN="
+set "CUETORI_EVENT_TOKEN="
 cd /d "%~dp0"
 
 set "NODE_BIN=node"

@@ -8,11 +8,13 @@ import { shutdownMs } from '../contracts/shutdown.mjs'
 import { vtsPreflightMs } from '../contracts/vts.mjs'
 import { bindLocale, checkLocalDirectory, initLocale, t } from './locale.mjs'
 import { voiceSetupBase } from './setupCheck.mjs'
-import { isNativeStart, portableDataDir, readConfigSource, resolveBlivechatPort, usesBlivechat, withoutEventSources } from '../server/config-source.mjs'
+import { isNativeStart, portableDataDir, readConfigSource, resolveBlivechatPort, stripReaderCredentials, usesBlivechat, withoutEventSources } from '../server/config-source.mjs'
 import { controlExternalUrl, createOperatorHeaderFilter, exchangeVerifiedSession, probeKernelHealth } from './auth.mjs'
 import { buildManagedKernelArgs, buildRelaunchArgs, desktopAppArgs, nativeCheckMessage, parseDesktopArgs, vtsCheckMessage } from './cli.mjs'
 import { desktopExitCode, releaseControlCapture, stopManagedKernel } from './shutdown.mjs'
 
+// Direct launches of the packaged app bypass both source launchers. Cover app.relaunch too.
+stripReaderCredentials(process.env)
 process.chdir(fileURLToPath(new URL('..', import.meta.url)))
 const args = desktopAppArgs(process.argv, app.isPackaged)
 const setupRequested = Boolean(portableDataDir && args[0] === '--voice-setup')
