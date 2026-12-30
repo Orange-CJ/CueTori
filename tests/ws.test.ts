@@ -691,6 +691,35 @@ test('StandaloneWSServer replays active playback to both roles and clears it on 
   }
 })
 
+test('an empty stage is explicit in both HTTP and the initial OBS snapshot', { timeout: 4000 }, async t => {
+  const server = new StandaloneWSServer({
+    settings: baseSettings, metrics: new Metrics(), token: 'test', onCommand: async () => {}, voices: [], modelUrl: '',
+  })
+  await server.listen(0)
+  t.after(() => server.close())
+  const host = '127.0.0.1:' + server.boundPort
+  for (const state of [{}, { viewport: { panX: 7, panY: 0, zoom: 1 } }]) {
+    server.updateStageState(state)
+    const expected = { modelUrl: '', ...state }
+    assert.deepEqual(await (await fetch('http://' + host + '/stage-config')).json(), expected)
+    const ws = new WebSocket('ws://' + host + '/ws?role=stage&source=obs')
+    try {
+      const messages = on(ws, 'message', { signal: t.signal })
+      await once(ws, 'open')
+      server.publish({ type: 'tick', at: 0 })
+      const snapshots = []
+      for await (const [data] of messages) {
+        const frame = JSON.parse(data.toString())
+        if (frame.type === 'tick' && frame.at === 0) break
+        if (frame.type === 'stage_sync') snapshots.push({ modelUrl: frame.modelUrl, ...(frame.viewport && { viewport: frame.viewport }) })
+      }
+      assert.deepEqual(snapshots, [expected])
+    } finally {
+      ws.close()
+    }
+  }
+})
+
 test('STAGE_SYNC validation, /stage-config hydration, and live WS broadcast work end-to-end', async () => {
   const valid = decodeControl({
     type: 'STAGE_SYNC',

@@ -147,15 +147,8 @@ export class StandaloneWSServer {
           revision: this.settings.revision,
           mood_baseline: this.settings.mood_baseline,
         })
-        if (
-          this.options.getVtsStatus ||
-          this.stageState.viewport !== undefined ||
-          this.stageState.calibration !== undefined ||
-          this.stageState.modelUrl !== undefined ||
-          this.options.modelUrl !== ''
-        ) {
-          this.send(client, { type: 'stage_sync', ...this.stageSnapshot() })
-        }
+        // An explicit empty model clears a previous session on surviving browser sources.
+        this.send(client, { type: 'stage_sync', ...this.stageSnapshot() })
         if (operator) {
           this.send(client, this.settingsEvent())
           if (this.options.getOperatorStatus)

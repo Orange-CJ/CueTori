@@ -298,18 +298,61 @@ test('a delayed gesture remains a local preference when the console is offline',
   assert.equal(writes.length, 0)
 })
 
-test('desktop bootstrap does not consume the first server snapshot', async t => {
-  const { control, stage, display, cached, writes } = pair(t)
-  const mounted = new Promise<void>(resolve => stage.bus.on('load_model', () => resolve()))
-  control.bus.emit('load_model', { url: a })
-  await mounted
-  assert.equal(display.hasStageSnapshot, false)
-  stage.bus.emit('stage_sync', { modelUrl: a, viewport: viewport(7) })
-  assert.equal(display.hasStageSnapshot, true)
-  assert.equal(stage.stageState.viewport?.panX, 7)
-  assert.equal(cached(a), 7)
+test('only an explicit empty snapshot clears a failed download on an empty stage', async t => {
+  const { stage, host, snapshot, writes } = pair(t)
+  host.load = async () => false
+  snapshot({ modelUrl: a })
+  await setImmediate()
+  snapshot({ viewport: viewport(7) })
+  assert.deepEqual(stage.stageModel, { renderedUrl: '', failedUrl: a })
+  snapshot({ modelUrl: '' })
+  assert.deepEqual(stage.stageModel, { renderedUrl: '' })
   assert.equal(writes.length, 0)
 })
+
+for (const url of [a, '']) {
+  test(`desktop bootstrap leaves the first server snapshot of ${url || 'an empty stage'} authoritative`, async t => {
+    const { control, stage, display, host, cached, writes } = pair(t)
+    const mounted = new Promise<void>(resolve => stage.bus.on('load_model', () => resolve()))
+    control.bus.emit('load_model', { url: a })
+    await mounted
+    assert.equal(display.hasStageSnapshot, false)
+    assert.equal(display.acceptsInitialConfig(), true)
+    stage.bus.emit('stage_sync', { modelUrl: url, viewport: viewport(7) })
+    assert.equal(display.hasStageSnapshot, true)
+    assert.equal(display.acceptsInitialConfig(), false)
+    assert.equal(host.currentModelUrl, url)
+    assert.equal(stage.stageState.viewport?.panX, 7)
+    assert.equal(cached(url || 'default'), 7)
+    assert.equal(writes.length, 0)
+  })
+}
+
+for (const url of ['', a, b]) {
+  test(`a late desktop bootstrap cannot replace the first snapshot of ${url || 'an empty stage'}`, { timeout: 3000 }, async t => {
+    const { control, stage, display, host, channelName, writes } = pair(t)
+    control.bus.emit('stage_sync', { modelUrl: a, viewport: viewport(7) })
+    stage.bus.emit('stage_sync', {
+      modelUrl: url, viewport: viewport(29), calibration: { ...defaultCalibration(url || 'default'), noiseFloor: 0.43 },
+    })
+    // The operator still has A when the display's ready message reaches it.
+    const peer = new BroadcastChannel(channelName)
+    t.after(() => peer.close())
+    const sent = new Promise<void>(resolve => {
+      peer.onmessage = ({ data }) => { if (data.type === 'calibration') resolve() }
+    })
+    peer.postMessage({ type: 'ready' })
+    await sent
+    const delivered = new Promise<void>(resolve => stage.bus.on('preview_request', () => resolve()))
+    control.bus.emit('preview_request', undefined)
+    await delivered
+    assert.equal(display.activeModelUrl, url)
+    assert.equal(host.currentModelUrl, url)
+    assert.equal(stage.stageState.viewport?.panX, 29)
+    assert.equal(stage.cfg.noiseFloor, 0.43)
+    assert.equal(writes.length, 0)
+  })
+}
 
 test('a reconnected empty stage drops a rejected desktop trial', async t => {
   const { control, stage, snapshot, nextWrite, settle, expectBoth } = pair(t)
