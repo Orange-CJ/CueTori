@@ -287,6 +287,56 @@ for (const mode of ['duplicate', 'reentrant flush'] as const) {
   })
 }
 
+test('protected BliveChat retains member identity across handoff without trusting the paid flag alone', async t => {
+  const files = checkBliveChatHandoff(await fixtureDir(t), null)
+  armBliveChatHandoff(files)
+  const context = new ContextManager(null), shutdown = new AbortController()
+  const handoff = new BliveChatHandoff({ context, revokeEvents: ids => context.revoke(ids) },
+    { prepareFlush: () => async () => true }, new Metrics(), files, shutdown.signal, () => shutdown.abort())
+  const gift = { kind: 'gift', id: 'g', open_id: 'u', nickname: 'n', giftName: 'flower', count: 2, totalCoin: 100 }
+  const book = handoff.openRoom('123')
+  const admit = (target: typeof book, raw: typeof gift) =>
+    target.admit(normalizeWorld(raw, 1, 'blivechat-open', '123', makeDummyConfig())!, raw)
+  assert.equal(admit(book, gift), 'accept')
+  await book.close()
+  const restored = handoff.openRoom('123')
+  assert.equal(admit(restored, { ...gift, nickname: 'changed' }), 'duplicate')
+  assert.equal(shutdown.signal.aborted, false)
+  assert.equal(admit(restored, { ...gift, totalCoin: 200 }), 'conflict')
+  assert.ok(shutdown.signal.aborted)
+  assert.deepEqual(restored.deletions(['blivechat-open:123:g']), [])
+})
+
+test('protected BliveChat never grants SC deletion by the order of legacy references', async t => {
+  const prefix = 'blivechat-open:123:'
+  const [mixed, summary, trait, valid] = ['mixed', 'summary', 'trait', 'valid'].map(k => prefix + k)
+  const pair = (eventId: string, kind?: string) =>
+    ({ id: eventId + (kind ?? 'old'), eventId, kind, ask: 'question', said: 'answer', ending: 'done' })
+  const sc = pair(mixed, 'sc'), unknown = pair(mixed)
+  for (const history of [[sc, unknown], [unknown, sc], [sc], [unknown]]) {
+    const files = checkBliveChatHandoff(await fixtureDir(t), null)
+    armBliveChatHandoff(files)
+    const shutdown = new AbortController()
+    const context = new ContextManager(null, undefined, { enabled: true, ttlDays: 30, persistHistory: true })
+    const handoff = new BliveChatHandoff({ context, revokeEvents: ids => context.revoke(ids) },
+      { prepareFlush: () => async () => true }, new Metrics(), files, shutdown.signal, () => shutdown.abort())
+    context.importState({
+      schemaVersion: 1, history: [...history, ...[summary, trait, valid].map(id => pair(id, 'sc'))],
+      pendingSummary: [sc, unknown].filter(p => !history.includes(p)),
+      summary: 'old', summarizedEventIds: [summary],
+      profiles: { '123': { traits: ['tea'], traitEventIds: [trait], hitCount: 2, lastSeen: Date.now() } },
+    })
+    await handoff.openRoom('123').close()
+    // After compaction only the summary references remain, including one undisputed SC.
+    context.importState({ schemaVersion: 1, history: [], pendingSummary: [], profiles: {},
+      summary: 'later', summarizedEventIds: [mixed, summary, trait, valid] })
+    const book = handoff.openRoom('123')
+    assert.equal(handoff.hasFailed, false)
+    assert.deepEqual(book.deletions([mixed, summary, trait, valid]), [valid])
+    assert.ok(shutdown.signal.aborted)
+  }
+})
+
 test('BliveChat backpressure drains only same-room SC deletes from the received batch', async t => {
   const room = '123', token = 'a'.repeat(64)
   const metrics = new Metrics(), revoked: string[] = []

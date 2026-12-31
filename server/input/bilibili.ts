@@ -6,6 +6,8 @@ import { clean, makeWorld, type ChatRules, type EventKind } from './chat'
 export const digest = (text: string): string => createHash('sha256').update(text).digest('hex')
 export const isRecordingSource = (source: unknown) => source === 'bilibili' || source === blivechatSource
 
+export const bridgeIdPattern = /^[A-Za-z0-9_.:-]{1,160}$/u
+
 const guardNames = { 1: '总督', 2: '提督', 3: '舰长' } as const
 const guardName = (level: unknown): string => level === 1 || level === 2 || level === 3 ? guardNames[level] : '大航海'
 const giftKind = (gold: unknown) =>
@@ -51,7 +53,7 @@ export function normalizeWorld(
   if (source === blivechatSource) {
     const message = raw as Record<string, unknown>
     if (
-      typeof message.id !== 'string' || !/^[A-Za-z0-9_.:-]{1,160}$/u.test(message.id) ||
+      typeof message.id !== 'string' || !bridgeIdPattern.test(message.id) ||
       typeof message.open_id !== 'string' || !openIdPattern.test(message.open_id) ||
       typeof message.nickname !== 'string'
     ) return null
@@ -172,7 +174,7 @@ export function normalizeRevocations(raw: unknown, source: string, room: string)
     for (const item of message.ids) {
       if (typeof item !== 'string') continue
       const id = item.trim()
-      if (/^[A-Za-z0-9_.:-]{1,160}$/u.test(id)) revoked.push(`${source}:${room}:${id}`)
+      if (bridgeIdPattern.test(id)) revoked.push(`${source}:${room}:${id}`)
     }
     return revoked
   }

@@ -1,5 +1,7 @@
 import { appendFileSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
+import { dirname } from 'node:path'
+import { BliveChatIdentities, identityLimit, type IdentityIssue } from './input/BliveChatIdentities'
 import type { TurnRuntime } from './TurnRuntime'
 import type { MemoryWriter } from './MemoryWriter'
 import type { Metrics } from './Metrics'
@@ -32,6 +34,7 @@ interface SaveCheck {
 
 export class BliveChatHandoff {
   private failed = false
+  private remainingFailures = identityLimit
   private readonly checks = new Set<SaveCheck>()
 
   constructor(
@@ -45,20 +48,30 @@ export class BliveChatHandoff {
 
   get hasFailed(): boolean { return this.failed }
 
+  openRoom(room: string): BliveChatIdentities {
+    return new BliveChatIdentities(room, dirname(this.files[0]), this.turn.context.exportState(),
+      issues => this.fail('identity', issues.map(issue => issue.id), issues))
+  }
+
   private halt(): void {
     if (this.failed) return
     this.failed = true
     this.stop()
   }
 
-  fail(reason: 'capacity' | 'registration' | 'save' | 'stop', ids: readonly string[] = []): void {
+  fail(reason: 'capacity' | 'registration' | 'save' | 'stop' | 'identity' | 'invalid_delete' | 'identity_save',
+    ids: readonly string[] = [], issues?: IdentityIssue[]): void {
     this.halt()
+    // A closing socket may keep sending deletes. Bound the private fault log too.
+    if (this.remainingFailures <= 0) return
+    this.remainingFailures -= Math.max(1, ids.length)
+    const incomplete = this.remainingFailures <= 0 || undefined
     console.error(JSON.stringify({ type: 'blivechat.handoff_failed', reason, count: ids.length }))
     // Keep recoverable keys outside diagnostics. Neither an IO failure nor a
     // successful shutdown retry clears the pre-existing interlock.
     for (const file of this.files) {
       try {
-        appendFileSync(file, JSON.stringify({ reason, ids }) + '\n', { mode: 0o600, flush: true })
+        appendFileSync(file, JSON.stringify({ reason, ids, issues, incomplete }) + '\n', { mode: 0o600, flush: true })
         return
       } catch {
         console.error('blivechat.handoff_write_failed')
