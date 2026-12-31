@@ -16,7 +16,7 @@ import {
   loadMemory,
   writeStageReady,
 } from './config'
-import { parseLaunchArgs, portableDataDir, usesBlivechat } from './config-source.mjs'
+import { checkBliveChatHandoff, parseLaunchArgs, portableDataDir, usesBlivechat } from './config-source.mjs'
 import { modelAssetRoots, validateModelAssets } from './modelAssets'
 import { readNativeStage } from './nativeStage'
 import { decodeControl, StandaloneWSServer } from './StandaloneWSServer'
@@ -29,6 +29,8 @@ import { CosyEngine } from './CosyEngine'
 import { DeviceSink } from './DeviceSink'
 import { Recorder } from './DanmakuClient'
 import { normalizePluginChat } from './input/published'
+import { armBliveChatHandoff, BliveChatHandoff } from './BliveChatHandoff'
+import { loadBliveChatBridgeConfig } from './BliveChatInput'
 import { DanmakuInputManager } from './DanmakuInputManager'
 import { BliveChatHostManager, resolveBliveChatExecutable } from './BliveChatHostManager'
 import { AuditSession } from './AuditSession'
@@ -95,7 +97,16 @@ const vts = options.get('--renderer') === 'vts'
   : null
 const runtimeLock = await acquireRuntimeLock(runtimeDirectory)
 const blivechatConfigPath = options.get('--blivechat-config') ?? (config.blivechatConfig?.trim() || null)
+const handoffFiles = checkBliveChatHandoff(runtimeDirectory, replay ? null : blivechatConfigPath)
+const startupBridge = danmakuSource === 'blivechat'
+  ? await loadBliveChatBridgeConfig(blivechatConfigPath!, config.room, config.port, config.blivechatPort)
+  : undefined
+if (startupBridge?.strictHandoff) {
+  if (!managed) throw new Error('Protected BliveChat requires a managed kernel')
+  armBliveChatHandoff(handoffFiles)
+}
 const savedMemory = await loadMemory(runtimeDirectory)
+if (startupBridge?.strictHandoff && savedMemory.corrupted) throw new Error('Protected BliveChat requires intact memory')
 if (savedMemory.corrupted) metrics.setFaultSource('config_io', 'memory_load')
 
 const llmKey = llmApiKey(config)
@@ -203,6 +214,8 @@ const inputManager = new DanmakuInputManager({
     if (needsSave) void memory.force()
   },
   blivechatConfigPath,
+  startupBridge,
+  get handoff() { return handoff },
   replay: replay && { ...replay, signal: shutdown.signal },
 })
 metrics.readDanmakuState = () => inputManager.state
@@ -292,6 +305,16 @@ const turns = createTurnSession({
         },
 }, shutdown)
 const coordinator: TurnRuntime = turns.coordinator
+const handoff = startupBridge?.strictHandoff
+  ? new BliveChatHandoff(coordinator, memory, metrics, handoffFiles, shutdown.signal, () => {
+      process.exitCode = 1
+      if (closing) return
+      hub?.beginShutdown()
+      turns.stop()
+      // Finish this socket's already-received delete batch before releasing the transport.
+      queueMicrotask(() => void close())
+    })
+  : undefined
 
 metrics.traces.snapshot = () => ({
   pending: coordinator.pendingCount, llm: coordinator.llmState, ttsReady: tts.ready,
@@ -382,7 +405,7 @@ async function close(): Promise<void> {
     }
   }
   try {
-    turns.stop()
+    if (!handoff?.hasFailed) turns.stop()
     const activeHub = hub
     const drained = activeHub === null ? Promise.resolve() : clean('hub.drain', () => activeHub.drainControlWrites())
     const pluginsClosed = pluginHost === null ? Promise.resolve() : drained.then(() => clean('plugins', () => pluginHost.close()))
@@ -409,7 +432,9 @@ async function close(): Promise<void> {
       const activeRecorder = recorder
       if (activeRecorder !== null) await clean('recorder', () => activeRecorder.close())
     })
-    await clean('turn', () => coordinator.waitForActiveTurn(shutdownMs.turn))
+    await clean('turn', async () => {
+      if (!await turns.drain(shutdownMs.turn)) handoff?.fail('stop')
+    })
     await clean('memory.force', () => memory.force())
     await Promise.all([
       clean('tts', () => tts.close()),
@@ -500,6 +525,7 @@ try {
     JSON.stringify({
       type: 'kernel.ready',
       danmakuSource: activeDanmakuSource,
+      ...(handoff && { strictHandoff: true }),
       url: `http://127.0.0.1:${config.port}`,
       operator: `http://127.0.0.1:${config.port}/operator?mode=operator${runtimeDir === undefined ? `#${token}` : ''}`,
       health: metrics.health(),

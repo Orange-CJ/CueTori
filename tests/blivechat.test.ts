@@ -35,6 +35,8 @@ test('BliveChat validates its own config and keeps open IDs through authenticate
   await writeFile(bridgePath, '\uFEFF' + JSON.stringify({ room: config.room, port: 19451, token }))
   const bridge = await loadBliveChatBridgeConfig(bridgePath, config.room, config.port)
   assert.deepEqual(bridge, { room: config.room, port: 19451, token })
+  assert.throws(() => parseBliveChatBridgeConfig({ ...bridge, strictHandoff: 'true' }, config.room, config.port), /strictHandoff/)
+  assert.equal(parseBliveChatBridgeConfig({ ...bridge, strictHandoff: true }, config.room, config.port).strictHandoff, true)
   assert.throws(() => parseBliveChatBridgeConfig({ ...bridge, room: '123457' }, config.room, config.port), /room/)
   assert.throws(() => parseBliveChatBridgeConfig({ ...bridge, port: config.port }, config.room, config.port), /separate/)
   assert.throws(() => parseBliveChatBridgeConfig({ ...bridge, port: 12450 }, config.room, config.port), /separate/)

@@ -1,18 +1,18 @@
 import { createServer, type Server } from 'node:http'
 import { timingSafeEqual } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
 import type { AddressInfo } from 'node:net'
 import { WebSocketServer, type RawData } from 'ws'
 import type { WorldEvent } from '../contracts/index'
 import type { Config } from './config'
-import { defaultBlivechatPort, parseConfigJson } from './config-source.mjs'
+import type { BliveChatHandoff } from './BliveChatHandoff'
+import { defaultBlivechatPort, readBliveChatBridgeFile } from './config-source.mjs'
 import type { Recorder } from './DanmakuClient'
 import { decodeFrame, digest } from './input/bilibili'
 import type { Metrics } from './Metrics'
-import { Channel, notify } from './types'
+import { Channel, notify, notifyCount } from './types'
 import { blivechatSource } from '../contracts/chatIdentity'
 
-export interface BliveChatBridgeConfig { port: number; token: string; room: string }
+export interface BliveChatBridgeConfig { port: number; token: string; room: string; strictHandoff?: boolean }
 
 export function parseBliveChatBridgeConfig(
   raw: unknown,
@@ -21,7 +21,7 @@ export function parseBliveChatBridgeConfig(
   blivechatPort = defaultBlivechatPort
 ): BliveChatBridgeConfig {
   if (raw === null || typeof raw !== 'object') throw new Error('Invalid BliveChat bridge config')
-  const { port, token, room: bridgeRoom } = raw as Record<string, unknown>
+  const { port, token, room: bridgeRoom, strictHandoff } = raw as Record<string, unknown>
   if (
     typeof port !== 'number' ||
     !Number.isInteger(port) ||
@@ -34,7 +34,8 @@ export function parseBliveChatBridgeConfig(
   if (typeof token !== 'string' || !/^[a-f0-9]{64}$/iu.test(token)) throw new Error('Invalid BliveChat bridge token')
   if (typeof bridgeRoom !== 'string' || !/^[1-9]\d{0,14}$/u.test(bridgeRoom) || bridgeRoom !== room)
     throw new Error('BliveChat bridge room must match config.room')
-  return { port, token, room: bridgeRoom }
+  if (strictHandoff !== undefined && typeof strictHandoff !== 'boolean') throw new Error('Invalid BliveChat strictHandoff')
+  return { port, token, room: bridgeRoom, ...(strictHandoff ? { strictHandoff } : {}) }
 }
 
 export async function loadBliveChatBridgeConfig(
@@ -43,10 +44,7 @@ export async function loadBliveChatBridgeConfig(
   kernelPort: number,
   blivechatPort = defaultBlivechatPort
 ): Promise<BliveChatBridgeConfig> {
-  const body = await readFile(path, 'utf8')
-  let decoded: unknown
-  try { decoded = parseConfigJson(body) } catch { throw new Error('Invalid JSON in BliveChat bridge config') }
-  return parseBliveChatBridgeConfig(decoded, room, kernelPort, blivechatPort)
+  return parseBliveChatBridgeConfig(await readBliveChatBridgeFile(path), room, kernelPort, blivechatPort)
 }
 
 export class BliveChatInput {
@@ -65,8 +63,11 @@ export class BliveChatInput {
     private readonly observer: (source: string, raw: Record<string, unknown>) => void,
     private readonly bridge: BliveChatBridgeConfig,
     private readonly recorder: Recorder | null,
-    private readonly onRevoke: (ids: readonly string[]) => void = () => {}
-  ) {}
+    private readonly onRevoke: (ids: readonly string[]) => void = () => {},
+    private readonly handoff?: BliveChatHandoff
+  ) {
+    if (Boolean(bridge.strictHandoff) !== Boolean(handoff)) throw new Error('BliveChat handoff not configured')
+  }
 
   private observe(source: string, data: Record<string, unknown>): void {
     notify('blivechat.observe', () => this.observer(source, data))
@@ -99,6 +100,7 @@ export class BliveChatInput {
       if (req.url !== '/events' || credential.length !== expected.length || !timingSafeEqual(credential, expected)) {
         return reject('403 Forbidden')
       }
+      if (this.handoff?.signal.aborted) return reject('503 Service Unavailable')
       if (ws.clients.size > 0) return reject('409 Conflict')
       ws.handleUpgrade(req, wire, head, client => {
         const connection = ++serial
@@ -134,7 +136,7 @@ export class BliveChatInput {
           try { frame = JSON.parse(bytes.toString()) } catch { rejectClient(1007); return }
           if (frame === null || typeof frame !== 'object' || frame.room !== this.bridge.room) return
           if (frame.type === 'room_ready' || frame.type === 'room_closed') {
-            if (closing) {
+            if (closing || this.handoff?.signal.aborted) {
               if (frame.type === 'room_closed') closing = 'closed'
               return
             }
@@ -147,19 +149,24 @@ export class BliveChatInput {
           if (!this.active || (!this.roomReady && closing !== 'deletes') || frame.type !== 'event') return
           const receivedAt = Date.now()
           const { revoked, event } = decodeFrame(frame.raw, receivedAt, blivechatSource, this.bridge.room, this.config)
-          if (closing && !revoked.length) return
+          if ((closing || this.handoff?.signal.aborted) && !revoked.length) return
           if (event && this.queue.length === this.queue.maxCapacity) {
-            this.metrics.count('input.blivechat_backpressure')
             rejectClient(1013)
+            notifyCount(this.metrics, 'input.blivechat_backpressure')
             return
           }
-          if (frame.raw !== undefined) this.recorder?.record(frame.raw, receivedAt, blivechatSource, this.bridge.room)
-          if (revoked.length > 0) {
-            this.onRevoke(revoked)
-            this.observe('blivechat', { type: 'revoked', connection, ids: revoked })
+          // A recorder can re-enter the application. Protected deletes have to go first.
+          if (revoked.length && this.handoff) this.handoff.revoke(revoked)
+          if (this.recorder && frame.raw !== undefined) notify('blivechat.record', () =>
+            this.recorder!.record(frame.raw, receivedAt, blivechatSource, this.bridge.room))
+          if (revoked.length) {
+            if (!this.handoff) this.onRevoke(revoked)
+            this.observe('blivechat', this.handoff
+              ? { type: 'delete_received', connection, count: revoked.length }
+              : { type: 'revoked', connection, ids: revoked })
             return
           }
-          if (event === null) { this.metrics.count('input.filtered'); return }
+          if (event === null) { notifyCount(this.metrics, 'input.filtered'); return }
           void this.queue.push(event)
           this.observe('blivechat', { type: 'received', connection, id: event.id,
             viewer: digest(event.uid!), tags: [...event.tags], kind: event.tags[0] })

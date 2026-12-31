@@ -1,5 +1,6 @@
 import type { DanmakuSource, LiveDanmakuSource, OperatorDiagnostics, WorldEvent } from '../contracts/index'
 import { BliveChatInput, loadBliveChatBridgeConfig, type BliveChatBridgeConfig } from './BliveChatInput'
+import type { BliveChatHandoff } from './BliveChatHandoff'
 import type { Config } from './config'
 import { DanmakuClient, ReplayInput, type Recorder } from './DanmakuClient'
 import type { Metrics } from './Metrics'
@@ -21,6 +22,8 @@ export interface DanmakuInputManagerDeps {
   onEvent: (event: WorldEvent) => void
   onRevoke?: (ids: readonly string[]) => void
   blivechatConfigPath: string | null
+  startupBridge?: BliveChatBridgeConfig
+  handoff?: BliveChatHandoff
   replay?: { path: string; speed: number; signal: AbortSignal } | null
   createWeb?: () => DanmakuStream
   createBliveChat?: (bridge: BliveChatBridgeConfig) => BliveChatStream
@@ -66,7 +69,8 @@ export class DanmakuInputManager {
           this.deps.observe,
           bridge,
           this.deps.recorder,
-          this.deps.onRevoke
+          this.deps.onRevoke,
+          this.deps.handoff
         )
   }
 
@@ -131,12 +135,16 @@ export class DanmakuInputManager {
     }
     if (initialSource === 'blivechat') {
       try {
-        const bridge = await loadBliveChatBridgeConfig(
+        const bridge = this.deps.startupBridge ?? await loadBliveChatBridgeConfig(
           this.deps.blivechatConfigPath!,
           this.deps.config.room,
           this.deps.config.port,
           this.deps.config.blivechatPort
         )
+        if (bridge.strictHandoff) {
+          allowPersistedFallback = false
+          if (!this.deps.handoff) throw new Error('Protected BliveChat requires explicit managed startup')
+        }
         if (this.closed) throw new Error('内核正在关闭')
         const input = this.makeBliveChat(bridge)
         await input.listen()
@@ -166,6 +174,7 @@ export class DanmakuInputManager {
       if (this.closed) throw new Error('内核正在关闭')
       if (this.current === 'replay') throw new Error('回放模式下不支持切换实时弹幕源')
       if (this.current === target) return
+      if (this.deps.handoff) throw new Error('受保护的 BliveChat 场次不允许切换弹幕源')
 
       if (target === 'blivechat') {
         if (!this.blivechatAvailable) {
@@ -178,6 +187,7 @@ export class DanmakuInputManager {
           this.deps.config.blivechatPort
         )
         if (this.closed) throw new Error('内核正在关闭')
+        if (bridge.strictHandoff) throw new Error('受保护的 BliveChat 需要单独启动托管内核')
         const next = this.makeBliveChat(bridge)
         await next.listen()
         await this.stopActive()
