@@ -7,7 +7,7 @@ import type { Config } from './config'
 import type { BliveChatHandoff } from './BliveChatHandoff'
 import { defaultBlivechatPort, readBliveChatBridgeFile } from './config-source.mjs'
 import type { Recorder } from './DanmakuClient'
-import { decodeFrame, digest } from './input/bilibili'
+import { bridgeTargetId, decodeFrame, digest } from './input/bilibili'
 import type { Metrics } from './Metrics'
 import { Channel, isRecord, notify, notifyCount } from './types'
 import type { BliveChatIdentities } from './input/BliveChatIdentities'
@@ -187,6 +187,11 @@ export class BliveChatInput {
                 notifyCount(this.metrics, 'input.blivechat_' + result)
                 return
               }
+            } else if (raw.kind === 'gift' || raw.kind === 'guard' || raw.kind === 'sc') {
+              const id = bridgeTargetId(raw.id)
+              if (id) this.identities.quarantine(id, raw.kind)
+              else this.handoff!.fail('input_gap')
+              return
             }
           }
           if ((closing || this.handoff?.signal.aborted) && !revoked.length) {

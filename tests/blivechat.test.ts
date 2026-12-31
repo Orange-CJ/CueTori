@@ -429,7 +429,7 @@ test('protected BliveChat rejects conflicting retained sources before listening 
   assert.throws(() => checkBliveChatHandoff(dir, null), /handoff pending/)
 })
 
-for (const cause of ['overflow', 'overflow-reinit', 'reinitialize', 'implicit-reinit', 'invalid-delete', 'delivery']) {
+for (const cause of ['overflow', 'overflow-reinit', 'reinitialize', 'implicit-reinit', 'invalid-delete', 'invalid-paid', 'delivery']) {
   test('protected BliveChat stops dispatch on ' + cause + ' before the next event', async t => {
     const room = '123', token = 'b'.repeat(64), config = makeDummyConfig({ room })
     const files = checkBliveChatHandoff(await fixtureDir(t), null)
@@ -479,6 +479,22 @@ for (const cause of ['overflow', 'overflow-reinit', 'reinitialize', 'implicit-re
       const notes = (await readFile(files[0], 'utf8')).trim().split('\n').slice(1)
       assert.deepEqual(notes.map(line => JSON.parse(line)), ['g', 's'].map(id =>
         ({ reason: 'input_gap', ids: ['blivechat-open:123:' + id] })))
+    } else if (cause === 'invalid-paid') {
+      const revoke = t.mock.method(handoff, 'revoke')
+      send({ ...viewer, kind: 'sc', id: 'a' })
+      send({ ...viewer, kind: 'gift', id: 'a', giftName: 'flower', count: 1, totalCoin: 100, nickname: null })
+      assert.ok(shutdown.signal.aborted)
+      // First sightings in the same batch must also be quarantined before the delete.
+      send({ ...viewer, kind: 'sc', id: 'b', open_id: null })
+      send({ ...viewer, kind: 'guard', id: 'c', level: 0 })
+      send({ kind: 'sc_del', ids: ['a', 'ok', 'b', 'c', 'ok', 'other'] })
+      send({ ...viewer, kind: 'chat', id: 'next' })
+      assert.deepEqual(revoke.mock.calls.map(call => call.arguments[0]),
+        [['blivechat-open:123:ok', 'blivechat-open:123:other']])
+      assert.ok(await memory.drain())
+      assert.equal(context.getCounts().revokedCount, 2)
+      assert.equal(context.revocationStatus('blivechat-open:123:ok'), 'saved')
+      assert.equal(context.revocationStatus('blivechat-open:123:other'), 'saved')
     } else if (cause === 'invalid-delete') {
       send({ kind: 'sc_del', ids: ['a', '', null, 'b'] })
       assert.ok(shutdown.signal.aborted)
@@ -521,6 +537,8 @@ test('BliveChat backpressure drains only same-room SC deletes from the received 
   send({}, room, 'room_ready')
   const common = { open_id: 'u', nickname: 'n', text: 'hello' }
   send({ ...common, kind: 'sc', id: 'paid' })
+  send({ ...common, kind: 'gift', id: 'paid', giftName: 'flower', count: 1, nickname: null })
+  assert.equal(metrics.counters.get('input.filtered'), 1)
   for (let i = 1; i <= 64; i++) send({ ...common, kind: 'chat', id: String(i) })
   send({ kind: 'sc_del', ids: ['wrong'] }, '456')
   send({ kind: 'sc_del', ids: ['paid'] })
