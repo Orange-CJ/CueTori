@@ -110,42 +110,58 @@ export class BliveChatInput {
         this.roomReady = false
         let closing: 'deletes' | 'closed' | undefined
         let closeTimer: ReturnType<typeof setTimeout> | null = null
-        const rejectClient = (code: number) => {
+        // A disconnected client cannot retire its successor or a pre-bound input.
+        const gap = (id?: string) => {
+          if (connection !== serial) return
+          this.roomReady = false
+          if (this.active && !this.stopped && !this.handoff?.signal.aborted)
+            this.handoff?.fail('input_gap', id ? [id] : [])
+        }
+        const rejectClient = (code: number, id?: string) => {
           // On overload the socket may still deliver the rest of an authenticated batch.
           closing = code === 1013 ? 'deletes' : 'closed'
           if (closeTimer !== null) return
-          this.roomReady = false
+          gap(id)
           this.syncRoomFault()
           client.close(code)
           closeTimer = setTimeout(() => client.terminate(), 1000)
           closeTimer.unref()
         }
         this.observe('blivechat', { type: 'connected', connection })
-        client.on('error', () => client.terminate())
+        client.on('error', () => {
+          closing = 'closed'
+          gap()
+          client.terminate()
+        })
         client.on('close', () => {
           closing = 'closed'
-          this.roomReady = false
           if (closeTimer !== null) {
             clearTimeout(closeTimer)
             closeTimer = null
           }
+          if (connection !== serial) return
+          gap()
           this.syncRoomFault()
           this.observe('blivechat', { type: 'disconnected', connection })
         })
         client.on('message', (bytes: RawData, isBinary: boolean) => {
-          if (closing === 'closed' || this.stopped) return
+          if (connection !== serial || closing === 'closed' || this.stopped) return
           if (isBinary) { rejectClient(1003); return }
           let frame: Record<string, unknown>
           try { frame = JSON.parse(bytes.toString()) } catch { rejectClient(1007); return }
           if (frame === null || typeof frame !== 'object' || frame.room !== this.bridge.room) return
-          if (frame.type === 'room_ready' || frame.type === 'room_closed') {
+          if (frame.type === 'room_ready' || frame.type === 'room_closed' || frame.type === 'room_gap') {
+            const ready = frame.type === 'room_ready'
+            // Even the first explicit init after a business frame may belong to a new session.
             if (closing || this.handoff?.signal.aborted) {
-              if (frame.type === 'room_closed') closing = 'closed'
+              if (this.handoff || !ready) closing = 'closed'
               return
             }
-            this.roomReady = frame.type === 'room_ready'
+            if (!ready || this.roomReady) gap()
+            this.roomReady = ready && !this.handoff?.signal.aborted
             this.syncRoomFault()
-            this.observe('blivechat', { type: frame.type, connection, room: this.bridge.room })
+            const type = ready && !this.roomReady ? 'room_gap' : frame.type
+            this.observe('blivechat', { type, connection, room: this.bridge.room })
             return
           }
           // listen() reserves the port before the old source finishes draining.
@@ -173,9 +189,13 @@ export class BliveChatInput {
               }
             }
           }
-          if ((closing || this.handoff?.signal.aborted) && !revoked.length) return
+          if ((closing || this.handoff?.signal.aborted) && !revoked.length) {
+            // The tail of a 1013 batch was observed but never queued or recorded.
+            if (closing === 'deletes' && event) this.handoff?.fail('input_gap', [event.id])
+            return
+          }
           if (event && this.queue.length === this.queue.maxCapacity) {
-            rejectClient(1013)
+            rejectClient(1013, event.id)
             notifyCount(this.metrics, 'input.blivechat_backpressure')
             return
           }

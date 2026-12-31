@@ -80,20 +80,31 @@ export class DanmakuInputManager {
     const signal = this.deps.replay ? AbortSignal.any([abort.signal, this.deps.replay.signal]) : abort.signal
     this.replayEnded = false
     this.activeAbort = abort
+    const handoff = this.current === 'blivechat' ? this.deps.handoff : undefined
     this.activeLoop = (async () => {
       try {
         for await (const event of stream.events(signal)) {
           if (signal.aborted) break
+          // Keep the transport alive for already received deletes until shutdown drains it.
+          if (handoff?.signal.aborted) continue
           try {
-            this.deps.onEvent(event)
+            const delivered: unknown = this.deps.onEvent(event)
+            // Delivery is synchronous. Never keep the shutdown drain waiting on a replacement callback.
+            if (handoff && typeof (delivered as PromiseLike<unknown> | undefined)?.then === 'function') {
+              void Promise.resolve(delivered).catch(() => console.error('input.delivery_rejected'))
+              throw new Error('Protected BliveChat requires synchronous delivery')
+            }
           } catch (error) {
+            if (handoff) handoff.fail('input_gap', [event.id])
+            else console.error('input.delivery_failed', event.id, error)
             this.deps.metrics.count('input.delivery_failed')
-            console.error('input.delivery_failed', event.id, error)
           }
         }
+        if (handoff && !signal.aborted && !handoff.signal.aborted) handoff.fail('input_gap')
         if (this.current === 'replay' && !signal.aborted) this.replayEnded = true
       } catch (error) {
         if (!signal.aborted) {
+          if (handoff && !handoff.signal.aborted) handoff.fail('input_gap')
           this.deps.metrics.faults.add('bili_down')
           console.error('input.io', String(error))
         }

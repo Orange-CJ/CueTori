@@ -59,7 +59,7 @@ export class BliveChatHandoff {
     this.stop()
   }
 
-  fail(reason: 'capacity' | 'registration' | 'save' | 'stop' | 'identity' | 'invalid_delete' | 'identity_save',
+  fail(reason: 'capacity' | 'registration' | 'save' | 'stop' | 'identity' | 'invalid_delete' | 'identity_save' | 'input_gap',
     ids: readonly string[] = [], issues?: IdentityIssue[]): void {
     this.halt()
     // A closing socket may keep sending deletes. Bound the private fault log too.

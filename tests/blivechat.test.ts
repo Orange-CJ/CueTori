@@ -399,6 +399,78 @@ test('protected BliveChat rejects conflicting retained sources before listening 
   assert.throws(() => checkBliveChatHandoff(dir, null), /handoff pending/)
 })
 
+for (const cause of ['overflow', 'overflow-reinit', 'reinitialize', 'implicit-reinit', 'invalid-delete', 'delivery']) {
+  test('protected BliveChat stops dispatch on ' + cause + ' before the next event', async t => {
+    const room = '123', token = 'b'.repeat(64), config = makeDummyConfig({ room })
+    const files = checkBliveChatHandoff(await fixtureDir(t), null)
+    armBliveChatHandoff(files)
+    const shutdown = new AbortController(), metrics = new Metrics()
+    const memory = new MemoryWriter(async () => {}, metrics)
+    const context = new ContextManager(null, memory.schedule)
+    const handoff = new BliveChatHandoff({ context, revokeEvents: ids => context.revoke(ids) },
+      memory, metrics, files, shutdown.signal, () => shutdown.abort())
+    const bridge = { room, token, port: 0, strictHandoff: true }
+    const input = new BliveChatInput(config, metrics, () => {}, bridge, null, undefined, handoff)
+    const port = await input.listen()
+    const delivered: string[] = []
+    const manager = new DanmakuInputManager({
+      config, metrics, handoff, observe() {}, recorder: null, createBliveChat: () => input,
+      startupBridge: bridge, blivechatConfigPath: 'fixture.json',
+      onEvent(event) {
+        delivered.push(event.id)
+        if (cause === 'delivery') throw new Error('delivery failed')
+      },
+    })
+    t.after(async () => { await manager.close(); memory.beginShutdown() })
+    await manager.start('blivechat', false)
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/events`, { headers: { Authorization: 'Bearer ' + token } })
+    t.after(() => socket.terminate())
+    await once(socket, 'open')
+    const [peer] = input['ws']!.clients
+    const send = (raw: object, type = 'event', implicit = false) =>
+      peer.emit('message', Buffer.from(JSON.stringify({ type, room, raw, implicit })), false)
+    const viewer = { open_id: 'u', nickname: 'n', text: 'hello' }
+    // Also cover a bridge that labels readiness inferred from its first business frame.
+    send({}, 'room_ready', cause === 'implicit-reinit' || cause === 'overflow-reinit')
+    assert.equal(shutdown.signal.aborted, false)
+    if (cause === 'overflow' || cause === 'overflow-reinit') {
+      const closed = once(socket, 'close', { signal: AbortSignal.timeout(2500) })
+      for (let i = 0; i < 64; i++) send({ ...viewer, kind: 'chat', id: String(i) })
+      send({ ...viewer, kind: 'gift', id: 'g', giftName: 'flower', count: 1, totalCoin: 100 })
+      assert.ok(shutdown.signal.aborted)
+      send({ ...viewer, kind: 'sc', id: 's' })
+      send({ kind: 'sc_del', ids: ['s'] })
+      send({}, cause === 'overflow' ? 'room_closed' : 'room_ready')
+      send({ kind: 'sc_del', ids: ['stale'] })
+      assert.equal((await closed)[0], 1013)
+      assert.ok(await memory.drain())
+      assert.equal(context.revocationStatus('blivechat-open:123:s'), 'saved')
+      assert.equal(context.revocationStatus('blivechat-open:123:stale'), undefined)
+      const notes = (await readFile(files[0], 'utf8')).trim().split('\n').slice(1)
+      assert.deepEqual(notes.map(line => JSON.parse(line)), ['g', 's'].map(id =>
+        ({ reason: 'input_gap', ids: ['blivechat-open:123:' + id] })))
+    } else if (cause === 'invalid-delete') {
+      send({ kind: 'sc_del', ids: ['a', '', null, 'b'] })
+      assert.ok(shutdown.signal.aborted)
+      send({ ...viewer, kind: 'chat', id: 'next' })
+      assert.ok(await memory.drain())
+      assert.equal(context.revocationStatus('blivechat-open:123:a'), 'saved')
+      assert.equal(context.revocationStatus('blivechat-open:123:b'), 'saved')
+      assert.equal(context.getCounts().revokedCount, 2)
+    } else {
+      send({ ...viewer, kind: 'chat', id: 'first' })
+      if (cause === 'reinitialize' || cause === 'implicit-reinit') {
+        send({}, 'room_ready')
+        assert.ok(shutdown.signal.aborted)
+      }
+      send({ ...viewer, kind: 'chat', id: 'next' })
+      await delay(0)
+    }
+    assert.ok(shutdown.signal.aborted)
+    assert.deepEqual(delivered, cause === 'delivery' ? ['blivechat-open:123:first'] : [])
+  })
+}
+
 test('BliveChat backpressure drains only same-room SC deletes from the received batch', async t => {
   const room = '123', token = 'a'.repeat(64)
   const metrics = new Metrics(), revoked: string[] = []
