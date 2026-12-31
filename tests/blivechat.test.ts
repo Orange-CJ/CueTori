@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter, once } from 'node:events'
 import { spawn } from 'node:child_process'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -12,6 +12,9 @@ import { pathToFileURL } from 'node:url'
 import WebSocket from 'ws'
 import { BliveChatInput, loadBliveChatBridgeConfig, parseBliveChatBridgeConfig } from '../server/BliveChatInput'
 import { BliveChatHostManager, resolveBliveChatExecutable } from '../server/BliveChatHostManager'
+import { BliveChatHandoff, armBliveChatHandoff } from '../server/BliveChatHandoff'
+import { checkBliveChatHandoff } from '../server/config-source.mjs'
+import { MemoryWriter } from '../server/MemoryWriter'
 import { ContextManager } from '../server/ContextManager'
 import { resolveRuntimeDirectory } from '../server/config'
 import { DanmakuInputManager } from '../server/DanmakuInputManager'
@@ -19,7 +22,9 @@ import { Recorder, ReplayInput } from '../server/DanmakuClient'
 import { normalizeWorld } from '../server/input/bilibili'
 import { Metrics } from '../server/Metrics'
 import { priority } from '../server/Window'
-import { baseSettings, makeDummyConfig, waitForWorker } from './fixtures'
+import { fixtureDir } from './fixtures/workspace'
+import { setupTurn } from './fixtures/turn'
+import { baseSettings, makeDummyConfig, makeEvent, waitForWorker } from './fixtures'
 
 test('BliveChat validates its own config and keeps open IDs through authenticated reconnect and replay', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'vtuber-blivechat-'))
@@ -182,6 +187,103 @@ test('BliveChatInput handles failed rejection writes and listener errors after b
   server.emit('error', new Error('listener failed'))
   assert.equal(server.listening, true)
 })
+
+test('protected BliveChat stops before a mixed batch can release a due SC window', async t => {
+  const dir = await fixtureDir(t)
+  const files = checkBliveChatHandoff(dir, join(dir, 'bridge.json'))
+  armBliveChatHandoff(files)
+  assert.throws(() => checkBliveChatHandoff(dir, null), /handoff pending/)
+  assert.throws(() => checkBliveChatHandoff(join(dir, 'other'), join(dir, 'bridge.json')), /handoff pending/)
+  assert.throws(() => armBliveChatHandoff(files), /EEXIST/)
+
+  const a = 'blivechat-open:123:A', b = 'blivechat-open:123:B'
+  const shutdown = new AbortController()
+  const memory = new MemoryWriter(async () => {}, new Metrics())
+  const { context, window, coordinator, events, metrics } = await setupTurn(t, () => assert.fail('unexpected request'), {
+    beforeEvent: event => event.id === a ? new Promise<never>(() => {}) : Promise.resolve(event),
+    shutdownSignal: shutdown.signal, onDirty: memory.schedule,
+  })
+  memory.beginShutdown() // Hold the pending snapshot until the delete forces its first write.
+  context.revoke(Array.from({ length: context.getCounts().revokedLimit - 1 }, (_, i) => 'p' + i))
+  let stops = 0
+  const handoff = new BliveChatHandoff(coordinator, memory, metrics, files, shutdown.signal, () => {
+    stops++
+    shutdown.abort()
+    coordinator.close()
+  })
+  let now = 100_000
+  t.mock.method(performance, 'now', () => now)
+  for (const id of [a, b]) window.accept(makeEvent({ id, text: id, source: 'blivechat-open', tags: ['sc'] }))
+  await Promise.resolve()
+  now += 450
+  assert.equal(window.hasCandidates, true)
+  handoff.revoke([a, a, b])
+  handoff.revoke([b])
+  assert.equal(stops, 1)
+  assert.equal(events.some(e => e.type === 'STATE_THINKING'), false)
+  assert.equal(context.revocationStatus(b), undefined)
+  assert.equal(coordinator.operatorStatus.recentPaid.find(r => r.text === b)?.outcome, 'cancelled')
+  assert.ok(await memory.drain())
+  assert.equal(context.revocationStatus(a), 'saved')
+  const [, failure] = (await readFile(files[0], 'utf8')).trim().split('\n')
+  assert.deepEqual(JSON.parse(failure), { reason: 'capacity', ids: [b] })
+})
+
+test('protected BliveChat can evict saved neighbours but checks each target of a shared write', async t => {
+  const dir = await fixtureDir(t)
+  const files = checkBliveChatHandoff(dir, join(dir, 'bridge.json'))
+  armBliveChatHandoff(files)
+  const context = new ContextManager(null)
+  const saved = Array.from({ length: context.getCounts().revokedLimit }, (_, i) => 'saved' + i)
+  context.importState({ schemaVersion: 1, revokedEventIds: saved })
+  const shutdown = new AbortController()
+  const write = Promise.resolve(true) // No snapshot callback for the new targets.
+  const handoff = new BliveChatHandoff({ context, revokeEvents: ids => context.revoke(ids) },
+    { prepareFlush: () => () => write }, new Metrics(), files, shutdown.signal, () => shutdown.abort())
+  handoff.revoke(['a', saved[0]])
+  handoff.revoke(['a', 'b'])
+  assert.equal(shutdown.signal.aborted, false)
+  assert.equal(context.revocationStatus(saved[0]), 'saved')
+  assert.equal(context.revocationStatus(saved[1]), undefined)
+  await write
+  assert.equal(shutdown.signal.aborted, true)
+  const [, failure, extra] = (await readFile(files[0], 'utf8')).trim().split('\n')
+  assert.deepEqual(JSON.parse(failure), { reason: 'save', ids: ['a', 'b'] })
+  assert.equal(extra, undefined)
+})
+
+for (const mode of ['duplicate', 'reentrant flush'] as const) {
+  test(`protected BliveChat checks the first write across ${mode} and a newer edit`, async t => {
+    const files = checkBliveChatHandoff(await fixtureDir(t), null)
+    armBliveChatHandoff(files)
+    const shutdown = new AbortController(), metrics = new Metrics()
+    const firstFails = mode === 'reentrant flush'
+    let attempts = 0
+    const memory = new MemoryWriter(async () => {
+      if (++attempts === (firstFails ? 1 : 2)) throw Error('injected save failure')
+    }, metrics)
+    t.after(() => memory.beginShutdown())
+    const context = new ContextManager(null, memory.schedule, undefined, shutdown.signal, () => {
+      if (firstFails && !attempts) {
+        void memory.flush()
+        context.applyMemoryOp({ op: 'clear_summary' })
+      }
+    })
+    const handoff = new BliveChatHandoff({ context, revokeEvents: ids => context.revoke(ids) },
+      memory, metrics, files, shutdown.signal, () => shutdown.abort())
+    handoff.revoke(['a'])
+    if (!firstFails) {
+      context.applyMemoryOp({ op: 'clear_summary' })
+      handoff.revoke(['a'])
+    }
+    assert.equal(await memory.force(), firstFails)
+    assert.equal(attempts, 2)
+    assert.equal(context.revocationStatus('a'), 'saved')
+    assert.equal(shutdown.signal.aborted, firstFails)
+    const notes = (await readFile(files[0], 'utf8')).trim().split('\n').slice(1)
+    assert.deepEqual(notes.map(row => JSON.parse(row)), firstFails ? [{ reason: 'save', ids: ['a'] }] : [])
+  })
+}
 
 test('BliveChat backpressure drains only same-room SC deletes from the received batch', async t => {
   const room = '123', token = 'a'.repeat(64)
