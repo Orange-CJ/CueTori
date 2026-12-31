@@ -98,6 +98,39 @@ class BliveChatBridgeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([frame['type'] for frame in sent], ['room_ready', 'event', 'room_closed'])
         self.assertEqual(sent[1]['raw']['text'], '你好')
 
+    async def test_protected_forward_stops_before_the_next_event_on_a_known_gap(self):
+        room = {'roomKey': {'type': AUTH_CODE_ROOM}, 'roomId': '42'}
+
+        async def source(cmd, data):
+            for command, payload in [(cmd, data), (SUPER_CHAT, {'content': 'later'})]:
+                frame = {'cmd': command, 'extra': room, 'data': payload}
+                yield SimpleNamespace(type=aiohttp.WSMsgType.TEXT, json=lambda: frame)
+
+        for cmd, data in [(ROOM_INIT, {'isSuccess': False}), (SUPER_CHAT, {'content': '你' * 1500}),
+                          (DEL_SUPER_CHAT, {'ids': []})]:
+            with self.subTest(cmd=cmd):
+                target = SimpleNamespace(send_str=AsyncMock())
+                await forward(source(cmd, data), target, '42', strict=True)
+                frames = [json.loads(call.args[0]) for call in target.send_str.await_args_list]
+                self.assertEqual(frames[-1], {'type': 'room_gap', 'room': '42'})
+                self.assertFalse(any(frame['type'] == 'event' for frame in frames))
+                if cmd == ROOM_INIT:
+                    self.assertEqual(len(frames), 1)
+
+    async def test_protected_delete_preserves_invalid_slots_for_the_input(self):
+        room = {'roomKey': {'type': AUTH_CODE_ROOM}, 'roomId': '42'}
+        ids = ['a', '', None, 2**53 + 1]
+
+        async def source():
+            yield SimpleNamespace(type=aiohttp.WSMsgType.TEXT, json=lambda: {
+                'cmd': DEL_SUPER_CHAT, 'extra': room, 'data': {'ids': ids},
+            })
+
+        for strict, expected in [(True, ['a', '', None, str(ids[-1])]), (False, ['a', str(ids[-1])])]:
+            target = SimpleNamespace(send_str=AsyncMock())
+            await forward(source(), target, '42', strict=strict)
+            self.assertEqual(json.loads(target.send_str.await_args.args[0])['raw']['ids'], expected)
+
     async def test_bulk_deletes_reach_the_kernel_in_order_within_frame_limit(self):
         room = {'roomKey': {'type': AUTH_CODE_ROOM}, 'roomId': '42'}
         ids = [str(10**18 + i) for i in range(400)]
