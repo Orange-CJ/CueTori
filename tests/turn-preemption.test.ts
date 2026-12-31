@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { type Payload, type ServerPayloads } from '../contracts/index'
 import { ContextManager } from '../server/ContextManager'
+import type { PaidFact } from '../server/turn/diagnostics'
 import { Metrics } from '../server/Metrics'
 import { DeviceSink } from '../server/DeviceSink'
 import { TurnRuntime } from '../server/TurnRuntime'
@@ -194,6 +195,8 @@ test('a paid turn waiting for first device credit can still be preempted and rep
         return false
       } },
   })
+  const attempts: Extract<PaidFact, { type: 'attempt' }>[] = []
+  turn.metrics.paidFact = fact => { if (fact.type === 'attempt') attempts.push(fact) }
   const waiting = once(submitted, 'waiting', { signal: AbortSignal.timeout(2500) })
   turn.window.accept(makeEvent({ tags: ['gift'], uid: '101' }))
   turn.window.flush()
@@ -214,6 +217,10 @@ test('a paid turn waiting for first device credit can still be preempted and rep
     [['gift', 'replied'], ['sc', 'replied']])
   const [gift, sc] = turn.coordinator.operatorStatus.recentPaid.map(row => turn.metrics.traces.read(row.id)!)
   assert.equal(gift.attempts, 2)
+  assert.deepEqual(attempts.map(row => [row.retry, row.accepted, row.started, row.cut]), [
+    [true, false, null, 'confirmed'], [false, true, null, 'none'], [false, true, null, 'none'],
+  ])
+  assert.deepEqual(attempts[0].keys, attempts[2].keys)
   assert.equal(gift.steps.find(s => s.code === 'priority')?.relatedTraceId, sc.traceId)
   assert.equal(sc.steps.find(s => s.code === 'preempt')?.relatedTraceId, gift.traceId)
 })

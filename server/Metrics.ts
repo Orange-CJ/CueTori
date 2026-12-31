@@ -1,9 +1,11 @@
 import { notify } from './types'
 import { TraceRecorder } from './TraceRecorder'
+import type { TurnDiagnostics } from './turn/diagnostics'
 import { StreamRecap } from './StreamRecap'
 import { TurnTimings } from './TurnTimings'
 import type { DanmakuSource, FaultCode, Health, TimingHistory, TurnTiming } from '../contracts/index'
 export class Metrics {
+  paidFact?: TurnDiagnostics['paidFact']
   readonly recap = new StreamRecap()
   readonly traces = new TraceRecorder(this.recap)
   readonly counters = new Map<string, number>()

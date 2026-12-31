@@ -49,6 +49,8 @@ export class InputRegistry {
 
   private ids(event: WorldEvent) { return this.keys.get(event) ?? [normalizeEventId(event.id)] }
 
+  memberIds(event: WorldEvent): readonly string[] { return [...this.ids(event)] }
+
   release(event: WorldEvent): void {
     for (const id of this.ids(event)) if (this.inFlight.delete(id)) this.remember(id)
   }

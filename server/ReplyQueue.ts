@@ -39,7 +39,7 @@ export class ReplyQueue {
 
   constructor(
     private readonly metrics: TurnDiagnostics,
-    private readonly inputs: Pick<InputRegistry, 'seal' | 'release' | 'packing' | 'candidates' | 'chatOrder'>,
+    private readonly inputs: Pick<InputRegistry, 'seal' | 'release' | 'packing' | 'candidates' | 'chatOrder' | 'memberIds'>,
     private readonly viewers: Pick<ViewerHistory, 'at'>,
     private readonly revoked: (id: string) => boolean,
   ) {}
@@ -91,8 +91,14 @@ export class ReplyQueue {
     if (outcome === 'revoked') row.nickname = row.text = ''
     this.recent.unshift({ eventId: normalizeEventId(event.id), row })
     if (this.recent.length > replyLimits.history) this.recent.pop()
+    // The row may be redacted by a later deletion before this batch publishes.
+    const fact = this.metrics.paidFact && {
+      type: 'receipt' as const, source: event.source, keys: this.inputs.memberIds(event),
+      id: row.id, outcome, quantity: event.gift?.count,
+    }
     const link = () => {
       this.linkTrace(event, row.id)
+      if (fact) notify('queue.paid', () => this.metrics.paidFact?.(fact))
       // An earlier report may have redacted the receipt before its alias existed.
       if (row.outcome !== outcome) this.finishTrace(event, row.outcome)
     }
