@@ -13,13 +13,14 @@ import WebSocket from 'ws'
 import { BliveChatInput, loadBliveChatBridgeConfig, parseBliveChatBridgeConfig } from '../server/BliveChatInput'
 import { BliveChatHostManager, resolveBliveChatExecutable } from '../server/BliveChatHostManager'
 import { BliveChatHandoff, armBliveChatHandoff } from '../server/BliveChatHandoff'
+import { BliveChatEvidence } from '../server/input/BliveChatEvidence'
 import { checkBliveChatHandoff } from '../server/config-source.mjs'
 import { MemoryWriter } from '../server/MemoryWriter'
 import { ContextManager } from '../server/ContextManager'
 import { resolveRuntimeDirectory } from '../server/config'
 import { DanmakuInputManager } from '../server/DanmakuInputManager'
 import { Recorder, ReplayInput } from '../server/DanmakuClient'
-import { normalizeWorld } from '../server/input/bilibili'
+import { digest, normalizeWorld } from '../server/input/bilibili'
 import { Metrics } from '../server/Metrics'
 import { priority } from '../server/Window'
 import { fixtureDir } from './fixtures/workspace'
@@ -190,10 +191,63 @@ test('BliveChatInput handles failed rejection writes and listener errors after b
   assert.equal(server.listening, true)
 })
 
+async function localRecord(dir: string, files: string[]) {
+  const session = armBliveChatHandoff(files)
+  const evidence = await BliveChatEvidence.open(dir, session, '123')
+  const key = (id: string) => digest(JSON.stringify([session, id]))
+  async function rows(complete = 1) {
+    await evidence.seal(performance.now() + 3000)
+    const path = join(dir, 'blivechat-evidence.' + session + '.local.d', 'record.local.json')
+    const raw = await readFile(path, 'utf8')
+    assert.ok(Buffer.byteLength(raw) <= 1 << 20)
+    const record = JSON.parse(raw)
+    assert.equal(record.session, session)
+    assert.equal(record.complete, complete)
+    assert.equal(record.rows.length, record.n)
+    return record.rows as Record<string, unknown>[]
+  }
+  return { evidence, key, rows }
+}
+
+test('protected BliveChat retains the first write result after an unconfirmed stop', async t => {
+  const dir = await fixtureDir(t)
+  const files = checkBliveChatHandoff(dir, null)
+  const { evidence, key, rows } = await localRecord(dir, files)
+  const shutdown = new AbortController(), metrics = new Metrics()
+  let writes = 0
+  const memory = new MemoryWriter(async () => {
+    if (++writes === 1) throw Error('injected first write failure')
+  }, metrics)
+  memory.beginShutdown()
+  const context = new ContextManager(null, memory.schedule)
+  const handoff = new BliveChatHandoff({ context, revokeEvents: ids => context.revoke(ids) },
+    memory, metrics, files, shutdown.signal, () => shutdown.abort(), evidence)
+  const id = 'blivechat-open:123:one'
+  handoff.revoke([id])
+  assert.ok(handoff.hasPendingChecks)
+  handoff.fail('stop')
+  evidence.markIncomplete()
+  assert.ok(await memory.drain())
+  assert.equal(writes, 2)
+  assert.equal(context.revocationStatus(id), 'saved')
+  assert.deepEqual((await rows(0)).map(r => [r.type, r.key, r.state]), [
+    ['register', key(id), 'new'], ['confirm', key(id), 'failed'],
+  ])
+})
+
+test('protected BliveChat preserves the prefix after evidence overflow', async t => {
+  const dir = await fixtureDir(t)
+  const { evidence, rows } = await localRecord(dir, checkBliveChatHandoff(dir, null))
+  for (let i = 1; i <= 10_000; i++) evidence.register(i, 'blivechat-open:123:one', 'pending')
+  const prefix = await rows(0)
+  assert.ok(prefix.length > 0 && prefix.length < 10_000)
+  assert.ok(prefix.every((r, i) => r.batch === i + 1))
+})
+
 test('protected BliveChat stops before a mixed batch can release a due SC window', async t => {
   const dir = await fixtureDir(t)
   const files = checkBliveChatHandoff(dir, join(dir, 'bridge.json'))
-  armBliveChatHandoff(files)
+  const { evidence, key, rows } = await localRecord(dir, files)
   assert.throws(() => checkBliveChatHandoff(dir, null), /handoff pending/)
   assert.throws(() => checkBliveChatHandoff(join(dir, 'other'), join(dir, 'bridge.json')), /handoff pending/)
   assert.throws(() => armBliveChatHandoff(files), /EEXIST/)
@@ -212,7 +266,7 @@ test('protected BliveChat stops before a mixed batch can release a due SC window
     stops++
     shutdown.abort()
     coordinator.close()
-  })
+  }, evidence)
   let now = 100_000
   t.mock.method(performance, 'now', () => now)
   for (const id of [a, b]) window.accept(makeEvent({ id, text: id, source: 'blivechat-open', tags: ['sc'] }))
@@ -229,6 +283,10 @@ test('protected BliveChat stops before a mixed batch can release a due SC window
   assert.equal(context.revocationStatus(a), 'saved')
   const [, failure] = (await readFile(files[0], 'utf8')).trim().split('\n')
   assert.deepEqual(JSON.parse(failure), { reason: 'capacity', ids: [b] })
+  assert.deepEqual((await rows()).map(r => [r.type, r.key, r.state]), [
+    ['register', key(a), 'new'], ['register', key(b), 'rejected'], ['register', key(b), 'rejected'],
+    ['confirm', key(a), 'saved'],
+  ])
 })
 
 test('protected BliveChat can evict saved neighbours but checks each target of a shared write', async t => {
@@ -256,8 +314,9 @@ test('protected BliveChat can evict saved neighbours but checks each target of a
 
 for (const mode of ['duplicate', 'reentrant flush'] as const) {
   test(`protected BliveChat checks the first write across ${mode} and a newer edit`, async t => {
-    const files = checkBliveChatHandoff(await fixtureDir(t), null)
-    armBliveChatHandoff(files)
+    const dir = await fixtureDir(t)
+    const files = checkBliveChatHandoff(dir, null)
+    const { evidence, rows } = await localRecord(dir, files)
     const shutdown = new AbortController(), metrics = new Metrics()
     const firstFails = mode === 'reentrant flush'
     let attempts = 0
@@ -272,7 +331,7 @@ for (const mode of ['duplicate', 'reentrant flush'] as const) {
       }
     })
     const handoff = new BliveChatHandoff({ context, revokeEvents: ids => context.revoke(ids) },
-      memory, metrics, files, shutdown.signal, () => shutdown.abort())
+      memory, metrics, files, shutdown.signal, () => shutdown.abort(), evidence)
     handoff.revoke(['a'])
     if (!firstFails) {
       context.applyMemoryOp({ op: 'clear_summary' })
@@ -284,6 +343,8 @@ for (const mode of ['duplicate', 'reentrant flush'] as const) {
     assert.equal(shutdown.signal.aborted, firstFails)
     const notes = (await readFile(files[0], 'utf8')).trim().split('\n').slice(1)
     assert.deepEqual(notes.map(row => JSON.parse(row)), firstFails ? [{ reason: 'save', ids: ['a'] }] : [])
+    const records = await rows()
+    assert.deepEqual(records.filter(r => r.type === 'confirm').map(r => r.state), [firstFails ? 'failed' : 'saved'])
   })
 }
 
