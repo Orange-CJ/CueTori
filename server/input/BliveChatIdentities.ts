@@ -18,7 +18,7 @@ type Identity = {
   ambiguous?: true
 }
 export type IdentityIssue = { id: string; incoming: Identity } & (
-  { reason: 'conflict'; previous: Identity } | { reason: 'capacity' }
+  { reason: 'conflict'; previous: Identity } | { reason: 'invalid_frame'; previous?: Identity } | { reason: 'capacity' }
 )
 
 function matches(row: Identity, kind: Identity['kind']): boolean {
@@ -167,6 +167,19 @@ export class BliveChatIdentities {
       this.stop([{ reason: 'conflict', id: event.id, previous, incoming }])
     }
     return 'conflict'
+  }
+
+  // Keep the first identity. Even a first sighting that failed to decode must
+  // block a same-batch delete before the stop callback can re-enter.
+  quarantine(rawId: string, kind: 'gift' | 'guard' | 'sc'): void {
+    const id = this.prefix + rawId
+    const previous = this.entries.get(id)
+    const incoming: Identity = { kind, conflict: true }
+    const issues: IdentityIssue[] = []
+    if (previous) previous.conflict = true
+    if (previous || this.add(id, incoming, issues))
+      issues.push({ reason: 'invalid_frame', id, previous, incoming })
+    this.stop(issues)
   }
 
   deletions(ids: readonly string[]): string[] {
