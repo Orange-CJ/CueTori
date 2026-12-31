@@ -374,6 +374,36 @@ test('protected BliveChat never grants SC deletion by the order of legacy refere
   }
 })
 
+test('saved BliveChat never falls back to Web when the bridge requests protection or has an invalid flag', async t => {
+  const config = makeDummyConfig({ room: '123' })
+  const path = join(await fixtureDir(t), 'bridge.json')
+  const bridge = { room: config.room, port: 19451, token: 'a'.repeat(64), strictHandoff: true }
+  let webStarts = 0
+  const input = new DanmakuInputManager({
+    config, metrics: new Metrics(), recorder: null, blivechatConfigPath: path,
+    observe: () => {}, onEvent: () => {},
+    createWeb: () => ({ async *events() { webStarts++ } }),
+  })
+  t.after(() => input.close())
+
+  for (const [patch, error] of [
+    [{ port: config.port }, /separate TCP port/],
+    [{ token: 'invalid' }, /token/],
+    [{ room: '456' }, /room/],
+    [{ strictHandoff: 'false' }, /strictHandoff/],
+    [{ strictHandoff: null }, /strictHandoff/],
+    [{}, /explicit managed startup/],
+  ] as const) {
+    await writeFile(path, JSON.stringify({ ...bridge, ...patch }))
+    await assert.rejects(input.start('blivechat', true), error)
+  }
+  assert.equal(webStarts, 0)
+
+  await writeFile(path, JSON.stringify({ ...bridge, room: '456', strictHandoff: false }))
+  assert.equal(await input.start('blivechat', true), 'web')
+  assert.equal(webStarts, 1)
+})
+
 test('protected BliveChat rejects conflicting retained sources before listening or falling back to Web', async t => {
   const room = '123', dir = await fixtureDir(t), files = checkBliveChatHandoff(dir, null)
   armBliveChatHandoff(files)

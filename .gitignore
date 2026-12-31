@@ -35,6 +35,7 @@ vts-profiles.json.*
 .env.*
 config.local.json
 /config.local.json.*.tmp
+blivechat-identities.*.tmp
 config.*.local.json
 __pycache__/
 

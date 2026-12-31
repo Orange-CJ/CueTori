@@ -1,7 +1,8 @@
 import type { DanmakuSource, LiveDanmakuSource, OperatorDiagnostics, WorldEvent } from '../contracts/index'
-import { BliveChatInput, loadBliveChatBridgeConfig, type BliveChatBridgeConfig } from './BliveChatInput'
+import { BliveChatInput, loadBliveChatBridgeConfig, parseBliveChatBridgeConfig, type BliveChatBridgeConfig } from './BliveChatInput'
 import type { BliveChatHandoff } from './BliveChatHandoff'
 import type { Config } from './config'
+import { readBliveChatBridgeFile } from './config-source.mjs'
 import { DanmakuClient, ReplayInput, type Recorder } from './DanmakuClient'
 import type { Metrics } from './Metrics'
 
@@ -146,16 +147,14 @@ export class DanmakuInputManager {
     }
     if (initialSource === 'blivechat') {
       try {
-        const bridge = this.deps.startupBridge ?? await loadBliveChatBridgeConfig(
-          this.deps.blivechatConfigPath!,
-          this.deps.config.room,
-          this.deps.config.port,
-          this.deps.config.blivechatPort
-        )
-        if (bridge.strictHandoff) {
-          allowPersistedFallback = false
-          if (!this.deps.handoff) throw new Error('Protected BliveChat requires explicit managed startup')
-        }
+        const { startupBridge, blivechatConfigPath, config } = this.deps
+        const raw = startupBridge ?? await readBliveChatBridgeFile(blivechatConfigPath!)
+        // Decide fallback before validation can reject another field in the same file.
+        const strict: unknown = raw?.strictHandoff
+        if (strict !== undefined && strict !== false) allowPersistedFallback = false
+        const bridge = startupBridge ?? parseBliveChatBridgeConfig(raw, config.room, config.port, config.blivechatPort)
+        if (bridge.strictHandoff && !this.deps.handoff)
+          throw new Error('Protected BliveChat requires explicit managed startup')
         if (this.closed) throw new Error('内核正在关闭')
         const input = this.makeBliveChat(bridge)
         await input.listen()
