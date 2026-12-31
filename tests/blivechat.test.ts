@@ -521,6 +521,8 @@ test('BliveChat backpressure drains only same-room SC deletes from the received 
   send({}, room, 'room_ready')
   const common = { open_id: 'u', nickname: 'n', text: 'hello' }
   send({ ...common, kind: 'sc', id: 'paid' })
+  send({ ...common, kind: 'gift', id: 'paid', giftName: 'flower', count: 1, nickname: null })
+  assert.equal(metrics.counters.get('input.filtered'), 1)
   for (let i = 1; i <= 64; i++) send({ ...common, kind: 'chat', id: String(i) })
   send({ kind: 'sc_del', ids: ['wrong'] }, '456')
   send({ kind: 'sc_del', ids: ['paid'] })

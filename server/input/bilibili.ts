@@ -8,6 +8,12 @@ export const isRecordingSource = (source: unknown) => source === 'bilibili' || s
 
 export const bridgeIdPattern = /^[A-Za-z0-9_.:-]{1,160}$/u
 
+// Quarantine must cover exactly the key a subsequent SC deletion can target.
+export function bridgeTargetId(value: unknown): string | null {
+  const id = typeof value === 'string' ? value.trim() : ''
+  return bridgeIdPattern.test(id) ? id : null
+}
+
 const guardNames = { 1: '总督', 2: '提督', 3: '舰长' } as const
 const guardName = (level: unknown): string => level === 1 || level === 2 || level === 3 ? guardNames[level] : '大航海'
 const giftKind = (gold: unknown) =>
@@ -172,9 +178,8 @@ export function normalizeRevocations(raw: unknown, source: string, room: string)
     if (message.kind !== 'sc_del' || !Array.isArray(message.ids)) return []
     const revoked: string[] = []
     for (const item of message.ids) {
-      if (typeof item !== 'string') continue
-      const id = item.trim()
-      if (bridgeIdPattern.test(id)) revoked.push(`${source}:${room}:${id}`)
+      const id = bridgeTargetId(item)
+      if (id) revoked.push(`${source}:${room}:${id}`)
     }
     return revoked
   }
