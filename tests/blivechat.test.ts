@@ -287,6 +287,43 @@ for (const mode of ['duplicate', 'reentrant flush'] as const) {
   })
 }
 
+test('protected BliveChat checks identity before dispatching a mixed delete in the same batch', async t => {
+  const room = '123', token = 'b'.repeat(64), prefix = 'blivechat-open:123:'
+  const files = checkBliveChatHandoff(await fixtureDir(t), null)
+  armBliveChatHandoff(files)
+  const shutdown = new AbortController(), metrics = new Metrics(), calls: string[][] = []
+  const memory = new MemoryWriter(async () => {}, metrics)
+  t.after(() => memory.beginShutdown())
+  const context = new ContextManager(null, memory.schedule)
+  const handoff = new BliveChatHandoff({ context, revokeEvents: ids => {
+    assert.ok(shutdown.signal.aborted)
+    calls.push([...ids])
+    return context.revoke(ids)
+  } }, memory, metrics, files, shutdown.signal, () => shutdown.abort())
+  const input = new BliveChatInput(makeDummyConfig({ room }), metrics, () => {},
+    { room, port: 0, token, strictHandoff: true }, null, undefined, handoff)
+  const port = await input.listen()
+  const stop = new AbortController(), inbox = input.events(stop.signal)
+  const first = inbox.next()
+  const socket = new WebSocket(`ws://127.0.0.1:${port}/events`, { headers: { Authorization: 'Bearer ' + token } })
+  t.after(async () => { socket.terminate(); stop.abort(); await inbox.return(undefined) })
+  await once(socket, 'open')
+  const [peer] = input['ws']!.clients
+  const send = (raw: object, type = 'event') =>
+    peer.emit('message', Buffer.from(JSON.stringify({ type, room, raw })), false)
+  send({}, 'room_ready')
+  const viewer = { open_id: 'u', nickname: 'n' }
+  send({ ...viewer, kind: 'gift', id: 'g', giftName: 'flower', count: 1, totalCoin: 100 })
+  send({ ...viewer, kind: 'sc', id: 's', text: 'hello' })
+  send({ kind: 'sc_del', ids: ['g', 's', 's', 'late'] })
+  assert.deepEqual(calls, [[prefix + 's', prefix + 'late']])
+  assert.equal((await first).value?.id, prefix + 'g')
+  assert.ok(await memory.drain())
+  assert.equal(context.revocationStatus(prefix + 'g'), undefined)
+  assert.equal(context.revocationStatus(prefix + 's'), 'saved')
+  assert.equal(context.revocationStatus(prefix + 'late'), 'saved')
+})
+
 test('protected BliveChat retains member identity across handoff without trusting the paid flag alone', async t => {
   const files = checkBliveChatHandoff(await fixtureDir(t), null)
   armBliveChatHandoff(files)
@@ -335,6 +372,31 @@ test('protected BliveChat never grants SC deletion by the order of legacy refere
     assert.deepEqual(book.deletions([mixed, summary, trait, valid]), [valid])
     assert.ok(shutdown.signal.aborted)
   }
+})
+
+test('protected BliveChat rejects conflicting retained sources before listening or falling back to Web', async t => {
+  const room = '123', dir = await fixtureDir(t), files = checkBliveChatHandoff(dir, null)
+  armBliveChatHandoff(files)
+  const shutdown = new AbortController(), metrics = new Metrics()
+  const context = new ContextManager(null, undefined, { enabled: false, ttlDays: 30, persistHistory: true })
+  const pair = { eventId: 'blivechat-open:123:same', ask: 'question', said: 'answer', ending: 'done' }
+  context.importState({ schemaVersion: 1, history: [{ ...pair, id: 'a', kind: 'gift' }],
+    pendingSummary: [{ ...pair, id: 'b', kind: 'sc' }] }, { autoDrain: false })
+  const handoff = new BliveChatHandoff({ context, revokeEvents: ids => context.revoke(ids) },
+    { prepareFlush: () => async () => true }, metrics, files, shutdown.signal, () => shutdown.abort())
+  let listening = false
+  const input = new DanmakuInputManager({
+    config: makeDummyConfig({ room }), metrics, recorder: null, handoff,
+    startupBridge: { room, port: 0, token: 'a'.repeat(64), strictHandoff: true },
+    blivechatConfigPath: join(dir, 'bridge.json'), onEvent: () => assert.fail('unexpected input'),
+    observe: (_, event) => { if (event.type === 'listening') listening = true },
+  })
+  t.after(() => input.close())
+  await assert.rejects(input.start('blivechat', true), /identity conflict/)
+  assert.ok(shutdown.signal.aborted)
+  assert.equal(listening, false)
+  assert.equal(context.exportState().pendingSummary?.length, 1)
+  assert.throws(() => checkBliveChatHandoff(dir, null), /handoff pending/)
 })
 
 test('BliveChat backpressure drains only same-room SC deletes from the received batch', async t => {

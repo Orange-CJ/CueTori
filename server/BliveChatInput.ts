@@ -9,7 +9,8 @@ import { defaultBlivechatPort, readBliveChatBridgeFile } from './config-source.m
 import type { Recorder } from './DanmakuClient'
 import { decodeFrame, digest } from './input/bilibili'
 import type { Metrics } from './Metrics'
-import { Channel, notify, notifyCount } from './types'
+import { Channel, isRecord, notify, notifyCount } from './types'
+import type { BliveChatIdentities } from './input/BliveChatIdentities'
 import { blivechatSource } from '../contracts/chatIdentity'
 
 export interface BliveChatBridgeConfig { port: number; token: string; room: string; strictHandoff?: boolean }
@@ -54,6 +55,7 @@ export class BliveChatInput {
   private binding: Promise<number> | null = null
   private closing: Promise<void> | null = null
   private stopped = false
+  private readonly identities?: BliveChatIdentities
   private active = false
   private roomReady = false
 
@@ -67,6 +69,7 @@ export class BliveChatInput {
     private readonly handoff?: BliveChatHandoff
   ) {
     if (Boolean(bridge.strictHandoff) !== Boolean(handoff)) throw new Error('BliveChat handoff not configured')
+    this.identities = handoff?.openRoom(bridge.room)
   }
 
   private observe(source: string, data: Record<string, unknown>): void {
@@ -148,17 +151,36 @@ export class BliveChatInput {
           // listen() reserves the port before the old source finishes draining.
           if (!this.active || (!this.roomReady && closing !== 'deletes') || frame.type !== 'event') return
           const receivedAt = Date.now()
-          const { revoked, event } = decodeFrame(frame.raw, receivedAt, blivechatSource, this.bridge.room, this.config)
+          const raw = frame.raw
+          const { revoked, event } = decodeFrame(raw, receivedAt, blivechatSource, this.bridge.room, this.config)
+          let recording = raw
+          if (this.identities && isRecord(raw)) {
+            if (raw.kind === 'sc_del') {
+              if (!Array.isArray(raw.ids) || !raw.ids.length || raw.ids.length !== revoked.length)
+                this.handoff!.fail('invalid_delete')
+              const allowed = this.identities.deletions(revoked)
+              if (!allowed.length) return
+              // Stop on any conflict before the one call that can release a waiting window.
+              this.handoff!.revoke(allowed)
+              // The ordinary replay reader must never see the excluded targets.
+              const prefix = blivechatSource + ':' + this.bridge.room + ':'
+              recording = { kind: 'sc_del', ids: allowed.map(id => id.slice(prefix.length)) }
+            } else if (event) {
+              const result = this.identities.admit(event, raw)
+              if (result !== 'accept') {
+                notifyCount(this.metrics, 'input.blivechat_' + result)
+                return
+              }
+            }
+          }
           if ((closing || this.handoff?.signal.aborted) && !revoked.length) return
           if (event && this.queue.length === this.queue.maxCapacity) {
             rejectClient(1013)
             notifyCount(this.metrics, 'input.blivechat_backpressure')
             return
           }
-          // A recorder can re-enter the application. Protected deletes have to go first.
-          if (revoked.length && this.handoff) this.handoff.revoke(revoked)
-          if (this.recorder && frame.raw !== undefined) notify('blivechat.record', () =>
-            this.recorder!.record(frame.raw, receivedAt, blivechatSource, this.bridge.room))
+          if (this.recorder && recording !== undefined) notify('blivechat.record', () =>
+            this.recorder!.record(recording, receivedAt, blivechatSource, this.bridge.room))
           if (revoked.length) {
             if (!this.handoff) this.onRevoke(revoked)
             this.observe('blivechat', this.handoff
@@ -167,6 +189,7 @@ export class BliveChatInput {
             return
           }
           if (event === null) { notifyCount(this.metrics, 'input.filtered'); return }
+          if (this.handoff?.signal.aborted) return
           void this.queue.push(event)
           this.observe('blivechat', { type: 'received', connection, id: event.id,
             viewer: digest(event.uid!), tags: [...event.tags], kind: event.tags[0] })
@@ -219,6 +242,9 @@ export class BliveChatInput {
     if (server !== null && server.listening) {
       server.closeAllConnections?.()
       await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+    if (this.active && this.identities) {
+      try { await this.identities.close() } catch { this.handoff!.fail('identity_save') }
     }
   }
 
