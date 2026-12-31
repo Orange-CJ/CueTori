@@ -1,4 +1,4 @@
-import type { FaultCode, MemoryChatPair, TurnTiming, WorldEvent } from '../../contracts/index'
+import type { FaultCode, MemoryChatPair, PaidOutcome, TurnTiming, WorldEvent } from '../../contracts/index'
 import type { TraceCode, TraceStep } from '../../contracts/trace'
 import type { RequestProgress } from '../types'
 
@@ -17,7 +17,15 @@ export interface TurnTrace {
   requestObserver(event: WorldEvent): (signal: RequestProgress | { type: 'content_finished' }) => void
 }
 
+// Host-only snapshots. An attempt can be retried with different members or never reach playback.
+export type PaidFact =
+  | { type: 'input'; source: string; key: string }
+  | { type: 'receipt'; source: string; keys: readonly string[]; id: string; outcome: PaidOutcome; quantity?: number }
+  | { type: 'attempt'; source: string; keys: readonly string[]; turn: string; retry: boolean
+      accepted: boolean; started: true | null; ended: boolean; cut: 'none' | 'confirmed' | 'unconfirmed' }
+
 export interface TurnDiagnostics {
+  paidFact?: (fact: PaidFact) => void
   // Health state is retained even when reporting is disabled.
   readonly faults: Set<FaultCode>
   readonly traces: TurnTrace

@@ -65,6 +65,8 @@ test('a model hold during manual reply wins even with a filler stop outstanding'
 
 test('cross-window gift aliases exist before the first merge can clear the queue', async t => {
   const { coordinator: c, window, metrics } = await setupTurn(t, () => assert.fail())
+  const receipts: (readonly string[])[] = []
+  metrics.paidFact = fact => { if (fact.type === 'receipt') receipts.push(fact.keys) }
   await c.handleCommand({ type: 'QUEUE_CONTROL', op: 'pause', requestId: 'p' })
   const gift = (id: string) => window.accept(makeEvent({ id, uid: 'giver', tags: ['gift'], text: '送出 鲜花 ×1' }))
   gift('A')
@@ -78,6 +80,7 @@ test('cross-window gift aliases exist before the first merge can clear the queue
   gift('C')
   window.flush()
   const [row] = c.operatorStatus.recentPaid
+  assert.deepEqual(receipts, [['A', 'B', 'C']])
   assert.equal(row.outcome, 'cancelled')
   assert.equal(metrics.traces.read(row.id)?.outcome, row.outcome)
   assert.equal(window.inputs['inFlight'].size, 0)

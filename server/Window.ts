@@ -147,6 +147,8 @@ export class Window {
     const slot: PendingInput = { original: event, arrived, abort }
     this.filtering.push(slot)
     notify('window.receive', () => this.metrics.traces.receive(event, paid))
+    if (paid && this.metrics.paidFact) notify('window.paid', () =>
+      this.metrics.paidFact?.({ type: 'input', source: event.source, key: event.id }))
     if (this.filtering.length > filterLimit) this.drainFilters()
     if (abort?.signal.aborted) return
     let check: ReturnType<BeforeEvent>

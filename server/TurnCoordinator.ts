@@ -741,6 +741,18 @@ export class TurnCoordinator<Hub extends { publish: Submit } = { publish: Submit
       this.queue.settle(decision, outcome, turn.revoked)
       this.scheduleNextPending()
     }
+    if (decision.kind === 'paid' && this.deps.metrics.paidFact) notify('turn.paid', async () => {
+      const { playback } = turn
+      // Only a confirmed segment is positive evidence. A stop can include a prior filler.
+      const started = playback.startedSegments().next().done ? null : true
+      const stop = playback.cutoffResult
+      const cut = !stop ? 'none' : await stop ? 'confirmed' : 'unconfirmed'
+      return this.deps.metrics.paidFact?.({
+        type: 'attempt', source: decision.selected.source, keys: this.window.inputs.memberIds(decision.selected),
+        turn: decision.id, retry: outcome === 'retry', accepted: playback.firstAccepted !== null,
+        started, ended: playback.ended, cut,
+      })
+    })
   }
 
   protected get localId() { return this.local.id }

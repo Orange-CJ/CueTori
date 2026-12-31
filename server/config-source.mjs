@@ -214,6 +214,12 @@ export function resolveBlivechatPort(value, kernelPort, enabled = true) {
   return port
 }
 
+// Even an invalid opt-in must fail closed before validation of unrelated fields.
+/** @param {{strictHandoff?: unknown, localEvidence?: unknown} | null | undefined} raw */
+export function requiresBliveChatHandoff(raw) {
+  return [raw?.strictHandoff, raw?.localEvidence].some(flag => flag !== undefined && flag !== false)
+}
+
 /** @param {string} runtime @param {unknown} bridge */
 export function checkBliveChatHandoff(runtime, bridge) {
   const files = [resolve(runtime, 'blivechat-handoff.local.jsonl')]

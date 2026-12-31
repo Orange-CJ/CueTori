@@ -4,14 +4,17 @@ import { dirname } from 'node:path'
 import { BliveChatIdentities, identityLimit, type IdentityIssue } from './input/BliveChatIdentities'
 import type { TurnRuntime } from './TurnRuntime'
 import type { MemoryWriter } from './MemoryWriter'
+import type { BliveChatEvidence } from './input/BliveChatEvidence'
 import type { Metrics } from './Metrics'
-import { normalizeEventId, notifyCount } from './types'
+import { normalizeEventId, notify, notifyCount, readDiagnostic } from './types'
 
 // A protected run stays pending even after a clean exit. Only offline reconciliation
 // can release it. Keep one anchor with the bridge if the runtime is replaced.
-export function armBliveChatHandoff(files: readonly string[]): void {
-  const header = JSON.stringify({ session: randomUUID(), started: Date.now() }) + '\n'
+export function armBliveChatHandoff(files: readonly string[]): string {
+  const session = randomUUID()
+  const header = JSON.stringify({ session, started: Date.now() }) + '\n'
   for (const file of files) writeFileSync(file, header, { flag: 'wx', mode: 0o600, flush: true })
+  return session
 }
 
 type Session = Pick<TurnRuntime, 'context' | 'revokeEvents'>
@@ -44,9 +47,11 @@ export class BliveChatHandoff {
     private readonly files: readonly string[],
     readonly signal: AbortSignal,
     private readonly stop: () => void,
+    readonly evidence?: BliveChatEvidence,
   ) {}
 
   get hasFailed(): boolean { return this.failed }
+  get hasPendingChecks(): boolean { return this.checks.size !== 0 }
 
   openRoom(room: string): BliveChatIdentities {
     return new BliveChatIdentities(room, dirname(this.files[0]), this.turn.context.exportState(),
@@ -82,6 +87,8 @@ export class BliveChatHandoff {
   revoke(ids: readonly string[]): void {
     const targets = new Set(ids.map(normalizeEventId))
     const check: SaveCheck = { ids: new Set(targets) }
+    const { evidence } = this
+    const batch = evidence && readDiagnostic('blivechat.batch', () => evidence.nextBatch())
     try {
       const risk = exceedsCapacity(this.turn, targets)
       if (risk) this.halt()
@@ -91,17 +98,23 @@ export class BliveChatHandoff {
         for (const id of check.ids) if (other.ids.has(id)) check.ids.delete(id)
       this.checks.add(check)
       const flush = this.memory.prepareFlush()
-      const { rejected, needsSave } = this.turn.revokeEvents([...targets])
+      const { added, rejected, needsSave } = this.turn.revokeEvents([...targets])
       if (rejected.size) {
         this.fail('capacity', [...rejected])
         notifyCount(this.metrics, 'sc.revoke_rejected', rejected.size)
         for (const id of rejected) check.ids.delete(id)
       } else if (risk) this.fail('registration', [...targets])
+      if (evidence && batch !== undefined) for (const id of targets) {
+        notify('blivechat.register', () => evidence.register(batch, id,
+          rejected.has(id) ? 'rejected' : added.has(id) ? 'new' :
+            this.turn.context.revocationStatus(id) === 'saved' ? 'existing' : 'pending'))
+      }
       if (!needsSave) return
       for (const id of check.ids) if (this.turn.context.revocationStatus(id) === 'saved') check.ids.delete(id)
       if (check.ids.size) this.confirm(check, flush)
     } catch {
       this.fail('registration', [...targets])
+      this.evidence?.markIncomplete()
     } finally {
       if (!check.write) this.checks.delete(check)
     }
@@ -111,6 +124,7 @@ export class BliveChatHandoff {
     let write: Promise<boolean>
     try { write = flush() } catch {
       this.fail('save', [...check.ids])
+      if (this.evidence) notify('blivechat.confirm', () => this.evidence?.confirm(check.ids, false))
       return
     }
     for (const other of this.checks) {
@@ -123,6 +137,7 @@ export class BliveChatHandoff {
       this.checks.delete(check)
       const unresolved = [...check.ids].filter(id => !ok || this.turn.context.revocationStatus(id) !== 'saved')
       if (unresolved.length) this.fail('save', unresolved)
+      if (this.evidence) notify('blivechat.confirm', () => this.evidence?.confirm(check.ids, ok, new Set(unresolved)))
     }
     void write.then(finish, () => finish(false))
   }
