@@ -214,6 +214,22 @@ export function resolveBlivechatPort(value, kernelPort, enabled = true) {
   return port
 }
 
+/** @param {string} runtime @param {unknown} bridge */
+export function checkBliveChatHandoff(runtime, bridge) {
+  const files = [resolve(runtime, 'blivechat-handoff.local.jsonl')]
+  if (typeof bridge === 'string' && bridge.trim()) files.push(resolve(bridge.trim()) + '.handoff.local.jsonl')
+  // Any entry (including a truncated file or dangling link) blocks reuse.
+  if (files.some(file => lstatSync(file, { throwIfNoEntry: false })))
+    throw new Error('BliveChat handoff pending. Reconcile the previous session offline before restarting.')
+  return files
+}
+
+/** @param {string} path */
+export async function readBliveChatBridgeFile(path) {
+  const body = await readFile(path, 'utf8')
+  try { return parseConfigJson(body) } catch { throw new Error('Invalid JSON in BliveChat bridge config') }
+}
+
 /** @param {string} text */
 export function parseConfigJson(text) {
   return JSON.parse(text.replace(/^\uFEFF/u, ''))

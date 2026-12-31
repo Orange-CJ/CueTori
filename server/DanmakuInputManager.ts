@@ -1,6 +1,8 @@
 import type { DanmakuSource, LiveDanmakuSource, OperatorDiagnostics, WorldEvent } from '../contracts/index'
-import { BliveChatInput, loadBliveChatBridgeConfig, type BliveChatBridgeConfig } from './BliveChatInput'
+import { BliveChatInput, loadBliveChatBridgeConfig, parseBliveChatBridgeConfig, type BliveChatBridgeConfig } from './BliveChatInput'
+import type { BliveChatHandoff } from './BliveChatHandoff'
 import type { Config } from './config'
+import { readBliveChatBridgeFile } from './config-source.mjs'
 import { DanmakuClient, ReplayInput, type Recorder } from './DanmakuClient'
 import type { Metrics } from './Metrics'
 
@@ -21,6 +23,8 @@ export interface DanmakuInputManagerDeps {
   onEvent: (event: WorldEvent) => void
   onRevoke?: (ids: readonly string[]) => void
   blivechatConfigPath: string | null
+  startupBridge?: BliveChatBridgeConfig
+  handoff?: BliveChatHandoff
   replay?: { path: string; speed: number; signal: AbortSignal } | null
   createWeb?: () => DanmakuStream
   createBliveChat?: (bridge: BliveChatBridgeConfig) => BliveChatStream
@@ -66,7 +70,8 @@ export class DanmakuInputManager {
           this.deps.observe,
           bridge,
           this.deps.recorder,
-          this.deps.onRevoke
+          this.deps.onRevoke,
+          this.deps.handoff
         )
   }
 
@@ -76,20 +81,31 @@ export class DanmakuInputManager {
     const signal = this.deps.replay ? AbortSignal.any([abort.signal, this.deps.replay.signal]) : abort.signal
     this.replayEnded = false
     this.activeAbort = abort
+    const handoff = this.current === 'blivechat' ? this.deps.handoff : undefined
     this.activeLoop = (async () => {
       try {
         for await (const event of stream.events(signal)) {
           if (signal.aborted) break
+          // Keep the transport alive for already received deletes until shutdown drains it.
+          if (handoff?.signal.aborted) continue
           try {
-            this.deps.onEvent(event)
+            const delivered: unknown = this.deps.onEvent(event)
+            // Delivery is synchronous. Never keep the shutdown drain waiting on a replacement callback.
+            if (handoff && typeof (delivered as PromiseLike<unknown> | undefined)?.then === 'function') {
+              void Promise.resolve(delivered).catch(() => console.error('input.delivery_rejected'))
+              throw new Error('Protected BliveChat requires synchronous delivery')
+            }
           } catch (error) {
+            if (handoff) handoff.fail('input_gap', [event.id])
+            else console.error('input.delivery_failed', event.id, error)
             this.deps.metrics.count('input.delivery_failed')
-            console.error('input.delivery_failed', event.id, error)
           }
         }
+        if (handoff && !signal.aborted && !handoff.signal.aborted) handoff.fail('input_gap')
         if (this.current === 'replay' && !signal.aborted) this.replayEnded = true
       } catch (error) {
         if (!signal.aborted) {
+          if (handoff && !handoff.signal.aborted) handoff.fail('input_gap')
           this.deps.metrics.faults.add('bili_down')
           console.error('input.io', String(error))
         }
@@ -131,12 +147,14 @@ export class DanmakuInputManager {
     }
     if (initialSource === 'blivechat') {
       try {
-        const bridge = await loadBliveChatBridgeConfig(
-          this.deps.blivechatConfigPath!,
-          this.deps.config.room,
-          this.deps.config.port,
-          this.deps.config.blivechatPort
-        )
+        const { startupBridge, blivechatConfigPath, config } = this.deps
+        const raw = startupBridge ?? await readBliveChatBridgeFile(blivechatConfigPath!)
+        // Decide fallback before validation can reject another field in the same file.
+        const strict: unknown = raw?.strictHandoff
+        if (strict !== undefined && strict !== false) allowPersistedFallback = false
+        const bridge = startupBridge ?? parseBliveChatBridgeConfig(raw, config.room, config.port, config.blivechatPort)
+        if (bridge.strictHandoff && !this.deps.handoff)
+          throw new Error('Protected BliveChat requires explicit managed startup')
         if (this.closed) throw new Error('内核正在关闭')
         const input = this.makeBliveChat(bridge)
         await input.listen()
@@ -166,6 +184,7 @@ export class DanmakuInputManager {
       if (this.closed) throw new Error('内核正在关闭')
       if (this.current === 'replay') throw new Error('回放模式下不支持切换实时弹幕源')
       if (this.current === target) return
+      if (this.deps.handoff) throw new Error('受保护的 BliveChat 场次不允许切换弹幕源')
 
       if (target === 'blivechat') {
         if (!this.blivechatAvailable) {
@@ -178,6 +197,7 @@ export class DanmakuInputManager {
           this.deps.config.blivechatPort
         )
         if (this.closed) throw new Error('内核正在关闭')
+        if (bridge.strictHandoff) throw new Error('受保护的 BliveChat 需要单独启动托管内核')
         const next = this.makeBliveChat(bridge)
         await next.listen()
         await this.stopActive()

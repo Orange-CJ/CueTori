@@ -39,6 +39,13 @@ export class MemoryWriter {
     this.timer = setTimeout(() => void this.write(), delayMs)
   }
 
+  // Capture before a synchronous change. Its notifications may start the write
+  // and schedule a newer snapshot before the caller can ask for the result.
+  prepareFlush(): () => Promise<boolean> {
+    const before = this.revision
+    return () => this.active && this.active.revision > before ? this.active.done : this.flush()
+  }
+
   // An ACK belongs to the first write covering this command, even if another snapshot arrives.
   flush = (): Promise<boolean> => {
     if (this.saved === this.revision) return Promise.resolve(true)

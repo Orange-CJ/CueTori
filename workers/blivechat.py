@@ -19,7 +19,7 @@ AUTH_CODE_ROOM = 2
 MAX_OUTBOUND_FRAME_BYTES = 8192
 
 
-def event_from_command(command, data):
+def event_from_command(command, data, *, strict=False):
     # BliveChat v1.10.4 sends compact arrays for text and objects for other events.
     if command == TEXT:
         if not isinstance(data, list) or len(data) < 18 or (len(data) > 18 and data[18]):
@@ -31,8 +31,12 @@ def event_from_command(command, data):
         raw_ids = data.get('ids')
         if not isinstance(raw_ids, list):
             return None
-        ids = [str(item) for item in raw_ids if item is not None and str(item)]
-        return {'kind': 'sc_del', 'ids': ids} if ids else None
+        if strict:
+            # Keep invalid slots so the input can stop before revoking the valid subset.
+            ids = [str(item) if type(item) in (str, int) else None for item in raw_ids]
+        else:
+            ids = [str(item) for item in raw_ids if item is not None and str(item)]
+        return {'kind': 'sc_del', 'ids': ids} if any(ids) else None
     msg_id = data.get('id')
     common = {
         'id': str(msg_id) if msg_id is not None else None,
@@ -63,7 +67,8 @@ async def watch_delivery(target, source):
     await source.close()
 
 
-async def send_frame(target, frame):
+async def send_frame(target, frame, *, strict=False):
+    """Return False when the protected relay has to stop forwarding this batch."""
     payload = json.dumps(frame, ensure_ascii=True)
     size = len(payload)
     if size > MAX_OUTBOUND_FRAME_BYTES:
@@ -72,14 +77,18 @@ async def send_frame(target, frame):
             ids = raw['ids']
             middle = len(ids) // 2
             for part in (ids[:middle], ids[middle:]):
-                await send_frame(target, {**frame, 'raw': {**raw, 'ids': part}})
-            return
+                if not await send_frame(target, {**frame, 'raw': {**raw, 'ids': part}}, strict=strict):
+                    return False
+            return True
+        if strict:
+            return False
         print(f'Dropped oversized BliveChat frame ({size} bytes)', file=sys.stderr, flush=True)
-        return
-    await target.send_str(payload)
+    else:
+        await target.send_str(payload)
+    return True
 
 
-async def forward(source, target, room):
+async def forward(source, target, room, *, strict=False):
     ready = False
     async for message in source:
         if message.type != aiohttp.WSMsgType.TEXT:
@@ -108,20 +117,35 @@ async def forward(source, target, room):
         room_id = extra.get('roomId')
         if room_id is None or str(room_id) != room:
             continue
-        if command == DEL_ROOM and ready:
+        if extra.get('isFromPlugin'):
+            continue
+        if command == DEL_ROOM and (ready or strict):
             ready = False
             await send_frame(target, {'type': 'room_closed', 'room': room})
+            if strict:
+                return
         elif command == ROOM_INIT:
+            data = frame.get('data')
+            if strict and isinstance(data, dict) and data.get('isSuccess') is False:
+                break
             ready = True
             await send_frame(target, {'type': 'room_ready', 'room': room})
             print('Authorized room ready', flush=True)
-        elif not extra.get('isFromPlugin') and command in (TEXT, GIFT, MEMBER, SUPER_CHAT, DEL_SUPER_CHAT):
+        elif command in (TEXT, GIFT, MEMBER, SUPER_CHAT, DEL_SUPER_CHAT):
+            raw = event_from_command(command, frame.get('data'), strict=strict)
+            if raw is None:
+                if strict and command != TEXT:
+                    break
+                continue
             if not ready:
                 ready = True
                 await send_frame(target, {'type': 'room_ready', 'room': room})
-            raw = event_from_command(command, frame.get('data'))
-            if raw is not None:
-                await send_frame(target, {'type': 'event', 'room': room, 'raw': raw})
+            if not await send_frame(target, {'type': 'event', 'room': room, 'raw': raw}, strict=strict):
+                break
+    else:
+        return
+    # A known gap must reach the managed input before any subsequent event.
+    await send_frame(target, {'type': 'room_gap', 'room': room})
 
 
 async def relay(config):
@@ -145,7 +169,7 @@ async def relay(config):
                         connected_at = asyncio.get_running_loop().time()
                         listener = asyncio.create_task(watch_delivery(target, source))
                         try:
-                            await forward(source, target, room)
+                            await forward(source, target, room, strict=config.get('strictHandoff') is True)
                         finally:
                             if asyncio.get_running_loop().time() - connected_at >= 10:
                                 backoff = 0.5

@@ -8,7 +8,8 @@ import { shutdownMs } from '../contracts/shutdown.mjs'
 import { vtsPreflightMs } from '../contracts/vts.mjs'
 import { bindLocale, checkLocalDirectory, initLocale, t } from './locale.mjs'
 import { voiceSetupBase } from './setupCheck.mjs'
-import { isNativeStart, portableDataDir, readConfigSource, resolveBlivechatPort, stripReaderCredentials, usesBlivechat, withoutEventSources } from '../server/config-source.mjs'
+import { checkBliveChatHandoff, isNativeStart, portableDataDir, readBliveChatBridgeFile, readConfigSource,
+  resolveBlivechatPort, stripReaderCredentials, usesBlivechat, withoutEventSources } from '../server/config-source.mjs'
 import { controlExternalUrl, createOperatorHeaderFilter, exchangeVerifiedSession, probeKernelHealth } from './auth.mjs'
 import { buildManagedKernelArgs, buildRelaunchArgs, desktopAppArgs, nativeCheckMessage, parseDesktopArgs, vtsCheckMessage } from './cli.mjs'
 import { desktopExitCode, releaseControlCapture, stopManagedKernel } from './shutdown.mjs'
@@ -343,6 +344,12 @@ if (owner) app.whenReady().then(async () => {
       }
     }
     let kernelRunning = probe.status === 'ready'
+    if (kernelRunning) {
+      checkBliveChatHandoff(runtimeDir, cli.blivechatConfig ?? configSource.blivechatConfig)
+      const strict = cli.blivechatConfig && (await readBliveChatBridgeFile(cli.blivechatConfig))?.strictHandoff
+      if (strict !== undefined && strict !== false)
+        throw new Error(t('受保护的 BliveChat 场次必须新启动内核。', 'Protected BliveChat sessions require a new kernel.'))
+    }
     if (kernelRunning && cli.nativeStart)
       throw new Error(t('已有运行中的内核，无法指定本次启动角色。请关闭旧内核或使用空闲端口。', 'A running kernel already owns the avatar. Stop it or choose a free port.'))
     if (kernelRunning && cli.manifest !== undefined)
