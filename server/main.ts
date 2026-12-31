@@ -30,6 +30,7 @@ import { DeviceSink } from './DeviceSink'
 import { Recorder } from './DanmakuClient'
 import { normalizePluginChat } from './input/published'
 import { armBliveChatHandoff, BliveChatHandoff } from './BliveChatHandoff'
+import { BliveChatEvidence } from './input/BliveChatEvidence'
 import { loadBliveChatBridgeConfig } from './BliveChatInput'
 import { DanmakuInputManager } from './DanmakuInputManager'
 import { BliveChatHostManager, resolveBliveChatExecutable } from './BliveChatHostManager'
@@ -55,6 +56,7 @@ process.chdir(fileURLToPath(new URL('..', import.meta.url)))
 const shutdown = new AbortController()
 let starting = true
 let closing = false
+let startupStopAt: number | undefined
 let stdin: ReturnType<typeof createInterface> | null = null
 function onSignal(): void {
   if (closing || shutdown.signal.aborted) process.exit(1)
@@ -101,9 +103,14 @@ const handoffFiles = checkBliveChatHandoff(runtimeDirectory, replay ? null : bli
 const startupBridge = danmakuSource === 'blivechat'
   ? await loadBliveChatBridgeConfig(blivechatConfigPath!, config.room, config.port, config.blivechatPort)
   : undefined
+let evidence: BliveChatEvidence | undefined
 if (startupBridge?.strictHandoff) {
   if (!managed) throw new Error('Protected BliveChat requires a managed kernel')
-  armBliveChatHandoff(handoffFiles)
+  const session = armBliveChatHandoff(handoffFiles)
+  if (startupBridge.localEvidence) {
+    evidence = await BliveChatEvidence.open(runtimeDirectory, session, startupBridge.room)
+    metrics.paidFact = evidence.paidFact
+  }
 }
 const savedMemory = await loadMemory(runtimeDirectory)
 if (startupBridge?.strictHandoff && savedMemory.corrupted) throw new Error('Protected BliveChat requires intact memory')
@@ -313,7 +320,7 @@ const handoff = startupBridge?.strictHandoff
       turns.stop()
       // Finish this socket's already-received delete batch before releasing the transport.
       queueMicrotask(() => void close())
-    })
+    }, evidence)
   : undefined
 
 metrics.traces.snapshot = () => ({
@@ -369,6 +376,7 @@ turns.start(hub)
 async function close(): Promise<void> {
   if (closing) return
   if (starting) {
+    startupStopAt ??= performance.now()
     shutdown.abort()
     return
   }
@@ -384,7 +392,8 @@ async function close(): Promise<void> {
     }))
   }
   // Leave a trace of unfinished phases before the parent may force termination.
-  const warning = setTimeout(() => report('kernel.stopping'), graceMs - shutdownMs.finalWrites).unref()
+  const warningAfterMs = graceMs - shutdownMs.finalWrites
+  const warning = setTimeout(() => report('kernel.stopping'), warningAfterMs).unref()
   memory.beginShutdown()
   hub?.beginShutdown()
   if (stdin !== null) {
@@ -398,6 +407,7 @@ async function close(): Promise<void> {
       await action()
     } catch (error) {
       console.error(`${name}.shutdown`, String(error))
+      evidence?.markIncomplete()
       process.exitCode = 1
     } finally {
       phasesMs[name] = Math.round(performance.now() - start)
@@ -433,7 +443,10 @@ async function close(): Promise<void> {
       if (activeRecorder !== null) await clean('recorder', () => activeRecorder.close())
     })
     await clean('turn', async () => {
-      if (!await turns.drain(shutdownMs.turn)) handoff?.fail('stop')
+      if (!await turns.drain(shutdownMs.turn)) {
+        handoff?.fail('stop')
+        evidence?.markIncomplete()
+      }
     })
     await clean('memory.force', () => memory.force())
     await Promise.all([
@@ -448,11 +461,19 @@ async function close(): Promise<void> {
     if (activeHub !== null) await clean('hub', () => activeHub.closeTransport())
     await clean('audit', () => audit.close())
   } finally {
+    // The parent starts its clock before we see stop. Keep the last three seconds
+    // for exit. Memory and recap spend the shared final write budget first.
+    const deadline = Math.min((startupStopAt ?? started) + warningAfterMs, performance.now() + shutdownMs.finalWrites)
     await clean('memory.drain', async () => {
-      if (!await memory.drain()) process.exitCode = 1
+      if (!await memory.drain()) {
+        process.exitCode = 1
+        evidence?.markIncomplete()
+      }
       if (externalEvents?.hasPendingRevocations) throw new Error('External message revocations still pending')
     })
     await clean('recap', () => metrics.recap.close())
+    if (handoff?.hasPendingChecks) evidence?.markIncomplete()
+    if (evidence) await evidence.seal(deadline)
     runtimeLock.close()
     clearTimeout(warning)
     report('kernel.stopped')
@@ -526,6 +547,7 @@ try {
       type: 'kernel.ready',
       danmakuSource: activeDanmakuSource,
       ...(handoff && { strictHandoff: true }),
+      ...(evidence && { localEvidence: true }),
       url: `http://127.0.0.1:${config.port}`,
       operator: `http://127.0.0.1:${config.port}/operator?mode=operator${runtimeDir === undefined ? `#${token}` : ''}`,
       health: metrics.health(),

@@ -2,7 +2,7 @@ import type { DanmakuSource, LiveDanmakuSource, OperatorDiagnostics, WorldEvent 
 import { BliveChatInput, loadBliveChatBridgeConfig, parseBliveChatBridgeConfig, type BliveChatBridgeConfig } from './BliveChatInput'
 import type { BliveChatHandoff } from './BliveChatHandoff'
 import type { Config } from './config'
-import { readBliveChatBridgeFile } from './config-source.mjs'
+import { readBliveChatBridgeFile, requiresBliveChatHandoff } from './config-source.mjs'
 import { DanmakuClient, ReplayInput, type Recorder } from './DanmakuClient'
 import type { Metrics } from './Metrics'
 
@@ -150,8 +150,7 @@ export class DanmakuInputManager {
         const { startupBridge, blivechatConfigPath, config } = this.deps
         const raw = startupBridge ?? await readBliveChatBridgeFile(blivechatConfigPath!)
         // Decide fallback before validation can reject another field in the same file.
-        const strict: unknown = raw?.strictHandoff
-        if (strict !== undefined && strict !== false) allowPersistedFallback = false
+        if (requiresBliveChatHandoff(raw)) allowPersistedFallback = false
         const bridge = startupBridge ?? parseBliveChatBridgeConfig(raw, config.room, config.port, config.blivechatPort)
         if (bridge.strictHandoff && !this.deps.handoff)
           throw new Error('Protected BliveChat requires explicit managed startup')

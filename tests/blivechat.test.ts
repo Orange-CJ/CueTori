@@ -38,6 +38,9 @@ test('BliveChat validates its own config and keeps open IDs through authenticate
   assert.deepEqual(bridge, { room: config.room, port: 19451, token })
   assert.throws(() => parseBliveChatBridgeConfig({ ...bridge, strictHandoff: 'true' }, config.room, config.port), /strictHandoff/)
   assert.equal(parseBliveChatBridgeConfig({ ...bridge, strictHandoff: true }, config.room, config.port).strictHandoff, true)
+  assert.throws(() => parseBliveChatBridgeConfig({ ...bridge, localEvidence: true }, config.room, config.port), /localEvidence/)
+  assert.equal(parseBliveChatBridgeConfig({ ...bridge, strictHandoff: true, localEvidence: true },
+    config.room, config.port).localEvidence, true)
   assert.throws(() => parseBliveChatBridgeConfig({ ...bridge, room: '123457' }, config.room, config.port), /room/)
   assert.throws(() => parseBliveChatBridgeConfig({ ...bridge, port: config.port }, config.room, config.port), /separate/)
   assert.throws(() => parseBliveChatBridgeConfig({ ...bridge, port: 12450 }, config.room, config.port), /separate/)
@@ -453,6 +456,8 @@ test('saved BliveChat never falls back to Web when the bridge requests protectio
     [{ room: '456' }, /room/],
     [{ strictHandoff: 'false' }, /strictHandoff/],
     [{ strictHandoff: null }, /strictHandoff/],
+    [{ strictHandoff: false, localEvidence: true }, /localEvidence/],
+    [{ strictHandoff: false, localEvidence: 'true', room: '456' }, /room/],
     [{}, /explicit managed startup/],
   ] as const) {
     await writeFile(path, JSON.stringify({ ...bridge, ...patch }))
@@ -493,14 +498,15 @@ test('protected BliveChat rejects conflicting retained sources before listening 
 for (const cause of ['overflow', 'overflow-reinit', 'reinitialize', 'implicit-reinit', 'invalid-delete', 'invalid-paid', 'delivery']) {
   test('protected BliveChat stops dispatch on ' + cause + ' before the next event', async t => {
     const room = '123', token = 'b'.repeat(64), config = makeDummyConfig({ room })
-    const files = checkBliveChatHandoff(await fixtureDir(t), null)
-    armBliveChatHandoff(files)
+    const dir = await fixtureDir(t)
+    const files = checkBliveChatHandoff(dir, null)
+    const { evidence, key, rows } = await localRecord(dir, files)
     const shutdown = new AbortController(), metrics = new Metrics()
     const memory = new MemoryWriter(async () => {}, metrics)
     const context = new ContextManager(null, memory.schedule)
     const handoff = new BliveChatHandoff({ context, revokeEvents: ids => context.revoke(ids) },
-      memory, metrics, files, shutdown.signal, () => shutdown.abort())
-    const bridge = { room, token, port: 0, strictHandoff: true }
+      memory, metrics, files, shutdown.signal, () => shutdown.abort(), evidence)
+    const bridge = { room, token, port: 0, strictHandoff: true, localEvidence: true }
     const input = new BliveChatInput(config, metrics, () => {}, bridge, null, undefined, handoff)
     const port = await input.listen()
     const delivered: string[] = []
@@ -537,6 +543,11 @@ for (const cause of ['overflow', 'overflow-reinit', 'reinitialize', 'implicit-re
       assert.ok(await memory.drain())
       assert.equal(context.revocationStatus('blivechat-open:123:s'), 'saved')
       assert.equal(context.revocationStatus('blivechat-open:123:stale'), undefined)
+      const id = (raw: string) => key('blivechat-open:123:' + raw)
+      assert.deepEqual((await rows()).map(r => [r.type, r.key, r.path ?? r.state]), [
+        ['seen', id('g'), 'overflow'], ['seen', id('s'), 'tail'],
+        ['register', id('s'), 'new'], ['confirm', id('s'), 'saved'],
+      ])
       const notes = (await readFile(files[0], 'utf8')).trim().split('\n').slice(1)
       assert.deepEqual(notes.map(line => JSON.parse(line)), ['g', 's'].map(id =>
         ({ reason: 'input_gap', ids: ['blivechat-open:123:' + id] })))
@@ -556,6 +567,8 @@ for (const cause of ['overflow', 'overflow-reinit', 'reinitialize', 'implicit-re
       assert.equal(context.getCounts().revokedCount, 2)
       assert.equal(context.revocationStatus('blivechat-open:123:ok'), 'saved')
       assert.equal(context.revocationStatus('blivechat-open:123:other'), 'saved')
+      assert.deepEqual((await rows()).filter(r => r.type === 'confirm').map(r => r.key),
+        ['ok', 'other'].map(id => key('blivechat-open:123:' + id)))
     } else if (cause === 'invalid-delete') {
       send({ kind: 'sc_del', ids: ['a', '', null, 'b'] })
       assert.ok(shutdown.signal.aborted)

@@ -13,7 +13,9 @@ import { Channel, isRecord, notify, notifyCount } from './types'
 import type { BliveChatIdentities } from './input/BliveChatIdentities'
 import { blivechatSource } from '../contracts/chatIdentity'
 
-export interface BliveChatBridgeConfig { port: number; token: string; room: string; strictHandoff?: boolean }
+export interface BliveChatBridgeConfig {
+  port: number; token: string; room: string; strictHandoff?: boolean; localEvidence?: boolean
+}
 
 export function parseBliveChatBridgeConfig(
   raw: unknown,
@@ -22,7 +24,7 @@ export function parseBliveChatBridgeConfig(
   blivechatPort = defaultBlivechatPort
 ): BliveChatBridgeConfig {
   if (raw === null || typeof raw !== 'object') throw new Error('Invalid BliveChat bridge config')
-  const { port, token, room: bridgeRoom, strictHandoff } = raw as Record<string, unknown>
+  const { port, token, room: bridgeRoom, strictHandoff, localEvidence } = raw as Record<string, unknown>
   if (
     typeof port !== 'number' ||
     !Number.isInteger(port) ||
@@ -36,7 +38,10 @@ export function parseBliveChatBridgeConfig(
   if (typeof bridgeRoom !== 'string' || !/^[1-9]\d{0,14}$/u.test(bridgeRoom) || bridgeRoom !== room)
     throw new Error('BliveChat bridge room must match config.room')
   if (strictHandoff !== undefined && typeof strictHandoff !== 'boolean') throw new Error('Invalid BliveChat strictHandoff')
-  return { port, token, room: bridgeRoom, ...(strictHandoff ? { strictHandoff } : {}) }
+  if (localEvidence !== undefined && (typeof localEvidence !== 'boolean' || (localEvidence && !strictHandoff)))
+    throw new Error('BliveChat localEvidence requires a boolean and protected startup')
+  return { port, token, room: bridgeRoom, ...(strictHandoff ? { strictHandoff } : {}),
+    ...(localEvidence ? { localEvidence } : {}) }
 }
 
 export async function loadBliveChatBridgeConfig(
@@ -69,6 +74,7 @@ export class BliveChatInput {
     private readonly handoff?: BliveChatHandoff
   ) {
     if (Boolean(bridge.strictHandoff) !== Boolean(handoff)) throw new Error('BliveChat handoff not configured')
+    if (Boolean(bridge.localEvidence) !== Boolean(handoff?.evidence)) throw new Error('BliveChat localEvidence mismatch')
     this.identities = handoff?.openRoom(bridge.room)
   }
 
@@ -107,6 +113,7 @@ export class BliveChatInput {
       if (ws.clients.size > 0) return reject('409 Conflict')
       ws.handleUpgrade(req, wire, head, client => {
         const connection = ++serial
+        const evidence = this.handoff?.evidence
         this.roomReady = false
         let closing: 'deletes' | 'closed' | undefined
         let closeTimer: ReturnType<typeof setTimeout> | null = null
@@ -197,10 +204,12 @@ export class BliveChatInput {
           if ((closing || this.handoff?.signal.aborted) && !revoked.length) {
             // The tail of a 1013 batch was observed but never queued or recorded.
             if (closing === 'deletes' && event) this.handoff?.fail('input_gap', [event.id])
+            if (event && evidence) notify('blivechat.tail', () => evidence.seen(event, connection, 'tail'))
             return
           }
           if (event && this.queue.length === this.queue.maxCapacity) {
             rejectClient(1013, event.id)
+            if (evidence) notify('blivechat.overflow', () => evidence.seen(event, connection, 'overflow'))
             notifyCount(this.metrics, 'input.blivechat_backpressure')
             return
           }
@@ -216,6 +225,7 @@ export class BliveChatInput {
           if (event === null) { notifyCount(this.metrics, 'input.filtered'); return }
           if (this.handoff?.signal.aborted) return
           void this.queue.push(event)
+          if (evidence) notify('blivechat.buffer', () => evidence.seen(event, connection, 'buffer'))
           this.observe('blivechat', { type: 'received', connection, id: event.id,
             viewer: digest(event.uid!), tags: [...event.tags], kind: event.tags[0] })
         })
